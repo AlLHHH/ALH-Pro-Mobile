@@ -27,10 +27,6 @@ public static class AppSettings
 
 	private const string KeyInterpQuality = "interp_quality";
 
-	private const string KeyInterpSkipSimilar = "interp_skip_similar";
-
-	private const string KeyInterpSimilarThreshold = "interp_similar_thr";
-
 	private const string KeyInterpModel = "interp_model";
 
 	private const string KeyInterpEngine = "interp_engine";
@@ -213,30 +209,6 @@ public static class AppSettings
 		}
 	}
 
-	public static bool InterpSkipSimilar
-	{
-		get
-		{
-			return Preferences.Default.Get("interp_skip_similar", true);
-		}
-		set
-		{
-			Preferences.Default.Set("interp_skip_similar", value);
-		}
-	}
-
-	public static double InterpSimilarThreshold
-	{
-		get
-		{
-			return Preferences.Default.Get("interp_similar_thr", 1.0);
-		}
-		set
-		{
-			Preferences.Default.Set("interp_similar_thr", Math.Clamp(value, 0.0, 32.0));
-		}
-	}
-
 	public static int InterpModel
 	{
 		get
@@ -384,10 +356,10 @@ public static class AppSettings
 
 	public static void ResetToDefaults()
 	{
-		string[] array = new string[19]
+		string[] array = new string[17]
 		{
-			"keep_screen_on", "show_log_panel", "perf_gear", "keep_full_speed", "gpu_accelerate", "upscale_model", "video_model", "interp_quality", "interp_model", "interp_skip_similar",
-			"interp_similar_thr", "ai_memory_pipe", "interp_engine", "alh_tier", "rife_ms_per_mpix", "rife_ms_note", "alh_ms_per_mpix", "alh_ms_note", "gpu_accel"
+			"keep_screen_on", "show_log_panel", "perf_gear", "keep_full_speed", "gpu_accelerate", "upscale_model", "video_model", "interp_quality", "interp_model",
+			"ai_memory_pipe", "interp_engine", "alh_tier", "rife_ms_per_mpix", "rife_ms_note", "alh_ms_per_mpix", "alh_ms_note", "gpu_accel"
 		};
 		foreach (string text in array)
 		{
@@ -520,7 +492,6 @@ public static class AppSettings
 			else
 			{
 				L("补帧质量档: " + ((InterpQuality == 1) ? "快速(半分辨率)" : "标准(全分辨率)"));
-				L("补帧近似跳过: " + (InterpSkipSimilar ? $"开(阈值 {InterpSimilarThreshold:0.##}/255)" : "关"));
 				L($"补帧线程: {DeviceCapabilities.RifeThreads}(= {DeviceCapabilities.RifeThreadsNote},无手动档) · 补帧为串行(无并行档)");
 			}
 		}

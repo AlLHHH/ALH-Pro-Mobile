@@ -228,7 +228,7 @@ public static class VideoService
 				}
 				Step(batch[i].Index, i == batch.Count - 1);
 			}
-			progress?.Report((pctBase + pctRange, "去重完成"));
+			progress?.Report((pctBase + pctRange, "去除重复帧完成"));
 			return Done(kept);
 			List<MediaFrameIO.BatchFrame> Done(List<MediaFrameIO.BatchFrame> k)
 			{
@@ -241,7 +241,7 @@ public static class VideoService
 				if (totalEstSafe > 0 && batch.Count != 0 && (force || Ms(stepT0) >= 150))
 				{
 					stepT0 = Stopwatch.GetTimestamp();
-					string text = $"去重 {Math.Min(index + 1, totalEstSafe)}/{totalEstSafe} · 共去重 {removedBase + seenInBatch - kept.Count} 帧";
+					string text = $"去除重复帧 {Math.Min(index + 1, totalEstSafe)}/{totalEstSafe} · 已去除 {removedBase + seenInBatch - kept.Count} 帧";
 					progress?.Report((pctBase + pctRange * seenInBatch / batch.Count, text));
 					AppDebug.Log(text);
 				}
@@ -258,7 +258,7 @@ public static class VideoService
 			int sw;
 			if (_opt.DedupLevel == 0)
 			{
-				progress?.Report((pctBase, "去重:识别拍数"));
+				progress?.Report((pctBase, "去除重复帧:识别拍数"));
 				(double fps, double conf, double gap) tuple = EstimateContentFps(list, _srcFps, progress);
 				double item = tuple.fps;
 				double item2 = tuple.conf;
@@ -272,9 +272,9 @@ public static class VideoService
 				bool flag = IsCommonFps(item, _srcFps);
 				if (item <= 0.5 || item2 < num || (_opt.DedupSmart == 2 && !flag))
 				{
-					progress?.Report((pctBase + pctRange / 2, "未识别出拍数,改用保守去重"));
-					AppDebug.LogD($"去重:未识别出稳定拍数({item:0.##}fps · 置信 {item2:0%})→ 改逐帧比对,快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###}");
-					AppDebug.Log("去重:未识别出稳定拍数,改用逐帧比对");
+					progress?.Report((pctBase + pctRange / 2, "未识别出拍数,改用保守去除重复帧"));
+					AppDebug.LogD($"去除重复帧:未识别出稳定拍数({item:0.##}fps · 置信 {item2:0%})→ 改逐帧比对,快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###}");
+					AppDebug.Log("去除重复帧:未识别出稳定拍数,改用逐帧比对");
 					_grid = false;
 				}
 				else
@@ -282,15 +282,15 @@ public static class VideoService
 					double a = _srcFps / item;
 					_step = Math.Max(1, (int)Math.Round(a));
 					_grid = true;
-					AppDebug.LogD($"去重:识别到稳定拍数,内容帧率 ≈{item:0.##}fps(置信 {item2:0%})· 每 {_step} 帧留 1");
-					AppDebug.Log($"去重:识别到稳定拍数,每 {_step} 帧留 1");
+					AppDebug.LogD($"去除重复帧:识别到稳定拍数,内容帧率 ≈{item:0.##}fps(置信 {item2:0%})· 每 {_step} 帧留 1");
+					AppDebug.Log($"去除重复帧:识别到稳定拍数,每 {_step} 帧留 1");
 				}
 			}
 			else if (ManualSsim)
 			{
 				_grid = false;
-				AppDebug.LogD($"去重:逐帧比对(帧差快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###},淡变/局部变化保护)");
-				progress?.Report((pctBase, "去重:逐帧比对(帧差+SSIM)"));
+				AppDebug.LogD($"去除重复帧:逐帧比对(帧差快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###},淡变/局部变化保护)");
+				progress?.Report((pctBase, "去除重复帧:逐帧比对(帧差+SSIM)"));
 			}
 			else
 			{
@@ -314,7 +314,7 @@ public static class VideoService
 				double num3 = num2;
 				_step = Math.Max(1, (int)Math.Round(_srcFps / num3));
 				_grid = true;
-				AppDebug.Log($"去重:按拍数采样(内容帧率 ≈{num3:0.##}fps)· 每 {_step} 帧留 1");
+				AppDebug.Log($"去除重复帧:按拍数采样(内容帧率 ≈{num3:0.##}fps)· 每 {_step} 帧留 1");
 			}
 			// ── 智能档的"拍数"结论必须现场验证 ──────────────────────────────
 			// EstimateContentFps 只看 16x16 亮度:整段素材**色相在变但亮度不变**(色卡、
@@ -345,9 +345,9 @@ public static class VideoService
 				if (probes > 0 && changed * 2 > probes)
 				{
 					_grid = false;
-					AppDebug.LogD($"去重:每 {_step} 帧采样站不住({changed}/{probes} 组仍有变化)→ 改逐帧比对");
-					AppDebug.Log("去重:拍数判断不可靠,改用逐帧比对");
-					progress?.Report((pctBase + pctRange / 2, "去重:改用逐帧比对"));
+					AppDebug.LogD($"去除重复帧:每 {_step} 帧采样站不住({changed}/{probes} 组仍有变化)→ 改逐帧比对");
+					AppDebug.Log("去除重复帧:拍数判断不可靠,改用逐帧比对");
+					progress?.Report((pctBase + pctRange / 2, "去除重复帧:改用逐帧比对"));
 				}
 			}
 			// 拍数网格的起点:从 0 开始按拍数留帧时,首帧在整段静止时也应保留(旧逻辑取模会漏掉片头并让时基变短)。
@@ -371,7 +371,7 @@ public static class VideoService
 					prevGray = curGray;
 				}
 			}
-			progress?.Report((pctBase + pctRange, "去重完成"));
+			progress?.Report((pctBase + pctRange, "去除重复帧完成"));
 		}
 	}
 
@@ -934,7 +934,7 @@ public static class VideoService
 			AppDebug.LogD("① 拆帧:解码器常驻,一次性顺序解码");
 			try
 			{
-				string text2 = "① 拆帧" + (opt.Dedup ? " → ② 去重" : " → ② 去重(关)") + (opt.Interpolate ? " → ③ 补帧" : " → ③ 补帧(关)") + (opt.Upscale ? " → ④ 超分" : " → ④ 超分(关)") + " → ⑤ 合帧";
+				string text2 = "① 拆帧" + (opt.Dedup ? " → ② 去除重复帧" : " → ② 去除重复帧(关)") + (opt.Interpolate ? " → ③ 补帧" : " → ③ 补帧(关)") + (opt.Upscale ? " → ④ 超分" : " → ④ 超分(关)") + " → ⑤ 合帧";
 				AppDebug.LogD("[阶段顺序] 真实执行顺序(每个批次内重复一遍): " + text2);
 				if (opt.Interpolate && opt.Upscale)
 				{
@@ -1081,7 +1081,7 @@ public static class VideoService
 					msDedup += Ms(timestamp2);
 					if (list.Count > 0)
 					{
-						AppDebug.LogD($"去重(第 {b2 + 1} 批): {list.Count} → {kept.Count} 帧({DedupModeName(opt)} · 实走 {(dedup.UsesGrid ? "按拍数采样" : "逐帧比对")})");
+						AppDebug.LogD($"去除重复帧(第 {b2 + 1} 批): {list.Count} → {kept.Count} 帧({DedupModeName(opt)} · 实走 {(dedup.UsesGrid ? "按拍数采样" : "逐帧比对")})");
 					}
 				}
 				else
@@ -1888,15 +1888,15 @@ public static class VideoService
 			LogPhase("拆帧", msExtract, totalSrc);
 			if (dedup != null)
 			{
-				LogPhase("去重", msDedup, totalSrc);
+				LogPhase("去除重复帧", msDedup, totalSrc);
 			}
 			if (opt.Interpolate)
 			{
 				LogPhase("补帧", msInterp, emitted);
-				(long, long, long) tuple7 = RifeService.StatsSnapshot();
-				long num41 = tuple7.Item3 + tuple7.Item1 + tuple7.Item2;
-				AppDebug.LogD($"补帧统计: 共 {num41} 对帧 → 完全相同跳过 {tuple7.Item1},近似跳过 {tuple7.Item2},实际推理 {tuple7.Item3}" + ((num41 > 0) ? $"(跳过占比 {(double)(tuple7.Item1 + tuple7.Item2) * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关:未查切点,所有帧对照常插帧"));
-				AppDebug.Log($"补帧完成:新增 {interpMadeAll} 帧" + ((tuple7.Item1 + tuple7.Item2 > 0) ? $"(其中 {tuple7.Item1 + tuple7.Item2} 对画面静止,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
+				(long same, long ran) tuple7 = RifeService.StatsSnapshot();
+				long num41 = tuple7.ran + tuple7.same;
+				AppDebug.LogD($"补帧统计: 共 {num41} 对帧 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关:未查切点,所有帧对照常插帧"));
+				AppDebug.Log($"补帧完成:新增 {interpMadeAll} 帧" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
 			}
 			if (opt.Upscale)
 			{
@@ -1915,7 +1915,7 @@ public static class VideoService
 			{
 				long num42 = dedup.Seen - dedup.Kept;
 				double value6 = (double)dedup.Kept / Math.Max(0.001, srcDur);
-				AppDebug.Log($"去重完成: 一共 {dedup.Seen} 帧 · 共去重 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%),内容帧率 {srcFps:0.##}→{value6:0.##} fps" : "") + " · 实走 " + dedup.ActualText);
+				AppDebug.Log($"去除重复帧完成: 一共 {dedup.Seen} 帧 · 共去除 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%),内容帧率 {srcFps:0.##}→{value6:0.##} fps" : "") + " · 实走 " + dedup.ActualText);
 			}
 			AppDebug.LogD($"分批完成: {batchNo} 批 · 源帧 {totalSrc} · 输出帧 {outputFrames}" + ((tailHoldFrames > 0) ? $"(内容 {contentFrames} + 尾保持补 {tailHoldFrames})" : ""));
 			if (enc.SkippedFrames > 0)
@@ -2413,7 +2413,7 @@ public static class VideoService
 			}) : "关");
 			string value2 = text;
 			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o)) : "关");
-			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去重 {value2}";
+			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去除重复帧 {value2}";
 			string text2 = (o.HasEnhance ? ($" · 降噪 {((o.Denoise == 0) ? "关" : ((o.Denoise == 1) ? "弱" : ((o.Denoise == 2) ? "中" : "强")))} · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
 			string text3 = (o.HighQuality ? "MP4 高质量(码率翻倍)" : "MP4 标准");
 			string text4 = o.VfrMode switch
@@ -2592,7 +2592,7 @@ public static class VideoService
 		int sw;
 		int sh;
 		byte[] a = SampleGray(list[0], 16, out sw, out sh);
-		AppDebug.Log($"去重:识别拍数中,抽样 {list.Count} 帧");
+		AppDebug.Log($"去除重复帧:识别拍数中,抽样 {list.Count} 帧");
 		long timestamp = Stopwatch.GetTimestamp();
 		for (int j = 1; j < list.Count; j++)
 		{
@@ -2602,12 +2602,12 @@ public static class VideoService
 			a = array;
 			if (j % 10 == 0)
 			{
-				progress?.Report((32 + (int)(1.0 * (double)j / (double)Math.Max(1, list.Count)), "去重:识别拍数"));
+				progress?.Report((32 + (int)(1.0 * (double)j / (double)Math.Max(1, list.Count)), "去除重复帧:识别拍数"));
 			}
 			if (Ms(timestamp) >= 1500 || j == list.Count - 1)
 			{
 				timestamp = Stopwatch.GetTimestamp();
-				AppDebug.Log($"去重:识别拍数中 {j}/{list.Count - 1}");
+				AppDebug.Log($"去除重复帧:识别拍数中 {j}/{list.Count - 1}");
 			}
 		}
 		if (list2.Count < 4)

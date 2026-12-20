@@ -1343,7 +1343,7 @@ public class UpscalePage : ContentPage
 	private int _progressToken;
 
 	// 手机端交互状态：选图/开始/停止/导出各自独立上锁，避免异步间隙重入。
-	private const string PickHintDefault = "支持 JPG / PNG / WebP · 可一次加多张";
+	private const string PickHintDefault = "支持 JPG / PNG / WebP";
 
 	private Label _pickHint;
 

@@ -2149,6 +2149,8 @@ public abstract class VideoJobPageBase : ContentPage
 	/// <summary>「运行日志 ›」折叠条的箭头;日志默认收起,点一下展开。</summary>
 	private Label _logToggleArrow;
 
+	private Border _pickCard;
+
 	private Label _pickHint;
 
 	private bool _pageEntered;
@@ -2731,47 +2733,139 @@ public abstract class VideoJobPageBase : ContentPage
 		DesignV2.AttachPressFeedback(button);
 	}
 
-	/// <summary>选片按钮下方那行说明（导入过程中会临时替换成进度提示）。</summary>
-	private string DefaultPickHint => IsInterpPage ? "支持 MP4 / MKV / MOV，可一次添加多个 · 补帧 / 去重 / 转场" : "支持 MP4 / MKV / MOV，可一次添加多个 · 超分 2 倍";
+	/// <summary>选片卡片内的副标题说明（导入过程中会临时替换成进度提示）。</summary>
+	private const string DefaultPickHint = "支持 MP4 / MKV / MOV";
 
-	/// <summary>「选择视频」降权:不再和「开始处理」抢主色,改成柔和的 Surface2 输入块 + 一行清晰副说明。</summary>
+	/// <summary>「选择视频」顶部输入卡：与图片放大页 UpscalePage 1:1 严格同规对齐（隐藏原按钮、保留状态机与点击逻辑）。</summary>
 	private void StylePickVideoButton()
 	{
-		if (PickVideoBtn == null)
+		if (PickVideoBtn == null || _pickCard != null)
 		{
 			return;
 		}
-		StyleSecondary(PickVideoBtn);
-		PickVideoBtn.StyleId = "ALHPickVideoBtn";
-		PickVideoBtn.Text = "＋  选择视频（可多选）";
-		PickVideoBtn.HeightRequest = 56.0;
-		PickVideoBtn.Padding = new Thickness(14.0, 0.0);
-		PickVideoBtn.FontSize = 15.0;
-		PickVideoBtn.FontAttributes = FontAttributes.None;
-		PickVideoBtn.TextColor = DesignV2.TextSecondary;
-		PickVideoBtn.ImageSource = ImageSource.FromFile("icon_upload.png");
-		PickVideoBtn.ContentLayout = new Button.ButtonContentLayout(Button.ButtonContentLayout.ImagePosition.Left, 8.0);
-		if (_pickHint == null && PickVideoBtn.Parent is Layout parent)
+		PickVideoBtn.IsVisible = false;
+		PickVideoBtn.HeightRequest = 0.0;
+		Microsoft.Maui.Controls.Image uploadIcon = new Microsoft.Maui.Controls.Image
 		{
-			Label hint = new Label
+			Source = ImageSource.FromFile("icon_upload.png"),
+			WidthRequest = 26.0,
+			HeightRequest = 26.0,
+			Aspect = Aspect.AspectFit,
+			VerticalOptions = LayoutOptions.Center,
+			InputTransparent = true
+		};
+		Label pickTitle = new Label
+		{
+			Text = "选择视频（可多选）",
+			FontSize = 14.5,
+			TextColor = DesignV2.TextPrimary,
+			FontAttributes = FontAttributes.Bold,
+			LineBreakMode = LineBreakMode.WordWrap
+		};
+		Label pickHint = new Label
+		{
+			Text = DefaultPickHint,
+			FontSize = DesignV2.FontCaption,
+			TextColor = DesignV2.TextTertiary,
+			LineBreakMode = LineBreakMode.WordWrap
+		};
+		_pickHint = pickHint;
+		VerticalStackLayout pickText = new VerticalStackLayout
+		{
+			Spacing = 2.0,
+			VerticalOptions = LayoutOptions.Center
+		};
+		pickText.Children.Add(pickTitle);
+		pickText.Children.Add(pickHint);
+		Grid pickGrid = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)),
+			ColumnSpacing = 12.0,
+			VerticalOptions = LayoutOptions.Center
+		};
+		pickGrid.Children.Add(uploadIcon);
+		Grid.SetColumn(pickText, 1);
+		pickGrid.Children.Add(pickText);
+		Border pickCard = new Border
+		{
+			StyleId = "ALHPickVideoCard",
+			MinimumHeightRequest = 80.0,
+			Padding = new Thickness(14.0, 12.0),
+			StrokeShape = new RoundRectangle
 			{
-				Text = DefaultPickHint,
-				FontSize = DesignV2.FontCaption,
-				TextColor = DesignV2.TextTertiary,
-				HorizontalTextAlignment = TextAlignment.Center,
-				LineBreakMode = LineBreakMode.WordWrap,
-				MaxLines = 2
-			};
+				CornerRadius = new CornerRadius(DesignV2.RadiusLarge)
+			},
+			StrokeThickness = 1.0,
+			Stroke = new SolidColorBrush(DesignV2.Hairline),
+			BackgroundColor = DesignV2.Surface2,
+			Content = pickGrid,
+			Opacity = (PickVideoBtn.IsEnabled ? 1.0 : 0.5)
+		};
+		pickCard.SetValue(SemanticProperties.DescriptionProperty, "选择视频（可多选）");
+		pickCard.SetValue(SemanticProperties.HintProperty, "打开系统文件选择器选择一个或多个视频");
+		TapGestureRecognizer pickTap = new TapGestureRecognizer();
+		pickTap.Tapped += PickCard_Tapped;
+		pickCard.GestureRecognizers.Add(pickTap);
+		_pickCard = pickCard;
+		PickVideoBtn.PropertyChanged += PickVideoBtn_PropertyChanged;
+		if (PickVideoBtn.Parent is Layout parent)
+		{
 			int index = parent.Children.IndexOf(PickVideoBtn);
 			if (index >= 0)
 			{
-				parent.Children.Insert(index + 1, hint);
+				parent.Children.Insert(index + 1, pickCard);
 			}
 			else
 			{
-				parent.Children.Add(hint);
+				parent.Children.Add(pickCard);
 			}
-			_pickHint = hint;
+		}
+	}
+
+	/// <summary>输入卡点击：柔和按压反馈 + 复用原来的选片逻辑（PickVideoBtn_Clicked 一行不改）。</summary>
+	private void PickCard_Tapped(object sender, TappedEventArgs e)
+	{
+		if (PickVideoBtn == null || !PickVideoBtn.IsEnabled)
+		{
+			return;
+		}
+		_ = AnimatePickCardAsync();
+		PickVideoBtn_Clicked(PickVideoBtn, EventArgs.Empty);
+	}
+
+	private async Task AnimatePickCardAsync()
+	{
+		try
+		{
+			if (_pickCard == null)
+			{
+				return;
+			}
+			_pickCard.CancelAnimations();
+			await _pickCard.ScaleTo(0.98, 90u, Easing.CubicOut);
+			await _pickCard.ScaleTo(1.0, 110u, Easing.CubicOut);
+		}
+		catch
+		{
+		}
+	}
+
+	/// <summary>处理中把输入卡一起置灰（PickVideoBtn.IsEnabled 仍由原业务代码驱动）。</summary>
+	private void PickVideoBtn_PropertyChanged(object sender, PropertyChangedEventArgs e)
+	{
+		if (e == null || e.PropertyName != "IsEnabled")
+		{
+			return;
+		}
+		try
+		{
+			if (_pickCard != null)
+			{
+				_pickCard.Opacity = (PickVideoBtn.IsEnabled ? 1.0 : 0.5);
+			}
+		}
+		catch
+		{
 		}
 	}
 
@@ -5222,7 +5316,7 @@ public abstract class VideoJobPageBase : ContentPage
 		});
 		verticalStackLayout2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout2.SetValue(StackBase.SpacingProperty, 8.0);
-		label2.SetValue(Label.TextProperty, IsInterpPage ? "选择视频(可多选)\n补帧 / 去重 / 转场" : "选择视频(可多选)\n超分 2 倍");
+		label2.SetValue(Label.TextProperty, IsInterpPage ? "选择视频（可多选）\n补帧 / 去除重复帧 / 转场" : "选择视频（可多选）\n超分 2 倍");
 		label2.SetValue(Label.FontSizeProperty, 15.0);
 		label2.SetValue(Label.HorizontalTextAlignmentProperty, TextAlignment.Center);
 		staticResourceExtension6.Key = "Gray400";
@@ -7194,7 +7288,7 @@ public abstract class VideoJobPageBase : ContentPage
 		});
 		border5.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
 		verticalStackLayout8.SetValue(StackBase.SpacingProperty, 4.0);
-		label12.SetValue(Label.TextProperty, "去重");
+		label12.SetValue(Label.TextProperty, "去除重复帧");
 		label12.SetValue(Label.FontSizeProperty, 13.0);
 		staticResourceExtension27.Key = "Gray400";
 		XamlServiceProvider xamlServiceProvider30 = new XamlServiceProvider();
@@ -7252,7 +7346,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid6.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(new GridLength(70.0)), new ColumnDefinition(GridLength.Star)));
 		grid6.SetValue(Grid.ColumnSpacingProperty, 10.0);
 		grid6.SetValue(VisualElement.IsVisibleProperty, new VisibilityConverter().ConvertFromInvariantString("False"));
-		label14.SetValue(Label.TextProperty, "去重模式");
+		label14.SetValue(Label.TextProperty, "检测模式");
 		staticResourceExtension29.Key = "OptLabel";
 		XamlServiceProvider xamlServiceProvider32 = new XamlServiceProvider();
 		Type? typeFromHandle63 = typeof(IProvideValueTarget);
@@ -7379,7 +7473,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid9.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(new GridLength(70.0)), new ColumnDefinition(GridLength.Star)));
 		grid9.SetValue(Grid.ColumnSpacingProperty, 10.0);
 		grid9.SetValue(VisualElement.IsVisibleProperty, new VisibilityConverter().ConvertFromInvariantString("False"));
-		label18.SetValue(Label.TextProperty, "去重算法");
+		label18.SetValue(Label.TextProperty, "检测算法");
 		staticResourceExtension33.Key = "OptLabel";
 		XamlServiceProvider xamlServiceProvider36 = new XamlServiceProvider();
 		Type? typeFromHandle71 = typeof(IProvideValueTarget);

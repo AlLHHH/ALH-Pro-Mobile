@@ -35,8 +35,6 @@ public class SettingsPage : ContentPage
 
 	private char _logFilter = 'A';
 
-	private bool _skipInit;
-
 	private bool _winResumedHooked;
 
 	private int _busyUiPending;
@@ -77,9 +75,6 @@ public class SettingsPage : ContentPage
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private CheckBox KeepScreenCheck;
-
-	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private PillGroup SkipPills;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Grid ShowLogRow;
@@ -173,6 +168,10 @@ public class SettingsPage : ContentPage
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Image SponsorImg;
+
+	private Border SponsorInlineCard;
+
+	private Image SponsorInlineImg;
 
 	/// <summary>
 	/// 官方赞赏码原图位于 Resources/Images/zanshang.jpg（同时作为 AndroidAsset 映射到 assets/zanshang.jpg 供保存相册）。
@@ -285,7 +284,6 @@ public class SettingsPage : ContentPage
 		base.OnAppearing();
 		UpdateLogFileLabel();
 		UpdateCacheLabel();
-		InitSkipPills();
 		RefreshBatteryRow();
 		if (!_winResumedHooked && base.Window != null)
 		{
@@ -505,6 +503,15 @@ public class SettingsPage : ContentPage
 			{
 				card.IsVisible = false;
 			}
+			if (SponsorInlineImg != null)
+			{
+				SponsorInlineImg.Source = null;
+				SponsorInlineImg.IsVisible = false;
+			}
+			if (SponsorInlineCard != null)
+			{
+				SponsorInlineCard.IsVisible = false;
+			}
 		}
 		catch (Exception ex)
 		{
@@ -646,7 +653,7 @@ public class SettingsPage : ContentPage
 
 	private async void ResetBtn_Clicked(object sender, EventArgs e)
 	{
-		if (await DisplayAlert("恢复默认设置", "将全部设置项恢复为出厂默认,包括:GPU 加速、处理期间保持亮屏、性能调整、补帧质量档、静止画面不重复补帧、AI 结果直接送编码器;超分档位在各处理页上,同样会回到默认。\n\n其中「GPU 加速」的默认是开启,「性能调整」的默认是均衡档。\n\n日志、缓存与内置模型不受影响。\n\n是否确认恢复默认?", "恢复默认", "取消"))
+		if (await DisplayAlert("恢复默认设置", "将全部设置项恢复为出厂默认,包括:GPU 加速、处理期间保持亮屏、性能调整、补帧质量档、AI 结果直接送编码器;超分档位在各处理页上,同样会回到默认。\n\n其中「GPU 加速」的默认是开启,「性能调整」的默认是均衡档。\n\n日志、缓存与内置模型不受影响。\n\n是否确认恢复默认?", "恢复默认", "取消"))
 		{
 			AppSettings.ResetToDefaults();
 			RefreshRows();
@@ -906,56 +913,6 @@ public class SettingsPage : ContentPage
 		LogDetailView.Text = stringBuilder.ToString();
 	}
 
-	private void InitSkipPills()
-	{
-		if (_skipInit)
-		{
-			return;
-		}
-		_skipInit = true;
-		SkipPills.SetOptions(new string[4] { "开", "更保守", "更省", "关" });
-		SkipPills.Select(SkipGearIndex());
-		SkipPills.SelectionChanged += delegate
-		{
-			switch (SkipPills.SelectedIndex)
-			{
-			case 1:
-				AppSettings.InterpSkipSimilar = true;
-				AppSettings.InterpSimilarThreshold = 0.6;
-				break;
-			case 2:
-				AppSettings.InterpSkipSimilar = true;
-				AppSettings.InterpSimilarThreshold = 4.0;
-				break;
-			case 3:
-				AppSettings.InterpSkipSimilar = false;
-				break;
-			default:
-				AppSettings.InterpSkipSimilar = true;
-				AppSettings.InterpSimilarThreshold = 1.0;
-				break;
-			}
-		};
-	}
-
-	private static int SkipGearIndex()
-	{
-		if (!AppSettings.InterpSkipSimilar)
-		{
-			return 3;
-		}
-		double interpSimilarThreshold = AppSettings.InterpSimilarThreshold;
-		if (interpSimilarThreshold < 0.8)
-		{
-			return 1;
-		}
-		if (interpSimilarThreshold > 2.0)
-		{
-			return 2;
-		}
-		return 0;
-	}
-
 	private void RefreshBatteryRow()
 	{
 		try
@@ -1146,7 +1103,6 @@ public class SettingsPage : ContentPage
 	[MemberNotNull("GpuAccelCheck")]
 	[MemberNotNull("KeepRow")]
 	[MemberNotNull("KeepScreenCheck")]
-	[MemberNotNull("SkipPills")]
 	[MemberNotNull("ShowLogRow")]
 	[MemberNotNull("ShowLogCheck")]
 	[MemberNotNull("PerfGearSlider")]
@@ -1403,7 +1359,7 @@ public class SettingsPage : ContentPage
 		VerticalStackLayout content = new VerticalStackLayout
 		{
 			Spacing = 12.0,
-			Padding = new Thickness(0.0, 6.0, 0.0, 28.0)
+			Padding = new Thickness(0.0, 2.0, 0.0, 28.0)
 		};
 
 		BusyBanner = new Border
@@ -1427,7 +1383,79 @@ public class SettingsPage : ContentPage
 		BusyBanner.Content = BusyBannerText;
 		content.Children.Add(BusyBanner);
 
-		// ===== 卡片 1：性能与加速 =====
+		// ===== 卡片 1：赞赏支持（置顶展示无损赞赏码 + 保存/爱发电入口） =====
+		Border sponsorTopCard = SurfaceCard();
+		VerticalStackLayout sponsorTopBody = CardBody(sponsorTopCard, "赞赏支持");
+		content.Children.Add(sponsorTopCard);
+
+		sponsorTopBody.Children.Add(new Label
+		{
+			Text = "完全免费、无广告、纯本地运行，不上传任何数据。\n若它帮到了你，欢迎自愿支持后续更新与维护。",
+			FontSize = DV.FontCaption,
+			TextColor = DV.TextSecondary,
+			HorizontalTextAlignment = TextAlignment.Center,
+			LineBreakMode = LineBreakMode.WordWrap,
+			LineHeight = 1.45,
+			Margin = new Thickness(16.0, 4.0, 16.0, 0.0)
+		});
+
+		SponsorInlineImg = new Image
+		{
+			Source = SponsorImageAvailable ? ImageSource.FromFile("zanshang.jpg") : null,
+			WidthRequest = 188.0,
+			HeightRequest = 188.0,
+			Aspect = Aspect.AspectFit,
+			HorizontalOptions = LayoutOptions.Center,
+			VerticalOptions = LayoutOptions.Center,
+			InputTransparent = true
+		};
+		SponsorInlineCard = new Border
+		{
+			BackgroundColor = Colors.White,
+			Stroke = new SolidColorBrush(Colors.Transparent),
+			StrokeThickness = 0.0,
+			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(14.0) },
+			Padding = new Thickness(10.0),
+			HorizontalOptions = LayoutOptions.Center,
+			Margin = new Thickness(16.0, 10.0, 16.0, 6.0),
+			IsVisible = SponsorImageAvailable,
+			Content = SponsorInlineImg
+		};
+		SponsorInlineCard.SetValue(SemanticProperties.DescriptionProperty, "官方赞赏码");
+		SponsorInlineCard.SetValue(SemanticProperties.HintProperty, "点按可放大查看赞赏码与自愿支持声明");
+		TapGestureRecognizer sponsorInlineTap = new TapGestureRecognizer();
+		sponsorInlineTap.Tapped += SponsorBtn_Clicked;
+		SponsorInlineCard.GestureRecognizers.Add(sponsorInlineTap);
+		sponsorTopBody.Children.Add(SponsorInlineCard);
+
+		sponsorTopBody.Children.Add(new Label
+		{
+			Text = SponsorImageAvailable ? "点按赞赏码可放大查看，完全自愿且与功能无关" : "赞赏码未随包提供，可通过下方入口自愿支持作者",
+			FontSize = DV.FontCaption,
+			TextColor = DV.TextTertiary,
+			HorizontalTextAlignment = TextAlignment.Center,
+			LineBreakMode = LineBreakMode.WordWrap,
+			Margin = new Thickness(16.0, 0.0, 16.0, 4.0)
+		});
+
+		Grid sponsorTopActions = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
+			ColumnSpacing = 10.0,
+			Padding = new Thickness(16.0, 8.0, 16.0, 8.0)
+		};
+		Button topSaveSponsorBtn = ActionBtn("保存赞赏码");
+		topSaveSponsorBtn.Clicked += SponsorSave_Clicked;
+		sponsorTopActions.Children.Add(topSaveSponsorBtn);
+		Button topIfdianBtn = PrimaryBtn("爱发电主页");
+		topIfdianBtn.HeightRequest = DV.HeightButtonSm;
+		topIfdianBtn.FontSize = DV.FontButtonSm;
+		topIfdianBtn.Clicked += SponsorIfdian_Clicked;
+		Grid.SetColumn(topIfdianBtn, 1);
+		sponsorTopActions.Children.Add(topIfdianBtn);
+		sponsorTopBody.Children.Add(sponsorTopActions);
+
+		// ===== 卡片 2：性能与加速 =====
 		Border perfCard = SurfaceCard();
 		VerticalStackLayout perfBody = CardBody(perfCard, "性能与加速");
 		content.Children.Add(perfCard);
@@ -1561,29 +1589,9 @@ public class SettingsPage : ContentPage
 		};
 		perfBody.Children.Add(BatteryCard);
 
-		// ===== 卡片 2：补帧与输出 =====
-		Border interpCard = SurfaceCard();
-		VerticalStackLayout interpBody = CardBody(interpCard, "补帧与输出");
-		content.Children.Add(interpCard);
-
-		interpBody.Children.Add(new Label
-		{
-			Text = "静止画面补帧",
-			Style = rowStyle,
-			Margin = new Thickness(16.0, 8.0, 16.0, 0.0)
-		});
-		SkipPills = new PillGroup { Margin = new Thickness(16.0, 8.0, 16.0, 6.0) };
-		interpBody.Children.Add(SkipPills);
-		interpBody.Children.Add(new Label
-		{
-			Text = "画面几乎不动时跳过重复补帧:「开」为默认档,「更保守」只在极接近时跳过,「更省」跳过更积极,「关」逐帧补帧。",
-			Style = hintStyle,
-			Margin = new Thickness(16.0, 0.0, 16.0, 12.0)
-		});
-
-		// ===== 卡片 3：存储与诊断 =====
+		// ===== 卡片 3：存储与日志 =====
 		Border storeCard = SurfaceCard();
-		VerticalStackLayout storeBody = CardBody(storeCard, "存储与诊断");
+		VerticalStackLayout storeBody = CardBody(storeCard, "存储与日志");
 		content.Children.Add(storeCard);
 
 		Grid cacheRow = new Grid
@@ -1781,31 +1789,8 @@ public class SettingsPage : ContentPage
 		{
 			Text = "全部本地处理,不上传数据;模型内置,无在线下载。",
 			Style = hintStyle,
-			Margin = new Thickness(16.0, 0.0, 16.0, 12.0)
+			Margin = new Thickness(16.0, 2.0, 16.0, 10.0)
 		});
-
-		aboutBody.Children.Add(Divider());
-
-		VerticalStackLayout sponsorBlock = new VerticalStackLayout { Spacing = 8.0, Padding = new Thickness(16.0, 12.0, 16.0, 6.0) };
-		sponsorBlock.Children.Add(new Label
-		{
-			Text = "赞赏支持",
-			FontSize = DV.FontLabel,
-			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.TextSecondary
-		});
-		sponsorBlock.Children.Add(new Label
-		{
-			Text = "完全免费,无广告,不上传任何数据。若它帮到你,欢迎自愿赞助。",
-			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
-			LineBreakMode = LineBreakMode.WordWrap,
-			LineHeight = 1.45
-		});
-		Button sponsorBtn = ActionBtn("赞助作者");
-		sponsorBtn.Clicked += SponsorBtn_Clicked;
-		sponsorBlock.Children.Add(sponsorBtn);
-		aboutBody.Children.Add(sponsorBlock);
 
 		scroll.Content = content;
 		Grid.SetRow(scroll, 1);
@@ -2094,7 +2079,7 @@ public class SettingsPage : ContentPage
 		ifdianBtn.Clicked += SponsorIfdian_Clicked;
 		Grid.SetColumnSpan(ifdianBtn, 2);
 		sponsorFooter.Children.Add(ifdianBtn);
-		Button saveSponsorBtn = ActionBtn("保存图片");
+		Button saveSponsorBtn = ActionBtn("保存赞赏码");
 		saveSponsorBtn.Clicked += SponsorSave_Clicked;
 		Grid.SetRow(saveSponsorBtn, 1);
 		sponsorFooter.Children.Add(saveSponsorBtn);
@@ -2131,7 +2116,6 @@ public class SettingsPage : ContentPage
 		Name("GpuAccelCheck", GpuAccelCheck);
 		Name("KeepRow", KeepRow);
 		Name("KeepScreenCheck", KeepScreenCheck);
-		Name("SkipPills", SkipPills);
 		Name("ShowLogRow", ShowLogRow);
 		Name("ShowLogCheck", ShowLogCheck);
 		Name("PerfGearSlider", PerfGearSlider);

@@ -252,12 +252,12 @@ public sealed class VideoJobSpec
 	{
 		if (Kind == VideoJobKind.Interpolate)
 		{
-			string dedup = (Dedup ? ("去重 " + (DedupLevel switch
+			string dedup = (Dedup ? ("去除重复帧 " + (DedupLevel switch
 			{
 				0 => "智能",
 				1 => "动漫",
 				_ => ((DedupAlgo == 1) ? "手动-帧差+SSIM" : ("手动 " + DedupFps + "fps")),
-			})) : "去重 关");
+			})) : "去除重复帧 关");
 			string engine;
 			try
 			{

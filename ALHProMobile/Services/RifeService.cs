@@ -33,13 +33,7 @@ public static class RifeService
 
 	private static int _cfgQuality;
 
-	private static bool _cfgSkipSimilar;
-
-	private static double _cfgThreshold;
-
 	private static long _statSame;
-
-	private static long _statSimilar;
 
 	private static long _statRan;
 
@@ -51,8 +45,6 @@ public static class RifeService
 	[ThreadStatic]
 	private static float[]? _padB;
 
-	private const int SimilarScale = 64;
-
 	private static int QualityWanted
 	{
 		get
@@ -62,30 +54,6 @@ public static class RifeService
 				return AppSettings.InterpQuality;
 			}
 			return _cfgQuality;
-		}
-	}
-
-	private static bool SkipSimilarWanted
-	{
-		get
-		{
-			if (!_cfgCaptured)
-			{
-				return AppSettings.InterpSkipSimilar;
-			}
-			return _cfgSkipSimilar;
-		}
-	}
-
-	private static double ThresholdWanted
-	{
-		get
-		{
-			if (!_cfgCaptured)
-			{
-				return AppSettings.InterpSimilarThreshold;
-			}
-			return _cfgThreshold;
 		}
 	}
 
@@ -430,7 +398,7 @@ public static class RifeService
 		try
 		{
 			int qualityWanted = QualityWanted;
-			return $"模型 {((AppSettings.InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13 均衡")} · 质量档 {((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · 近似跳过 {(SkipSimilarWanted ? $"开(阈值 {ThresholdWanted:0.##}/255)" : "关")} · 线程 {RifeThreads()}({DeviceCapabilities.RifeThreadsNote})";
+			return $"模型 {((AppSettings.InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13 均衡")} · 质量档 {((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · 线程 {RifeThreads()}({DeviceCapabilities.RifeThreadsNote})";
 		}
 		catch
 		{
@@ -444,8 +412,6 @@ public static class RifeService
 		try
 		{
 			_cfgQuality = AppSettings.InterpQuality;
-			_cfgSkipSimilar = AppSettings.InterpSkipSimilar;
-			_cfgThreshold = AppSettings.InterpSimilarThreshold;
 			_cfgCaptured = true;
 		}
 		catch
@@ -454,15 +420,14 @@ public static class RifeService
 		}
 	}
 
-	public static (long same, long similar, long ran) StatsSnapshot()
+	public static (long same, long ran) StatsSnapshot()
 	{
-		return (same: Interlocked.Read(ref _statSame), similar: Interlocked.Read(ref _statSimilar), ran: Interlocked.Read(ref _statRan));
+		return (same: Interlocked.Read(ref _statSame), ran: Interlocked.Read(ref _statRan));
 	}
 
 	public static void ResetStats()
 	{
 		Interlocked.Exchange(ref _statSame, 0L);
-		Interlocked.Exchange(ref _statSimilar, 0L);
 		Interlocked.Exchange(ref _statRan, 0L);
 		Interlocked.Exchange(ref _cfgLogged, 0);
 	}
@@ -478,7 +443,7 @@ public static class RifeService
 			int qualityWanted = QualityWanted;
 			int num = ((qualityWanted == 1) ? HalfDim(w) : w);
 			int num2 = ((qualityWanted == 1) ? HalfDim(h) : h);
-			AppDebug.LogD($"补帧配置: 质量档={((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · RIFE 输入 {num}×{num2}(源 {w}×{h},补边后 {(num + _padAlign - 1) / _padAlign * _padAlign}×{(num2 + _padAlign - 1) / _padAlign * _padAlign}) · 近似跳过={(SkipSimilarWanted ? $"开(阈值 {ThresholdWanted:0.##}/255)" : "关")} · 后端={(AppSettings.GpuAccelerate ? "ncnn GPU" : "ncnn CPU")} · 线程 {RifeThreads()}");
+			AppDebug.LogD($"补帧配置: 质量档={((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · RIFE 输入 {num}×{num2}(源 {w}×{h},补边后 {(num + _padAlign - 1) / _padAlign * _padAlign}×{(num2 + _padAlign - 1) / _padAlign * _padAlign}) · 后端={(AppSettings.GpuAccelerate ? "ncnn GPU" : "ncnn CPU")} · 线程 {RifeThreads()}");
 		}
 		catch
 		{
@@ -757,35 +722,7 @@ public static class RifeService
 	{
 		NativeProbe.RequireNcnn();
 		int qualityWanted = QualityWanted;
-		bool skipSimilarWanted = SkipSimilarWanted;
-		double thresholdWanted = ThresholdWanted;
-		double? num = (skipSimilarWanted ? SmallGrayDiff(img0, img1) : ((double?)null));
-		if (num.HasValue && num.Value <= thresholdWanted)
-		{
-			LogConfigOnce(img0.Width, img0.Height);
-			if (num.Value <= 0.0001)
-			{
-				Interlocked.Increment(ref _statSame);
-			}
-			else
-			{
-				Interlocked.Increment(ref _statSimilar);
-			}
-			if (outputPath == null)
-			{
-				return img0.Copy();
-			}
-			if (jpeg)
-			{
-				FrameTools.SaveJpeg(img0, outputPath);
-			}
-			else
-			{
-				FrameTools.SavePng(img0, outputPath);
-			}
-			return null;
-		}
-		if (!num.HasValue && SamePixels(img0, img1))
+		if (SamePixels(img0, img1))
 		{
 			LogConfigOnce(img0.Width, img0.Height);
 			Interlocked.Increment(ref _statSame);
@@ -864,66 +801,6 @@ public static class RifeService
 	private static SKBitmap HalfSize(SKBitmap src)
 	{
 		return ScaleTo(src, HalfDim(src.Width), HalfDim(src.Height));
-	}
-
-	private static double? SmallGrayDiff(SKBitmap a, SKBitmap b)
-	{
-		try
-		{
-			if (a.Width != b.Width || a.Height != b.Height)
-			{
-				return null;
-			}
-			if (a.ColorType != b.ColorType || a.AlphaType != b.AlphaType)
-			{
-				return null;
-			}
-			int bytesPerPixel = a.Info.BytesPerPixel;
-			int rowBytes = a.RowBytes;
-			if (bytesPerPixel < 3 || rowBytes != b.RowBytes)
-			{
-				return null;
-			}
-			ReadOnlySpan<byte> pixelSpan = a.GetPixelSpan();
-			ReadOnlySpan<byte> pixelSpan2 = b.GetPixelSpan();
-			int width = a.Width;
-			int height = a.Height;
-			if (pixelSpan.Length < (long)rowBytes * (long)height || pixelSpan2.Length < (long)rowBytes * (long)height)
-			{
-				return null;
-			}
-			int num = Math.Max(1, width / 64);
-			int num2 = Math.Max(1, height / 64);
-			long num3 = 0L;
-			int num4 = 0;
-			for (int i = 0; i < 64; i++)
-			{
-				int num5 = i * num2;
-				if (num5 >= height)
-				{
-					break;
-				}
-				int num6 = num5 * rowBytes;
-				for (int j = 0; j < 64; j++)
-				{
-					int num7 = j * num;
-					if (num7 >= width)
-					{
-						break;
-					}
-					int num8 = num6 + num7 * bytesPerPixel;
-					int num9 = pixelSpan[num8] * 77 + pixelSpan[num8 + 1] * 151 + pixelSpan[num8 + 2] * 28 >> 8;
-					int num10 = pixelSpan2[num8] * 77 + pixelSpan2[num8 + 1] * 151 + pixelSpan2[num8 + 2] * 28 >> 8;
-					num3 += Math.Abs(num9 - num10);
-					num4++;
-				}
-			}
-			return (num4 == 0) ? ((double?)null) : new double?((double)num3 / (double)num4);
-		}
-		catch
-		{
-			return null;
-		}
 	}
 
 	private static bool SamePixels(SKBitmap a, SKBitmap b)
