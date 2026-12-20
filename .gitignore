@@ -1,0 +1,56 @@
+# === .NET / MAUI / Android 构建产物 ===
+[Bb]in/
+[Oo]bj/
+**/__XamlGeneratedCode__/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.pdb
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.idea/
+.vscode/
+*.DotSettings.user
+
+# === 签名密钥、证书与本机隐私配置（严防误提交） ===
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+*.cer
+*.crt
+*.der
+*.p8
+*.snk
+.env
+.env.*
+local.properties
+google-services.json
+secrets.json
+*.publishsettings
+*.mobileprovision
+
+# === 日志、缓存与系统临时文件 ===
+*.log
+*.tmp
+*.bak
+*.dmp
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# === 本地历史抢救目录、离线测试/验证目录与一次性脚本（保留本地工作区，不入公开仓库） ===
+/_recovered_*/
+/_*.py
+/_*.cs
+/_*/
+/bench/
+/ACCEL_PLAN.md
+/AUDIT_*.md

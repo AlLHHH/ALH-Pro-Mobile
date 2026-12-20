@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- API 31+（Android 12+）：系统 SplashScreen 直接读 windowSplashScreen* 属性。
+         旧版本只改 windowBackground 会导致 Android 12+ 仍走系统默认浅色底 + 应用图标，
+         与项目 AP 闪屏不一致；这里显式指定 Resizetizer 生成的 #0E0F11 底与 maui_splash 图标。
+         · 不设 maui_splash 属性：保持 ALH.MainActivity 为启动后主题，不触发 MauiAppCompatActivity
+           切到默认 Maui.MainTheme.NoActionBar，状态栏/导航栏/主题色不回退。
+         · 所有色值与 values / values-v27 的 ALH.MainActivity 完全一致。 -->
+    <style name="ALH.MainActivity" parent="Maui.MainTheme.NoActionBar">
+        <item name="android:windowBackground">@drawable/maui_splash</item>
+        <item name="android:windowSplashScreenBackground">@color/maui_splash_color</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/maui_splash</item>
+        <item name="android:statusBarColor">#0E0F11</item>
+        <item name="android:navigationBarColor">#0E0F11</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:navigationBarDividerColor">#0E0F11</item>
+        <item name="android:colorPrimary">#4C8DFF</item>
+        <item name="android:colorAccent">#4C8DFF</item>
+    </style>
+</resources>

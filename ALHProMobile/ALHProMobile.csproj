@@ -1,0 +1,147 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0-android</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>ALHProMobile</RootNamespace>
+    <UseMaui>true</UseMaui>
+    <SingleProject>true</SingleProject>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+
+    <ApplicationTitle>ALH Pro</ApplicationTitle>
+    <ApplicationId>com.alhhh.alhpro</ApplicationId>
+    <ApplicationDisplayVersion>1.0.0</ApplicationDisplayVersion>
+    <ApplicationVersion>45</ApplicationVersion>
+
+    <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
+    <TargetSdkVersion>34</TargetSdkVersion>
+    <AndroidPackageFormat>apk</AndroidPackageFormat>
+    <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
+    <RunAOTCompilation>false</RunAOTCompilation>
+    <PublishTrimmed>false</PublishTrimmed>
+    <AndroidLinkMode>None</AndroidLinkMode>
+    <EnableTrimAnalyzer>false</EnableTrimAnalyzer>
+    <NoWarn>$(NoWarn);CS0108;CS0114;CS0169;CS0414;CS0649;CS8632;CA1416;XA4241;XA4300;XA4211</NoWarn>
+    <IncludeEmulatorAbi Condition="'$(IncludeEmulatorAbi)'==''">false</IncludeEmulatorAbi>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(IncludeEmulatorAbi)'=='true'">
+    <RuntimeIdentifiers>android-arm64;android-arm;android-x64</RuntimeIdentifiers>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      桌面启动图标（原版纯黑白 AP，与电脑免费版 assets/icon.png 及旧 build 25 同源）。分两层由 Resizetizer 生成各密度资源：
+      · Include appicon.svg = 纯黑 #000000 满铺不透明底板（无渐变/描边/透明角，max_chroma=0），
+        生成 adaptive background；Color="#000000" 填实 108dp 外圈与 legacy 背景，确保 100% 不透明纯黑。
+      · ForegroundFile appicon_foreground.svg = 原版粗圆体纯白 #FFFFFF AP 字标、透明底，生成 adaptive foreground，
+        Resizetizer 同时把它写成 <monochrome>；Android 13+ 主题图标保持透明底字标、不变成整块色块。
+      · 图标资源名保持 appicon：AndroidManifest 的 application icon/roundIcon、MainActivity
+        的 Activity 图标声明以及通知回退共用它。
+    -->
+    <MauiIcon Include="Resources\AppIcon\appicon.svg" ForegroundFile="Resources\AppIcon\appicon_foreground.svg" Color="#000000" />
+    <!--
+      Color 必须跟 AppBg / MainActivity / styles.xml 的 #0E0F11 保持一致:
+      冷启动时窗口底色就是它,差一档就会在屏上看到一块比页面更深的方块或二次闪屏。
+    -->
+    <MauiSplashScreen Include="Resources\Splash\splash.svg" Color="#0E0F11" BaseSize="128,128" />
+  </ItemGroup>
+
+  <!--
+    标签栏图标与页头 logo。缺这组 MauiImage 规则时 Resources\Images 下的图片不会进包,
+    代码里 ImageSource.FromFile("icon_upx.png") / FromFile("logo.png") 在真机上只能是空白。
+    SVG 由 Resizetizer 按 24dp 生成各密度 PNG(icon_upx.svg -> drawable*/icon_upx.png),
+    代码里仍按 .png 文件名引用;logo.png 是 512×512 原版纯黑圆角底 + 粗圆体纯白 AP（与电脑免费版 assets/icon.png 一致）,
+    BaseSize 64 覆盖页头 34dp 显示。
+  -->
+  <ItemGroup>
+    <MauiImage Include="Resources\Images\*" />
+    <MauiImage Update="Resources\Images\logo.png" BaseSize="64,64" />
+    <!-- 赞赏码原图 1210x1210 不做多密度缩放，原样保留清晰度供展示扫码 -->
+    <MauiImage Update="Resources\Images\zanshang.jpg" Resize="false" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <AndroidNativeLibrary Include="Platforms\Android\libs\arm64-v8a\*.so" Condition="Exists('Platforms\Android\libs\arm64-v8a')">
+      <Abi>arm64-v8a</Abi>
+    </AndroidNativeLibrary>
+    <AndroidNativeLibrary Include="Platforms\Android\libs\armeabi-v7a\*.so" Condition="Exists('Platforms\Android\libs\armeabi-v7a')">
+      <Abi>armeabi-v7a</Abi>
+    </AndroidNativeLibrary>
+    <AndroidNativeLibrary Include="Platforms\Android\libs\x86_64\*.so" Condition="'$(Configuration)'=='Debug' OR '$(IncludeEmulatorAbi)'=='true'">
+      <Abi>x86_64</Abi>
+    </AndroidNativeLibrary>
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="2.88.8" />
+    <PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="2.88.8" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!--
+      根 Assets 目录的 APK 逻辑路径映射（模型加载根因修复）：
+      · MAUI SingleProject 会把 MonoAndroidAssetsPrefix 设为 Platforms\Android\Assets（不是根 Assets），
+        所以未指定 LogicalName 的 Assets\models\... 会被 AndroidComputeResPaths 打进
+        APK 的 assets/Assets/models/...（多出一层 Assets）；而 MobileModels.EnsureAsync() 调
+        FileSystem.OpenAppPackageFileAsync("models/...")，UpscaleService / RifeService 的加载名也全是
+        models/...，运行时直接 FileNotFoundException。
+      · LogicalName 去掉物理前缀 Assets\，得到 assets/models/upx/...、assets/models/video/...，
+        与代码逻辑名逐字一致（大小写敏感）。默认 AndroidAsset 仅扫 Platforms\Android\Assets（当前无文件），
+        不会与这里重复；新增模型文件放进 Assets\models 会被自动映射，无需改 csproj。
+    -->
+    <AndroidAsset Include="Assets\**\*" LogicalName="%(RecursiveDir)%(Filename)%(Extension)" Condition="Exists('Assets')" />
+    <!-- 复用同一份官方赞赏码原图到 APK assets/zanshang.jpg，供「保存图片」通过 OpenAppPackageFileAsync 无损存相册 -->
+    <AndroidAsset Include="Resources\Images\zanshang.jpg" LogicalName="zanshang.jpg" Condition="Exists('Resources\Images\zanshang.jpg')" />
+  </ItemGroup>
+
+  <!--
+    启动图标增量缓存兜底（Resizetizer 8.0.100）：
+    · 它的 MSBuild 目标只把 Include 的 appicon.svg 列入 Inputs，不跟踪 ForegroundFile 的内容；
+      只改 appicon_foreground.svg 时 ResizetizeImages 会被跳过（实测）。
+    · 它的内部重绘又按「输出 PNG 时间戳 > 源文件时间戳」跳过；只改 csproj 的 Color 或重命名
+      ForegroundFile 时，旧 PNG 会留在 obj，甚至可能被打进 APK。
+    因此任一图标来源（本 csproj / 两个 SVG）比本标记新时，删掉 appicon 在 resizetizer 的旧位图、
+    XML 与 flat 中间体，并删 mauiimage.stamp 让 ResizetizeImages 重新生成全部启动图标。
+    这里只写 obj 中间目录，不碰源码/Resources。
+  -->
+  <Target Name="_ALHInvalidateLauncherIconCache"
+          BeforeTargets="ResizetizeImages"
+          Inputs="$(MSBuildProjectFullPath);Resources\AppIcon\appicon.svg;Resources\AppIcon\appicon_foreground.svg;Resources\AppIcon\legacy\mipmap-mdpi\appicon.png;Resources\AppIcon\legacy\mipmap-hdpi\appicon.png;Resources\AppIcon\legacy\mipmap-xhdpi\appicon.png;Resources\AppIcon\legacy\mipmap-xxhdpi\appicon.png;Resources\AppIcon\legacy\mipmap-xxxhdpi\appicon.png;Resources\AppIcon\legacy\mipmap-mdpi\appicon_round.png;Resources\AppIcon\legacy\mipmap-hdpi\appicon_round.png;Resources\AppIcon\legacy\mipmap-xhdpi\appicon_round.png;Resources\AppIcon\legacy\mipmap-xxhdpi\appicon_round.png;Resources\AppIcon\legacy\mipmap-xxxhdpi\appicon_round.png"
+          Outputs="$(IntermediateOutputPath)alh-launcher-icon.stamp">
+    <ItemGroup>
+      <_ALHStaleLauncherIcon Include="$(IntermediateOutputPath)resizetizer\r\mipmap-*\appicon*.png" />
+      <_ALHStaleLauncherIcon Include="$(IntermediateOutputPath)resizetizer\r\mipmap-anydpi-v26\appicon*.xml" />
+      <_ALHStaleLauncherIcon Include="$(IntermediateOutputPath)resizetizer\flat\mipmap-*_appicon*.flat" />
+    </ItemGroup>
+    <Delete Files="@(_ALHStaleLauncherIcon)" />
+    <Delete Files="$(IntermediateOutputPath)mauiimage.stamp" />
+    <Touch Files="$(IntermediateOutputPath)alh-launcher-icon.stamp" AlwaysCreate="true" />
+  </Target>
+
+  <!--
+    Legacy / Round 启动图标字高与 Adaptive 72dp 可见区同规对齐（44% ± 1%，居中 <= 0.5px）：
+    Resizetizer 8.0.100 生成 48dp legacy/round 时会直接按 108dp 全画布等比缩小 foreground，
+    导致 legacy/round 的 AP 字高只有 ~27.6%（比 Adaptive 72dp 可见区小整整 1/3）。
+    本目标紧跟 ResizetizeImages 之后，用像素级校准的 5 密度 legacy/round PNG 替换中间目录中的对应文件，
+    同时保留 Resizetizer 生成的 adaptive background / foreground / mipmap-anydpi-v26/*.xml 不动。
+  -->
+  <Target Name="_ALHApplyAlignedLegacyLauncherIcons"
+          AfterTargets="ResizetizeImages"
+          BeforeTargets="UpdateAndroidResources;_CompileResources;_CompileResourcesToFlatFiles">
+    <ItemGroup>
+      <_ALHAlignedLegacyIcon Include="Resources\AppIcon\legacy\mipmap-*\appicon*.png" />
+      <_ALHStaleLegacyFlat Include="$(IntermediateOutputPath)resizetizer\flat\mipmap-*_appicon.png.flat" />
+      <_ALHStaleLegacyFlat Include="$(IntermediateOutputPath)resizetizer\flat\mipmap-*_appicon_round.png.flat" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_ALHAlignedLegacyIcon)"
+          DestinationFiles="@(_ALHAlignedLegacyIcon->'$(IntermediateOutputPath)resizetizer\r\%(RecursiveDir)%(Filename)%(Extension)')"
+          OverwriteReadOnlyFiles="true"
+          SkipUnchangedFiles="false" />
+    <Delete Files="@(_ALHStaleLegacyFlat)" />
+  </Target>
+
+</Project>

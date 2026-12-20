@@ -1,0 +1,447 @@
+using System;
+using System.Runtime.InteropServices;
+
+namespace ALHProMobile.Services;
+
+public sealed class NcnnNet : IDisposable
+{
+	[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+	private delegate int RegisterFn(nint net);
+
+	[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+	private delegate void SetThreadsFn(int n);
+
+	[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+	private delegate void GetStatsFn(nint calls, nint parallelCalls, nint us, nint megapixels, nint threads);
+
+	[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+	private delegate nint BuildTagFn();
+
+	[UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+	private delegate void ResetFn();
+
+	private nint _net;
+
+	private readonly object _runLock = new object();
+
+	private readonly nint _opt;
+
+	private readonly string _inName;
+
+	private readonly string _outName;
+
+	private static nint _warpRegister;
+
+	private static nint _warpSetThreads;
+
+	private static nint _warpGetStats;
+
+	private static nint _warpBuildTag;
+
+	private static nint _warpReset;
+
+	public bool VulkanActive { get; private set; }
+
+	public string Note { get; private set; } = "";
+
+	private NcnnNet(nint net, nint opt, string inName, string outName, bool vulkan, string note)
+	{
+		_net = net;
+		_opt = opt;
+		_inName = inName;
+		_outName = outName;
+		VulkanActive = vulkan;
+		Note = note;
+	}
+
+	public static NcnnNet Create(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true)
+	{
+		NcnnCpu.EnsureProbed();
+		nint num = NcnnNative.ncnn_net_create();
+		if (num == IntPtr.Zero)
+		{
+			throw new InvalidOperationException("ncnn_net_create 返回空");
+		}
+		bool flag = false;
+		try
+		{
+			if (registerRifeWarp)
+			{
+				RegisterRifeWarp(num, threads);
+			}
+			nint opt = NcnnNative.ncnn_net_get_option(num);
+			if (opt == IntPtr.Zero)
+			{
+				// 拿不到 option 指针后续会往原生空指针里写线程数/GPU 开关,那是直接 SIGSEGV。
+				throw new InvalidOperationException("ncnn_net_get_option 返回空");
+			}
+			NcnnNative.ncnn_option_set_num_threads(opt, Math.Max(1, threads));
+			int num2 = -1;
+			if (wantVulkan)
+			{
+				NcnnNative.ncnn_option_set_use_vulkan_compute(opt, 1);
+				if (!gpuFp16)
+				{
+					NcnnNative.ncnn_option_set_use_fp16_packed(opt, 0);
+					NcnnNative.ncnn_option_set_use_fp16_storage(opt, 0);
+					NcnnNative.ncnn_option_set_use_fp16_arithmetic(opt, 0);
+				}
+				num2 = NcnnCpu.VulkanDeviceCount();
+				flag = NcnnNative.ncnn_option_get_use_vulkan_compute(opt) != 0 && num2 > 0;
+			}
+			int num3 = NcnnNative.ncnn_net_load_param(num, paramPath);
+			if (num3 != 0)
+			{
+				throw new InvalidOperationException($"ncnn_net_load_param 失败({num3}): {paramPath}");
+			}
+			int num4 = NcnnNative.ncnn_net_load_model(num, binPath);
+			if (num4 != 0)
+			{
+				throw new InvalidOperationException($"ncnn_net_load_model 失败({num4}): {binPath}");
+			}
+			int num5 = NcnnNative.ncnn_net_get_input_count(num);
+			int num6 = NcnnNative.ncnn_net_get_output_count(num);
+			if (num5 < 1)
+			{
+				throw new InvalidOperationException("模型没有输入");
+			}
+			if (num6 < 1)
+			{
+				throw new InvalidOperationException("模型没有输出");
+			}
+			string text = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_input_name(num, 0)) ?? "";
+			string text2 = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_output_name(num, 0)) ?? "";
+			string value = (flag ? $"Vulkan/GPU,设备{num2}{(gpuFp16 ? "" : " fp16关")}" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU"));
+			string note = $"ncnn({value}) 线程{threads} 输入[{text}] 输出[{text2}]/{num6}个";
+			return new NcnnNet(num, opt, text, text2, flag, note);
+		}
+		catch
+		{
+			NcnnNative.ncnn_net_destroy(num);
+			throw;
+		}
+	}
+
+	public float[] Run(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC)
+	{
+		// 同一张 net 可能被两个用户同时用(视频作业 + 图片放大页):ncnn 的 Extractor/convert_packing
+		// 都挂在同一张 net 的 option 上,并发跑会踩原生数据。这里按 net 串行,锁很轻(只包住一次推理)。
+		lock (_runLock)
+		{
+			return RunCore(nchw, w, h, c, out outW, out outH, out outC);
+		}
+	}
+
+	private float[] RunCore(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC)
+	{
+		outW = (outH = (outC = 0));
+		nint net = _net;
+		if (net == IntPtr.Zero)
+		{
+			throw new ObjectDisposedException("NcnnNet");
+		}
+		nint num = IntPtr.Zero;
+		nint mat = IntPtr.Zero;
+		nint num2 = IntPtr.Zero;
+		try
+		{
+			num = NcnnNative.ncnn_mat_create_3d(w, h, c, IntPtr.Zero);
+			if (num == IntPtr.Zero)
+			{
+				throw new InvalidOperationException("ncnn_mat_create_3d 失败");
+			}
+			WriteMat(num, nchw, w, h, c);
+			num2 = NcnnNative.ncnn_extractor_create(net);
+			if (num2 == IntPtr.Zero)
+			{
+				throw new InvalidOperationException("ncnn_extractor_create 失败");
+			}
+			int num3 = NcnnNative.ncnn_extractor_input(num2, _inName, num);
+			if (num3 != 0)
+			{
+				throw new InvalidOperationException($"ncnn_extractor_input 失败({num3})");
+			}
+			int num4 = NcnnNative.ncnn_extractor_extract(num2, _outName, out mat);
+			if (num4 != 0 || mat == IntPtr.Zero)
+			{
+				throw new InvalidOperationException($"ncnn_extractor_extract 失败({num4})");
+			}
+			return ReadMat(mat, out outW, out outH, out outC);
+		}
+		finally
+		{
+			if (num2 != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_extractor_destroy(num2);
+			}
+			if (num != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_mat_destroy(num);
+			}
+			if (mat != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_mat_destroy(mat);
+			}
+		}
+	}
+
+	private static void RegisterRifeWarp(nint net, int threads)
+	{
+		if (_warpRegister == IntPtr.Zero)
+		{
+			nint handle = NativeLibrary.Load("librifewarp.so");
+			_warpRegister = NativeLibrary.GetExport(handle, "rife_warp_register");
+			NativeLibrary.TryGetExport(handle, "rife_warp_set_threads", out _warpSetThreads);
+			NativeLibrary.TryGetExport(handle, "rife_warp_get_stats", out _warpGetStats);
+			NativeLibrary.TryGetExport(handle, "rife_warp_build_tag", out _warpBuildTag);
+			NativeLibrary.TryGetExport(handle, "rife_warp_reset_stats", out _warpReset);
+		}
+		try
+		{
+			if (_warpSetThreads != IntPtr.Zero)
+			{
+				Marshal.GetDelegateForFunctionPointer<SetThreadsFn>(_warpSetThreads)(Math.Max(1, threads));
+			}
+		}
+		catch (Exception ex)
+		{
+			AppDebug.Log("补帧 warp 层设线程数失败(不影响正确性,退串行):" + ex.GetType().Name);
+		}
+		int num = Marshal.GetDelegateForFunctionPointer<RegisterFn>(_warpRegister)(net);
+		if (num != 0)
+		{
+			throw new InvalidOperationException($"rife_warp_register 失败({num}):补帧缺 rife.Warp 层,模型加载不了");
+		}
+	}
+
+	public static void ResetWarpStats()
+	{
+		if (_warpReset == IntPtr.Zero)
+		{
+			return;
+		}
+		try
+		{
+			Marshal.GetDelegateForFunctionPointer<ResetFn>(_warpReset)();
+		}
+		catch
+		{
+		}
+	}
+
+	public static string? WarpStatsLine(double interpMs = 0.0)
+	{
+		if (_warpGetStats == IntPtr.Zero)
+		{
+			return null;
+		}
+		nint num = IntPtr.Zero;
+		try
+		{
+			num = Marshal.AllocHGlobal(20);
+			Marshal.GetDelegateForFunctionPointer<GetStatsFn>(_warpGetStats)(num, num + 4, num + 8, num + 12, num + 16);
+			uint num2 = (uint)Marshal.ReadInt32(num);
+			uint value = (uint)Marshal.ReadInt32(num + 4);
+			uint num3 = (uint)Marshal.ReadInt32(num + 8);
+			uint num4 = (uint)Marshal.ReadInt32(num + 12);
+			if (num2 == 0)
+			{
+				return "warp 层:本次没在 CPU 上跑过(这趟没走 ncnn 补帧,或者它跑在 GPU 上)";
+			}
+			double num5 = (double)num3 / 1000.0;
+			return $"warp 层(RIFE 采样):{num2} 次 · 并行 {value} 次 · {num5:0.##} ms" + ((interpMs > 0.0) ? $"(占补帧 {num5 * 100.0 / interpMs:0.#}%)" : "") + $" · 像素 {(double)num4 / 1000.0:0.#}G";
+		}
+		catch (Exception ex)
+		{
+			AppDebug.Log("读 warp 层计数失败:" + ex.GetType().Name);
+			return null;
+		}
+		finally
+		{
+			if (num != IntPtr.Zero)
+			{
+				Marshal.FreeHGlobal(num);
+			}
+		}
+	}
+
+	public static string? WarpBuildTag()
+	{
+		if (_warpBuildTag == IntPtr.Zero)
+		{
+			return null;
+		}
+		try
+		{
+			return Marshal.PtrToStringAnsi(Marshal.GetDelegateForFunctionPointer<BuildTagFn>(_warpBuildTag)());
+		}
+		catch
+		{
+			return null;
+		}
+	}
+
+	private static void WriteMat(nint mat, float[] nchw, int w, int h, int c)
+	{
+		nint num = NcnnNative.ncnn_mat_get_data(mat);
+		if (num == IntPtr.Zero)
+		{
+			throw new InvalidOperationException("输入 Mat 取不到数据指针");
+		}
+		long num2 = (long)NcnnNative.ncnn_mat_get_cstep(mat);
+		int num3 = w * h;
+		if (num2 == num3)
+		{
+			Marshal.Copy(nchw, 0, num, nchw.Length);
+			return;
+		}
+		for (int i = 0; i < c; i++)
+		{
+			Marshal.Copy(nchw, i * num3, num + (nint)(i * num2 * 4), num3);
+		}
+	}
+
+	private float[] ReadMat(nint mat, out int ow, out int oh, out int oc)
+	{
+		ow = (oh = (oc = 0));
+		nint dst = IntPtr.Zero;
+		try
+		{
+			nint mat2 = mat;
+			if (NcnnNative.ncnn_mat_get_elempack(mat) != 1)
+			{
+				NcnnNative.ncnn_convert_packing(mat, out dst, 1, _opt);
+				if (dst == IntPtr.Zero)
+				{
+					throw new InvalidOperationException($"输出是打包布局(elempack={NcnnNative.ncnn_mat_get_elempack(mat)})且解包失败");
+				}
+				mat2 = dst;
+			}
+			ow = NcnnNative.ncnn_mat_get_w(mat2);
+			oh = NcnnNative.ncnn_mat_get_h(mat2);
+			oc = NcnnNative.ncnn_mat_get_c(mat2);
+			int num = NcnnNative.ncnn_mat_get_elempack(mat2);
+			ulong num2 = NcnnNative.ncnn_mat_get_elemsize(mat2);
+			ulong num3 = NcnnNative.ncnn_mat_get_cstep(mat2);
+			nint num4 = NcnnNative.ncnn_mat_get_data(mat2);
+			if (num4 == IntPtr.Zero)
+			{
+				throw new InvalidOperationException("输出在 GPU 上且 C API 无 download 接口(取不到数据)");
+			}
+			if (num != 1 || num2 != 4)
+			{
+				throw new InvalidOperationException($"输出不是紧凑 fp32(elempack={num}, elemsize={num2})");
+			}
+			int num5 = ow * oh;
+			float[] array = new float[num5 * oc];
+			if (num3 == (ulong)num5)
+			{
+				Marshal.Copy(num4, array, 0, array.Length);
+			}
+			else
+			{
+				for (int i = 0; i < oc; i++)
+				{
+					Marshal.Copy(num4 + (nint)((long)i * (long)num3 * 4), array, i * num5, num5);
+				}
+			}
+			return array;
+		}
+		finally
+		{
+			if (dst != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_mat_destroy(dst);
+			}
+		}
+	}
+
+	public float[] RunMulti(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC)
+	{
+		lock (_runLock)
+		{
+			return RunMultiCore(names, data, w, h, c, out outW, out outH, out outC);
+		}
+	}
+
+	private float[] RunMultiCore(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC)
+	{
+		outW = (outH = (outC = 0));
+		nint net = _net;
+		if (net == IntPtr.Zero)
+		{
+			throw new ObjectDisposedException("NcnnNet");
+		}
+		nint[] array = new nint[names.Length];
+		nint mat = IntPtr.Zero;
+		nint num = IntPtr.Zero;
+		try
+		{
+			for (int i = 0; i < names.Length; i++)
+			{
+				array[i] = ((c[i] <= 1 && h[i] <= 1) ? NcnnNative.ncnn_mat_create_1d(w[i], IntPtr.Zero) : NcnnNative.ncnn_mat_create_3d(w[i], h[i], c[i], IntPtr.Zero));
+				if (array[i] == IntPtr.Zero)
+				{
+					throw new InvalidOperationException("创建输入 Mat 失败: " + names[i]);
+				}
+				WriteMat(array[i], data[i], w[i], h[i], c[i]);
+			}
+			num = NcnnNative.ncnn_extractor_create(net);
+			if (num == IntPtr.Zero)
+			{
+				throw new InvalidOperationException("ncnn_extractor_create 失败");
+			}
+			for (int j = 0; j < names.Length; j++)
+			{
+				int num2 = NcnnNative.ncnn_extractor_input(num, names[j], array[j]);
+				if (num2 != 0)
+				{
+					throw new InvalidOperationException($"ncnn_extractor_input({names[j]}) 失败({num2})");
+				}
+			}
+			int num3 = NcnnNative.ncnn_extractor_extract(num, _outName, out mat);
+			if (num3 != 0 || mat == IntPtr.Zero)
+			{
+				throw new InvalidOperationException($"ncnn_extractor_extract 失败({num3})");
+			}
+			return ReadMat(mat, out outW, out outH, out outC);
+		}
+		finally
+		{
+			if (num != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_extractor_destroy(num);
+			}
+			for (int k = 0; k < array.Length; k++)
+			{
+				if (array[k] != IntPtr.Zero)
+				{
+					NcnnNative.ncnn_mat_destroy(array[k]);
+				}
+			}
+			if (mat != IntPtr.Zero)
+			{
+				NcnnNative.ncnn_mat_destroy(mat);
+			}
+		}
+	}
+
+	public void Dispose()
+	{
+		// 与推理共用一把锁:即使调用方算错了"net 已没人用",也不会在推理中把 net 销毁(原生 use-after-free)。
+		lock (_runLock)
+		{
+			if (_net != IntPtr.Zero)
+			{
+				try
+				{
+					NcnnNative.ncnn_net_destroy(_net);
+				}
+				catch
+				{
+				}
+				_net = IntPtr.Zero;
+			}
+		}
+	}
+}

@@ -1,0 +1,371 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Text.Json.Serialization;
+
+namespace ALHProMobile.Services;
+
+/// <summary>视频作业种类。补帧与超分是两个独立作业,互斥执行。</summary>
+public enum VideoJobKind
+{
+	Interpolate = 1,
+	Upscale = 2
+}
+
+public enum VideoJobState
+{
+	Queued = 0,
+	Running = 1,
+	Paused = 2,
+	Canceling = 3,
+	Canceled = 4,
+	Failed = 5,
+	Completed = 6,
+	Interrupted = 7
+}
+
+/// <summary>
+/// 一次视频作业的参数快照。界面层只通过 <see cref="CreateInterp"/> /
+/// <see cref="CreateUpscale"/> 构造,避免把补帧参数带进超分作业(或反过来)。
+/// 参数按现有 VideoService.VideoOptions 一一对应,老页面/老日志不受影响。
+/// </summary>
+public sealed class VideoJobSpec
+{
+	public const int CurrentSchemaVersion = 1;
+
+	public int SchemaVersion { get; set; } = CurrentSchemaVersion;
+
+	public VideoJobKind Kind { get; set; }
+
+	public string InputPath { get; set; } = "";
+
+	/// <summary>留空时由队列在缓存目录生成 vidout_ 前缀的临时输出。</summary>
+	public string OutputPath { get; set; } = "";
+
+	public bool HighQuality { get; set; }
+
+	/// <summary>0=关 1=自动 2=始终按真实时间轴。</summary>
+	public int VfrMode { get; set; } = 1;
+
+	// ---- 补帧作业参数(超分作业忽略) ----
+
+	public int InterpFactor { get; set; } = 2;
+
+	public bool Dedup { get; set; }
+
+	public int DedupLevel { get; set; }
+
+	public int DedupSmart { get; set; }
+
+	public int DedupAnime { get; set; }
+
+	public int DedupFps { get; set; } = 12;
+
+	public int DedupAlgo { get; set; }
+
+	public double DedupSadThr { get; set; } = 3.0;
+
+	public double DedupSsimThr { get; set; } = 0.97;
+
+	/// <summary>-1 = 沿用设置里的补帧引擎;0 = RIFE;1 = ALH Frame。补帧作业才生效。</summary>
+	public int InterpEngine { get; set; } = -1;
+
+	/// <summary>-1 = 沿用设置里的 ALH 档位;0 = Lite;1 = 标准;2 = Pro。只在引擎为 ALH Frame 时生效。</summary>
+	public int AlhTier { get; set; } = -1;
+
+	public bool SceneCutEnabled { get; set; } = true;
+
+	public int SceneCut { get; set; } = 40;
+
+	// ---- 超分作业参数(补帧作业忽略) ----
+
+	public double UpscaleScale { get; set; } = 2.0;
+
+	/// <summary>-1=沿用设置里的「视频模型」;0/1 对应 UpscaleService.ModelList 前两项。</summary>
+	public int UpscaleModel { get; set; } = -1;
+
+	public int Denoise { get; set; }
+
+	public int Sharpen { get; set; }
+
+	public int Clarity { get; set; }
+
+	public int Unsharp { get; set; }
+
+	public int Dehaze { get; set; }
+
+	public int Detail { get; set; }
+
+	public int Deblur { get; set; }
+
+	[JsonIgnore]
+	public string KindName => ((Kind == VideoJobKind.Interpolate) ? "补帧" : "超分");
+
+	public static VideoJobSpec CreateInterp(string inputPath, int factor = 2)
+	{
+		VideoJobSpec videoJobSpec = new VideoJobSpec();
+		videoJobSpec.Kind = VideoJobKind.Interpolate;
+		videoJobSpec.InputPath = inputPath ?? "";
+		videoJobSpec.InterpFactor = factor;
+		videoJobSpec.UpscaleScale = 1.0;
+		return videoJobSpec.Normalize();
+	}
+
+	public static VideoJobSpec CreateUpscale(string inputPath, double scale = 2.0)
+	{
+		VideoJobSpec videoJobSpec = new VideoJobSpec();
+		videoJobSpec.Kind = VideoJobKind.Upscale;
+		videoJobSpec.InputPath = inputPath ?? "";
+		videoJobSpec.UpscaleScale = scale;
+		videoJobSpec.InterpFactor = 2;
+		return videoJobSpec.Normalize();
+	}
+
+	public VideoJobSpec Clone()
+	{
+		return (VideoJobSpec)MemberwiseClone();
+	}
+
+	/// <summary>把外部传入/历史文件里读到的值收进合法区间;可重复调用。</summary>
+	public VideoJobSpec Normalize()
+	{
+		SchemaVersion = CurrentSchemaVersion;
+		InputPath ??= "";
+		OutputPath ??= "";
+		InterpFactor = Math.Clamp(InterpFactor, 2, 4);
+		VfrMode = Math.Clamp(VfrMode, 0, 2);
+		DedupLevel = Math.Clamp(DedupLevel, 0, 2);
+		DedupSmart = Math.Clamp(DedupSmart, 0, 2);
+		DedupAnime = Math.Clamp(DedupAnime, 0, 4);
+		DedupFps = Math.Clamp(DedupFps, 1, 120);
+		DedupAlgo = Math.Clamp(DedupAlgo, 0, 1);
+		DedupSadThr = ClampDouble(DedupSadThr, 0.5, 10.0, 3.0);
+		DedupSsimThr = ClampDouble(DedupSsimThr, 0.9, 0.999, 0.97);
+		InterpEngine = Math.Clamp(InterpEngine, -1, 1);
+		AlhTier = Math.Clamp(AlhTier, -1, 2);
+		SceneCut = Math.Clamp(SceneCut, 0, 100);
+		UpscaleScale = ClampDouble(UpscaleScale, 1.0, 4.0, 2.0);
+		UpscaleModel = Math.Clamp(UpscaleModel, -1, 1);
+		Denoise = Math.Clamp(Denoise, 0, 3);
+		Sharpen = Math.Clamp(Sharpen, 0, 100);
+		Clarity = Math.Clamp(Clarity, 0, 100);
+		Unsharp = Math.Clamp(Unsharp, 0, 100);
+		Dehaze = Math.Clamp(Dehaze, 0, 100);
+		Detail = Math.Clamp(Detail, 0, 100);
+		Deblur = Math.Clamp(Deblur, 0, 100);
+		return this;
+	}
+
+	/// <summary>返回空串表示参数可用;否则是给界面直接显示的中文原因。</summary>
+	public string Validate()
+	{
+		if (Kind != VideoJobKind.Interpolate && Kind != VideoJobKind.Upscale)
+		{
+			return "作业类型不合法";
+		}
+		if (string.IsNullOrWhiteSpace(InputPath))
+		{
+			return "没有选择视频文件";
+		}
+		try
+		{
+			if (!File.Exists(InputPath))
+			{
+				return "视频文件不存在或已被移走: " + Path.GetFileName(InputPath);
+			}
+		}
+		catch (Exception ex)
+		{
+			return "读取视频文件失败: " + ex.Message.Split('\n')[0];
+		}
+		if (Kind == VideoJobKind.Interpolate)
+		{
+			if (InterpFactor < 2 || InterpFactor > 4)
+			{
+				return "补帧倍数只支持 2x / 4x";
+			}
+		}
+		else if (double.IsNaN(UpscaleScale) || double.IsInfinity(UpscaleScale) || UpscaleScale < 1.0 || UpscaleScale > 4.0)
+		{
+			return "超分倍率需在 1.0 ~ 4.0 之间";
+		}
+		return "";
+	}
+
+	/// <summary>
+	/// 转成老处理流程的参数。这里用 Kind 强制互斥:补帧作业的放大/增强一律清零,
+	/// 超分作业的补帧/去重/转场一律关掉,保证不会顺带执行另一条引擎。
+	/// </summary>
+	public VideoService.VideoOptions ToVideoOptions()
+	{
+		VideoService.VideoOptions videoOptions = new VideoService.VideoOptions();
+		videoOptions.HighQuality = HighQuality;
+		videoOptions.VfrMode = VfrMode;
+		if (Kind == VideoJobKind.Interpolate)
+		{
+			videoOptions.Upscale = false;
+			videoOptions.UpscaleScale = 1.0;
+			videoOptions.UpscaleModel = -1;
+			videoOptions.Interpolate = true;
+			videoOptions.InterpFactor = InterpFactor;
+			videoOptions.InterpEngine = InterpEngine;
+			videoOptions.AlhTier = AlhTier;
+			videoOptions.SceneCutEnabled = SceneCutEnabled;
+			videoOptions.SceneCut = SceneCut;
+			videoOptions.Dedup = Dedup;
+			videoOptions.DedupLevel = DedupLevel;
+			videoOptions.DedupSmart = DedupSmart;
+			videoOptions.DedupAnime = DedupAnime;
+			videoOptions.DedupFps = DedupFps;
+			videoOptions.DedupAlgo = DedupAlgo;
+			videoOptions.DedupSadThr = DedupSadThr;
+			videoOptions.DedupSsimThr = DedupSsimThr;
+			videoOptions.Denoise = 0;
+			videoOptions.Clarity = 0;
+			videoOptions.Sharpen = 0;
+			videoOptions.Unsharp = 0;
+			videoOptions.Dehaze = 0;
+			videoOptions.Detail = 0;
+			videoOptions.Deblur = 0;
+			return videoOptions;
+		}
+		videoOptions.Upscale = true;
+		videoOptions.UpscaleScale = UpscaleScale;
+		videoOptions.UpscaleModel = UpscaleModel;
+		videoOptions.Interpolate = false;
+		videoOptions.InterpFactor = 2;
+		videoOptions.SceneCutEnabled = false;
+		videoOptions.SceneCut = 0;
+		videoOptions.Dedup = false;
+		videoOptions.DedupLevel = 0;
+		videoOptions.Denoise = Denoise;
+		videoOptions.Clarity = Clarity;
+		videoOptions.Sharpen = Sharpen;
+		videoOptions.Unsharp = Unsharp;
+		videoOptions.Dehaze = Dehaze;
+		videoOptions.Detail = Detail;
+		videoOptions.Deblur = Deblur;
+		return videoOptions;
+	}
+
+	public string Describe()
+	{
+		if (Kind == VideoJobKind.Interpolate)
+		{
+			string dedup = (Dedup ? ("去重 " + (DedupLevel switch
+			{
+				0 => "智能",
+				1 => "动漫",
+				_ => ((DedupAlgo == 1) ? "手动-帧差+SSIM" : ("手动 " + DedupFps + "fps")),
+			})) : "去重 关");
+			string engine;
+			try
+			{
+				int num = ((InterpEngine >= 0) ? InterpEngine : AppSettings.InterpEngine);
+				// 作业快照优先(逐任务选引擎/档位);只有快照是 -1 时才回退全局设置的摘要。
+				engine = ((num == 1) ? ((AlhTier >= 0) ? ("ALH·" + AlhTierLabel(AlhTier)) : AlhFlowService.ConfigSummary()) : RifeService.ConfigSummary());
+			}
+			catch
+			{
+				engine = "引擎参数未知";
+			}
+			return $"输入 {Path.GetFileName(InputPath)} · {InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · {(HighQuality ? "高质量" : "标准")} · {engine} · 输出保持源分辨率与源时间轴";
+		}
+		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
+		string model = UpscaleService.ModelList[Math.Clamp(modelIndex, 0, UpscaleService.ModelList.Length - 1)].Label;
+		return $"输入 {Path.GetFileName(InputPath)} · {UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · {(HighQuality ? "高质量" : "标准")} · 输出保持源帧率与源时间轴";
+	}
+
+	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>
+	private static string AlhTierLabel(int tier)
+	{
+		return Math.Clamp(tier, 0, 2) switch
+		{
+			0 => "Lite", 
+			2 => "Pro", 
+			_ => "标准", 
+		};
+	}
+
+	private static double ClampDouble(double value, double min, double max, double fallback)
+	{
+		if (double.IsNaN(value) || double.IsInfinity(value))
+		{
+			return fallback;
+		}
+		return Math.Clamp(value, min, max);
+	}
+}
+
+/// <summary>作业运行记录,同时作为历史持久化单元。</summary>
+public sealed class VideoJob
+{
+	public string Id { get; set; } = "";
+
+	public VideoJobSpec Spec { get; set; } = new VideoJobSpec();
+
+	public int Attempt { get; set; } = 1;
+
+	/// <summary>重试时记录原作业 Id,便于历史里串起来。</summary>
+	public string RetryOfJobId { get; set; } = "";
+
+	public VideoJobState State { get; set; }
+
+	public int Progress { get; set; }
+
+	public string Message { get; set; } = "";
+
+	public string OutputPath { get; set; } = "";
+
+	/// <summary>开跑时写入的引擎/模型/档位摘要,老日志和用户反馈里能直接看出跑了什么。</summary>
+	public string OptionsNote { get; set; } = "";
+
+	public string Error { get; set; } = "";
+
+	public DateTime CreatedAt { get; set; }
+
+	public DateTime StartedAt { get; set; }
+
+	public DateTime FinishedAt { get; set; }
+
+	public long ElapsedMs { get; set; }
+
+	[JsonIgnore]
+	public bool IsTerminal => ((State == VideoJobState.Completed) || (State == VideoJobState.Failed) || (State == VideoJobState.Canceled) || (State == VideoJobState.Interrupted));
+
+	[JsonIgnore]
+	public bool CanRetry => ((State == VideoJobState.Failed) || (State == VideoJobState.Canceled) || (State == VideoJobState.Interrupted));
+
+	[JsonIgnore]
+	public bool IsActive => ((State == VideoJobState.Queued) || (State == VideoJobState.Running) || (State == VideoJobState.Paused) || (State == VideoJobState.Canceling));
+
+	[JsonIgnore]
+	public string StateName => State switch
+	{
+		VideoJobState.Queued => "排队中",
+		VideoJobState.Running => "处理中",
+		VideoJobState.Paused => "已暂停",
+		VideoJobState.Canceling => "取消中",
+		VideoJobState.Canceled => "已取消",
+		VideoJobState.Failed => "失败",
+		VideoJobState.Completed => "完成",
+		_ => "中断",
+	};
+
+	[JsonIgnore]
+	public long LastProgressTick { get; set; }
+
+	public VideoJob Clone()
+	{
+		VideoJob videoJob = (VideoJob)MemberwiseClone();
+		videoJob.Spec = ((Spec == null) ? new VideoJobSpec() : Spec.Clone());
+		return videoJob;
+	}
+}
+
+public sealed class VideoJobHistoryFile
+{
+	public int SchemaVersion { get; set; } = VideoJobSpec.CurrentSchemaVersion;
+
+	public List<VideoJob> Jobs { get; set; } = new List<VideoJob>();
+}

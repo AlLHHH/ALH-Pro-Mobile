@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- ALH Pro 桌面启动图标 · 自适应背景层（原版纯黑底）
+     与电脑免费版 assets/icon.png 及旧版 build 25 保持一致：
+       · 100% 不透明纯黑 #000000 满铺底板（无渐变、无灰蓝偏色、无描边、max_chroma=0）
+       · 配合 csproj Color="#000000"，确保任意启动器遮罩（方圆/圆/水滴）与视差缩放均不露透明边
+       · 前景 AP 字标位于 appicon_foreground.svg（透明底纯白，兼作 Android 13+ monochrome） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="0" y="0" width="128" height="128" fill="#000000"/>
+</svg>

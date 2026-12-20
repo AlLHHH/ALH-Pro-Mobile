@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- 视频超分：画面框 + 上升箭头（24dp / stroke 1.8 / 纯白 / 透明底，外框 20.2×16.8dp 严格居中 (12,12)，与视频补帧等高对齐） -->
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.8" y="4.5" width="18.4" height="15.0" rx="2.8"/><path d="M12 15.9V8.1"/><path d="M9.0 11.1 12 8.1 15.0 11.1"/></svg>
