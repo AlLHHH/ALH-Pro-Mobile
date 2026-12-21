@@ -44,6 +44,7 @@ public static class JobHost
 					// 旧任务的 Stop 只能停它自己的 session，且服务在 startForeground 履约前绝不接受外部 Stop。
 					session = _session;
 					_session = 0L;
+					_stop = null;
 					_title = "";
 					try
 					{
@@ -176,7 +177,17 @@ public static class JobHost
 		}
 	}
 
-	public static IDisposable Begin(string title)
+	private static Action? _stop;
+
+	internal static void StopFromNotification(long session)
+	{
+		Action? stop;
+		lock (_gate) stop = session != 0 && session == _session ? _stop : null;
+		try { stop?.Invoke(); }
+		catch (Exception ex) { AppDebug.LogD("停止请求已过期 " + ex.Message); }
+	}
+
+	public static IDisposable Begin(string title, Action? stop = null)
 	{
 		bool flag;
 		lock (_gate)
@@ -185,6 +196,7 @@ public static class JobHost
 			if (flag)
 			{
 				_session = JobForegroundService.NextSessionId();
+				_stop = stop;
 				// 新会话给重拉冷却一个起点，避免服务尚在 onStartCommand 履约的毫秒窗口内被 Report 重复重拉。
 				_rearmAt = Environment.TickCount64;
 			}

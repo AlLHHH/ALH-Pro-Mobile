@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../ALHProMobile/Services/InferenceThread.cs" Link="InferenceThread.cs" />
+    <Compile Include="../../ALHProMobile/Services/SceneDetector.cs" Link="SceneDetector.cs" />
+  </ItemGroup>
+</Project>

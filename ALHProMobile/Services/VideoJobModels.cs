@@ -59,19 +59,40 @@ public sealed class VideoJobSpec
 
 	public int DedupAnime { get; set; }
 
-	public int DedupFps { get; set; } = 12;
+	public double DedupFps { get; set; } = 12.0;
 
+	/// <summary>手动模式算法:0=内容帧率采样,1=帧差+SSIM 精确去重,2=重复帧检测,3=画面变化阈值。</summary>
 	public int DedupAlgo { get; set; }
+
+	/// <summary>相位自动对齐(网格模式),默认开。</summary>
+	public bool DedupPhaseAlign { get; set; } = true;
 
 	public double DedupSadThr { get; set; } = 3.0;
 
 	public double DedupSsimThr { get; set; } = 0.97;
+
+	/// <summary>微动防线(防口型/眨眼误删),默认开。</summary>
+	public bool DedupProtectSmallMotion { get; set; } = true;
+
+	/// <summary>重复帧检测(mpdecimate):变化判线(4~24,默认 12)。</summary>
+	public int DedupHi { get; set; } = 12;
+
+	/// <summary>重复帧检测(mpdecimate):相似判线(2~10,默认 5)。</summary>
+	public int DedupLo { get; set; } = 5;
+
+	/// <summary>重复帧检测(mpdecimate):重复比例(0.1~0.6,默认 0.33)。</summary>
+	public double DedupFrac { get; set; } = 0.33;
+
+	/// <summary>画面变化阈值(scene):变化阈值(0.001~0.5,默认 0.01)。</summary>
+	public double DedupSceneThr { get; set; } = 0.01;
 
 	/// <summary>-1 = 沿用设置里的补帧引擎;0 = RIFE;1 = ALH Frame。补帧作业才生效。</summary>
 	public int InterpEngine { get; set; } = -1;
 
 	/// <summary>-1 = 沿用设置里的 ALH 档位;0 = Lite;1 = 标准;2 = Pro。只在引擎为 ALH Frame 时生效。</summary>
 	public int AlhTier { get; set; } = -1;
+	public int RifeModel { get; set; } = -1;
+	public int RifeQuality { get; set; } = -1;
 
 	public bool SceneCutEnabled { get; set; } = true;
 
@@ -137,10 +158,14 @@ public sealed class VideoJobSpec
 		DedupLevel = Math.Clamp(DedupLevel, 0, 2);
 		DedupSmart = Math.Clamp(DedupSmart, 0, 2);
 		DedupAnime = Math.Clamp(DedupAnime, 0, 4);
-		DedupFps = Math.Clamp(DedupFps, 1, 120);
-		DedupAlgo = Math.Clamp(DedupAlgo, 0, 1);
+		DedupFps = ClampDouble(DedupFps, 1.0, 120.0, 12.0);
+		DedupAlgo = Math.Clamp(DedupAlgo, 0, 3);
 		DedupSadThr = ClampDouble(DedupSadThr, 0.5, 10.0, 3.0);
 		DedupSsimThr = ClampDouble(DedupSsimThr, 0.9, 0.999, 0.97);
+		DedupHi = Math.Clamp(DedupHi, 4, 24);
+		DedupLo = Math.Clamp(DedupLo, 2, 10);
+		DedupFrac = ClampDouble(DedupFrac, 0.1, 0.6, 0.33);
+		DedupSceneThr = ClampDouble(DedupSceneThr, 0.001, 0.5, 0.01);
 		InterpEngine = Math.Clamp(InterpEngine, -1, 1);
 		AlhTier = Math.Clamp(AlhTier, -1, 2);
 		SceneCut = Math.Clamp(SceneCut, 0, 100);
@@ -210,6 +235,8 @@ public sealed class VideoJobSpec
 			videoOptions.InterpFactor = InterpFactor;
 			videoOptions.InterpEngine = InterpEngine;
 			videoOptions.AlhTier = AlhTier;
+			videoOptions.RifeModel = Math.Clamp(RifeModel, -1, 1);
+			videoOptions.RifeQuality = Math.Clamp(RifeQuality, -1, 1);
 			videoOptions.SceneCutEnabled = SceneCutEnabled;
 			videoOptions.SceneCut = SceneCut;
 			videoOptions.Dedup = Dedup;
@@ -218,8 +245,14 @@ public sealed class VideoJobSpec
 			videoOptions.DedupAnime = DedupAnime;
 			videoOptions.DedupFps = DedupFps;
 			videoOptions.DedupAlgo = DedupAlgo;
+			videoOptions.DedupPhaseAlign = DedupPhaseAlign;
 			videoOptions.DedupSadThr = DedupSadThr;
 			videoOptions.DedupSsimThr = DedupSsimThr;
+			videoOptions.DedupProtectSmallMotion = DedupProtectSmallMotion;
+			videoOptions.DedupHi = DedupHi;
+			videoOptions.DedupLo = DedupLo;
+			videoOptions.DedupFrac = DedupFrac;
+			videoOptions.DedupSceneThr = DedupSceneThr;
 			videoOptions.Denoise = 0;
 			videoOptions.Clarity = 0;
 			videoOptions.Sharpen = 0;
@@ -254,9 +287,15 @@ public sealed class VideoJobSpec
 		{
 			string dedup = (Dedup ? ("去除重复帧 " + (DedupLevel switch
 			{
-				0 => "智能",
-				1 => "动漫",
-				_ => ((DedupAlgo == 1) ? "手动-帧差+SSIM" : ("手动 " + DedupFps + "fps")),
+				0 => "智能检测/" + (DedupSmart switch { 1 => "激进", 2 => "保守", _ => "均衡" }),
+				1 => "动漫模式/" + (DedupAnime switch { 1 => "去除一拍三", 2 => "去除一拍二与一拍三", 3 => "半拍二", 4 => "去除一拍四", _ => "去除一拍二" }),
+				_ => DedupAlgo switch
+				{
+					1 => "手动-帧差+SSIM",
+					2 => "手动-重复帧检测",
+					3 => "手动-画面变化阈值",
+					_ => $"手动 {DedupFps:0.##}fps"
+				}
 			})) : "去除重复帧 关");
 			string engine;
 			try

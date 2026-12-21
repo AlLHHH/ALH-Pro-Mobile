@@ -44,7 +44,10 @@ public sealed class NcnnNet : IDisposable
 
 	public string Note { get; private set; } = "";
 
-	private NcnnNet(nint net, nint opt, string inName, string outName, bool vulkan, string note)
+	/// <summary>补帧 RIFE 4.6 模型把 in2(时间步)直接 Concat 进网络特征,必须传 1×H×W 平面;RIFE 4.13 的 in2 是标量。超分模型不用。</summary>
+	public bool TimestepPlane { get; private set; }
+
+	private NcnnNet(nint net, nint opt, string inName, string outName, bool vulkan, string note, bool timestepPlane)
 	{
 		_net = net;
 		_opt = opt;
@@ -52,9 +55,13 @@ public sealed class NcnnNet : IDisposable
 		_outName = outName;
 		VulkanActive = vulkan;
 		Note = note;
+		TimestepPlane = timestepPlane;
 	}
 
-	public static NcnnNet Create(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true)
+	public static NcnnNet Create(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false)
+		=> InferenceThread.Invoke(() => CreateCore(paramPath, binPath, threads, wantVulkan, registerRifeWarp, gpuFp16, timestepPlane, useSharedPipelineCache));
+
+	private static NcnnNet CreateCore(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false)
 	{
 		NcnnCpu.EnsureProbed();
 		nint num = NcnnNative.ncnn_net_create();
@@ -88,6 +95,22 @@ public sealed class NcnnNet : IDisposable
 				}
 				num2 = NcnnCpu.VulkanDeviceCount();
 				flag = NcnnNative.ncnn_option_get_use_vulkan_compute(opt) != 0 && num2 > 0;
+				if (!flag) NcnnNative.ncnn_option_set_use_vulkan_compute(opt, 0);
+			}
+			if (flag && useSharedPipelineCache)
+			{
+				try
+				{
+					nint sharedCache = NcnnPipelineCache.GetOrCreate();
+					if (sharedCache != IntPtr.Zero)
+					{
+						NcnnNative.ncnn_option_set_pipeline_cache(opt, sharedCache);
+					}
+				}
+				catch (Exception ex)
+				{
+					AppDebug.LogD("PipelineCache 绑定失败(忽略): " + ex.GetType().Name);
+				}
 			}
 			int num3 = NcnnNative.ncnn_net_load_param(num, paramPath);
 			if (num3 != 0)
@@ -98,6 +121,17 @@ public sealed class NcnnNet : IDisposable
 			if (num4 != 0)
 			{
 				throw new InvalidOperationException($"ncnn_net_load_model 失败({num4}): {binPath}");
+			}
+			if (flag && useSharedPipelineCache)
+			{
+				try
+				{
+					NcnnPipelineCache.Save();
+				}
+				catch (Exception ex2)
+				{
+					AppDebug.LogD("PipelineCache 落盘失败(忽略): " + ex2.GetType().Name);
+				}
 			}
 			int num5 = NcnnNative.ncnn_net_get_input_count(num);
 			int num6 = NcnnNative.ncnn_net_get_output_count(num);
@@ -113,7 +147,7 @@ public sealed class NcnnNet : IDisposable
 			string text2 = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_output_name(num, 0)) ?? "";
 			string value = (flag ? $"Vulkan/GPU,设备{num2}{(gpuFp16 ? "" : " fp16关")}" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU"));
 			string note = $"ncnn({value}) 线程{threads} 输入[{text}] 输出[{text2}]/{num6}个";
-			return new NcnnNet(num, opt, text, text2, flag, note);
+			return new NcnnNet(num, opt, text, text2, flag, note, timestepPlane);
 		}
 		catch
 		{
@@ -128,7 +162,10 @@ public sealed class NcnnNet : IDisposable
 		// 都挂在同一张 net 的 option 上,并发跑会踩原生数据。这里按 net 串行,锁很轻(只包住一次推理)。
 		lock (_runLock)
 		{
-			return RunCore(nchw, w, h, c, out outW, out outH, out outC);
+			int width = 0, height = 0, channels = 0;
+			var output = InferenceThread.Invoke(() => RunCore(nchw, w, h, c, out width, out height, out channels));
+			(outW, outH, outC) = (width, height, channels);
+			return output;
 		}
 	}
 
@@ -289,10 +326,12 @@ public sealed class NcnnNet : IDisposable
 			throw new InvalidOperationException("输入 Mat 取不到数据指针");
 		}
 		long num2 = (long)NcnnNative.ncnn_mat_get_cstep(mat);
-		int num3 = w * h;
+		int num3 = checked(w * h);
+		if (w <= 0 || h <= 0 || c <= 0 || num2 < num3 || nchw.Length < checked(num3 * c))
+			throw new InvalidOperationException("ncnn 输入尺寸或通道步长异常");
 		if (num2 == num3)
 		{
-			Marshal.Copy(nchw, 0, num, nchw.Length);
+			Marshal.Copy(nchw, 0, num, checked(num3 * c));
 			return;
 		}
 		for (int i = 0; i < c; i++)
@@ -332,8 +371,10 @@ public sealed class NcnnNet : IDisposable
 			{
 				throw new InvalidOperationException($"输出不是紧凑 fp32(elempack={num}, elemsize={num2})");
 			}
-			int num5 = ow * oh;
-			float[] array = new float[num5 * oc];
+			int num5 = checked(ow * oh);
+			if (ow <= 0 || oh <= 0 || oc <= 0 || num3 < (ulong)num5)
+				throw new InvalidOperationException("ncnn 输出尺寸或通道步长异常");
+			float[] array = new float[checked(num5 * oc)];
 			if (num3 == (ulong)num5)
 			{
 				Marshal.Copy(num4, array, 0, array.Length);
@@ -360,7 +401,10 @@ public sealed class NcnnNet : IDisposable
 	{
 		lock (_runLock)
 		{
-			return RunMultiCore(names, data, w, h, c, out outW, out outH, out outC);
+			int width = 0, height = 0, channels = 0;
+			var output = InferenceThread.Invoke(() => RunMultiCore(names, data, w, h, c, out width, out height, out channels));
+			(outW, outH, outC) = (width, height, channels);
+			return output;
 		}
 	}
 
@@ -435,7 +479,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				try
 				{
-					NcnnNative.ncnn_net_destroy(_net);
+					InferenceThread.Invoke(() => { NcnnNative.ncnn_net_destroy(_net); return true; });
 				}
 				catch
 				{

@@ -380,7 +380,7 @@ public class SettingsPage : ContentPage
 
 	private void LicenseBtn_Clicked(object sender, EventArgs e)
 	{
-		ShowInfo("开源许可", "ALH Pro 的所有处理都在本机完成,不上传任何数据。本应用包含下列第三方开源组件,按各自的上游许可证分发:\n\n运行时与图形\n· .NET MAUI — MIT License\n· SkiaSharp — MIT License\n· ncnn — BSD-3-Clause License\n\nAI 模型与算法\n· Real-ESRGAN(超分)— BSD-3-Clause License\n· RIFE(视频补帧)— MIT License\n\n系统能力\n· 视频解码 / 编码:Android MediaCodec · MediaExtractor · MediaMuxer\n\n上述项目的版权归各自作者所有。");
+		ShowInfo("开源许可", "ALH Pro 的所有处理都在本机完成,不上传任何数据。本应用包含下列第三方开源组件,按各自的上游许可证分发:\n\n运行时与图形\n· .NET MAUI — MIT License\n· SkiaSharp — MIT License\n· ncnn — BSD-3-Clause License\n\nAI 模型与算法\n· Real-ESRGAN(超分)— BSD-3-Clause License\n· RIFE(视频补帧)— MIT License\n· ALH-Frame v4.3(光流补帧)— Apache License 2.0\n\n系统能力\n· 视频解码 / 编码:Android MediaCodec · MediaExtractor · MediaMuxer\n\n上述项目的版权归各自作者所有。");
 	}
 
 	private async void GpuAccelCheck_Changed(object sender, CheckedChangedEventArgs e)
@@ -1468,7 +1468,7 @@ public class SettingsPage : ContentPage
 		GpuRow.Children.Add(gpuHelp);
 		perfBody.Children.Add(Block(GpuRow, new Label
 		{
-			Text = "作用于超分与补帧;机型不满足时自动降级,速度以实际为准。",
+			Text = "用于超分与 RIFE 补帧，设备不支持时回退 CPU。ALH Frame 使用 CPU。",
 			Style = hintStyle
 		}));
 		perfBody.Children.Add(Divider());

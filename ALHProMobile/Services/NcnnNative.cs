@@ -30,6 +30,21 @@ internal static class NcnnNative
 	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
 	internal static extern void ncnn_option_set_use_fp16_arithmetic(nint opt, int enable);
 
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern nint ncnn_pipelinecache_create(int device_index);
+
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern void ncnn_pipelinecache_destroy(nint pipelinecache);
+
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern int ncnn_pipelinecache_load(nint pipelinecache, string path);
+
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern int ncnn_pipelinecache_save(nint pipelinecache, string path);
+
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern void ncnn_option_set_pipeline_cache(nint opt, nint pipelinecache);
+
 	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl, EntryPoint = "_ZN4ncnn13get_cpu_countEv")]
 	internal static extern int ncnn_get_cpu_count();
 

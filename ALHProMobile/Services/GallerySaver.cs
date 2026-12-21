@@ -27,6 +27,8 @@ public static class GallerySaver
 
 	private static async Task<SaveResult> SaveAsync(string srcPath, string displayName, bool video)
 	{
+		if (OperatingSystem.IsAndroidVersionAtLeast(29))
+			return await Task.Run(() => SaveAndroidAsync(srcPath, displayName, video));
 		return await SaveAndroidAsync(srcPath, displayName, video);
 	}
 
@@ -38,7 +40,7 @@ public static class GallerySaver
 			try
 			{
 				Android.Net.Uri uri = (video ? MediaStore.Video.Media.ExternalContentUri : MediaStore.Images.Media.ExternalContentUri);
-				ContentValues contentValues = new ContentValues();
+				using ContentValues contentValues = new ContentValues();
 				contentValues.Put("_display_name", displayName);
 				contentValues.Put("mime_type", MimeOf(displayName));
 				contentValues.Put("relative_path", video ? "Movies/ALH Pro" : "Pictures/ALH Pro");
@@ -67,13 +69,15 @@ public static class GallerySaver
 				}
 				try
 				{
-					ContentValues contentValues2 = new ContentValues();
+					using ContentValues contentValues2 = new ContentValues();
 					contentValues2.Put("is_pending", 0);
-					context.ContentResolver.Update(uri2, contentValues2, null, null);
+					if (context.ContentResolver.Update(uri2, contentValues2, null, null) != 1)
+						throw new System.IO.IOException("相册未确认发布");
 				}
-				catch (Exception ex)
+				catch
 				{
-					AppDebug.Log($"⚠ IS_PENDING 撤销失败(相册可能不显示 {displayName}): {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
+					try { context.ContentResolver.Delete(uri2, null, null); } catch { }
+					throw;
 				}
 				return new SaveResult(uri2.ToString(), InGallery: true);
 			}
@@ -92,7 +96,7 @@ public static class GallerySaver
 				Java.IO.File file = new Java.IO.File(sub, UniqueName(sub, displayName));
 				try
 				{
-					System.IO.File.Copy(srcPath, file.AbsolutePath, overwrite: false);
+					await Task.Run(() => System.IO.File.Copy(srcPath, file.AbsolutePath, overwrite: false));
 					Intent intent = new Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");
 					intent.SetData(Android.Net.Uri.FromFile(file));
 					context.SendBroadcast(intent);
@@ -114,7 +118,7 @@ public static class GallerySaver
 			file2.Mkdirs();
 		}
 		Java.IO.File file3 = new Java.IO.File(file2, UniqueName(file2, displayName));
-		System.IO.File.Copy(srcPath, file3.AbsolutePath, overwrite: false);
+		await Task.Run(() => System.IO.File.Copy(srcPath, file3.AbsolutePath, overwrite: false));
 		return new SaveResult(file3.AbsolutePath, InGallery: false);
 	}
 

@@ -12,17 +12,17 @@
 ## 核心功能
 
 ### 1. 图片超分放大
-- 内置 **Real-ESRGAN**（动漫 `animevideov3`、通用 `general_x4v3`）与 **4xLSDIRCompactR3** 超分模型，支持 2x / 4x 放大与智能分块推理；
+- 内置 **Real-ESRGAN**（动漫 `animevideov3`、通用 `general_x4v3`）与 **4xLSDIRCompactR3** 超分模型，支持 2x / 3x / 4x 放大与智能分块推理；
 - 支持去雾、锐化、细节保留等本地后处理增强与批量导出至系统相册；
 - 自动适配移动设备内存与 Vulkan GPU / CPU 推理回退。
 
 ### 2. 视频超分
-- 基于 Android `MediaExtractor` / `MediaCodec` / `MediaMuxer` 硬件编解码管线，配合 ncnn 模型逐帧超分并保留原始音轨与准确时间基（PTS）；
+- 基于 Android `MediaExtractor` / `MediaCodec` / `MediaMuxer` 硬件编解码管线，配合 ncnn 模型逐帧放大 2 / 3 / 4 倍，按设备编码能力和内存校验目标尺寸，并保留原始音轨与准确时间基（PTS）；
 - 支持多档性能/温控节流策略与前台服务保活通知，长时间处理更稳健。
 
 ### 3. 视频补帧与动画去重
-- **AI 补帧**：内置 **RIFE v4.13** 与 **RIFE v4.6** 模型，支持 2x / 4x 流畅插帧与转场识别；
-- **ALH-Frame 轻量补帧**：内置 `libalhift.so`（`alhift-3.0+ge2bea289+abi2`）纯 CPU 光流补帧引擎，提供 Lite / 标准 / Pro 三档预设；
+- **AI 补帧**：内置 **RIFE v4.13** 与 **RIFE v4.6** 模型，支持 2x / 3x / 4x 流畅插帧与转场识别；
+- **ALH-Frame 轻量补帧**：内置 `libalhift.so`（`alhift-4.3+gdf9cd622+abi2`）纯 CPU 光流补帧引擎，提供 Lite / 标准 / Pro 三档预设；
 - **动画帧级去重**：针对动画「一拍二 / 一拍三」重复保持帧进行内容帧率还原后再补帧，减少重影与抖动（纯画质处理，与平台查重无关）。
 
 ### 4. 纯本地离线与运行保障

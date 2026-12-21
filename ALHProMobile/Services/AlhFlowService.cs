@@ -38,15 +38,17 @@ public static class AlhFlowService
 	private static int _beginRunWarned;
 
 	// ── v2 ctx 接口(可控去重)──────────────────────────────────────────────
-	// v1 alh_interp_pair 内部 make_cfg 固定 flags=0,档位预设 dedup=1 永远开;手机版 C# 已经自己做了
-	// 源帧去重(opt.Dedup),再叠加内核判重冻结就是两层去重(开启时双重处理、关闭时内核仍偷偷冻结)。
-	// 随包 libalhift.so 已导出 v2 接口(见 Native/alhift/alh_api.h / BUILD.txt),这里用 v2 ctx 显式传
-	// flags=ALH_F_DEDUP_OFF,把内核判重关掉,只保留光流补帧;若旧库缺 v2 符号/ABI 不匹配,一次性告警并回退 v1。
+	// 两种入口统一由 VideoService 判断转场和去重，内核只插帧。
 	private const int AlhV2AbiVersion = 2;
 
 	private const int AlhV2ConfigSize = 60;
 
 	private const int AlhV2FlagDedupOff = 1 << 1;
+
+	private const int ManagedDecisions = AlhV2FlagDedupOff | (1 << 3); // ALH_F_SCENE_OFF
+
+	[DllImport("alhift", CallingConvention = CallingConvention.Cdecl, EntryPoint = "alh_set_flags")]
+	private static extern void SetFlagsNative(int flags);
 
 	private static IntPtr _v2Ctx;
 
@@ -206,7 +208,9 @@ public static class AlhFlowService
 		Volatile.Write(ref _v2NeedsReset, 1);
 		try
 		{
+			SetFlagsNative(ManagedDecisions);
 			SetThreadsNative(Threads);
+			AppDebug.Log($"ALH Frame {BuildTag()} · {TierName(num)} · 线程 {Threads} · 转场和去重由应用控制");
 			SetTierNative(num);
 			ResetNative();
 		}
@@ -251,7 +255,7 @@ public static class AlhFlowService
 		return (long)(nk - 1) <= (long)MaxPairFrames(width, height);
 	}
 
-	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null)
+	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null)
 	{
 		NativeProbe.RequireAlh();
 		List<string> list = new List<string>(Math.Max(0, nk - 1));
@@ -273,7 +277,7 @@ public static class AlhFlowService
 		{
 			throw new InvalidOperationException($"光流补帧:YUV420 要求宽高为偶数({width}×{height})");
 		}
-		int num = width * height * 3 / 2;
+		int num = checked(width * height * 3 / 2);
 		int num2 = nk - 1;
 		int num3 = Math.Min(num2, Math.Max(1, OutCapBytes / num));
 		if (num2 > num3)
@@ -342,6 +346,10 @@ public static class AlhFlowService
 			{
 				num6++;
 				AppDebug.Log($"⚠ ALH Frame 第 {i + 1}/{num4} 张不合格({text}),丢弃并由源帧补齐");
+			}
+			else if (onPlanar?.Invoke(i + 1, array, i * num) == true)
+			{
+				onFrame?.Invoke(i + 1);
 			}
 			else if (onBitmap != null)
 			{
@@ -581,7 +589,7 @@ public static class AlhFlowService
 			width = w,
 			height = h,
 			threads = threads,
-			flags = AlhV2FlagDedupOff,
+			flags = ManagedDecisions,
 			scene_cut_thr = 0f,
 			dedup_thr = 0f
 		};
@@ -621,9 +629,19 @@ public static class AlhFlowService
 		}
 	}
 
-	private static void DisableV2(string why)
+	public static void EndRun()
 	{
-		Interlocked.Exchange(ref _v2Unavailable, 1);
+		if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
+		try
+		{
+			ReleaseContext();
+			_outBuf = _yuvA = _yuvB = null;
+		}
+		finally { Volatile.Write(ref _busy, 0); }
+	}
+
+	private static void ReleaseContext()
+	{
 		IntPtr ctx = _v2Ctx;
 		_v2Ctx = IntPtr.Zero;
 		_v2W = 0;
@@ -640,9 +658,15 @@ public static class AlhFlowService
 			{
 			}
 		}
+	}
+
+	private static void DisableV2(string why)
+	{
+		Interlocked.Exchange(ref _v2Unavailable, 1);
+		ReleaseContext();
 		if (Interlocked.Exchange(ref _v2Warned, 1) == 0)
 		{
-			AppDebug.Log($"⚠ ALH Frame 原生 v2 接口不可用({why}),回退 v1 兼容路径(内核内置去重无法关闭,可能与手机去重叠加)");
+			AppDebug.Log($"⚠ ALH Frame 原生 v2 接口不可用({why}),回退 v1 兼容路径");
 		}
 	}
 

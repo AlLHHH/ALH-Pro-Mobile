@@ -45,7 +45,7 @@ ALH Pro 手机版（`ALH-Pro-Mobile`）本体依据 **GNU General Public License
 
 ## 5. ALH-Frame（`libalhift.so`，纯 CPU 光流补帧原生内核）
 
-- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核（标签 `alhift-3.0+ge2bea289+abi2`）
+- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核（标签 `alhift-4.3+gdf9cd622+abi2`）
 - **随包文件**：
   - `ALHProMobile/Platforms/Android/libs/{arm64-v8a,armeabi-v7a,x86_64}/libalhift.so`
   - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md}`

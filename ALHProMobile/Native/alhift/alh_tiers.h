@@ -9,18 +9,18 @@
 #include <cstdint>
 #include <cstddef>
 
-#define ALH_TIER_TABLE_VERSION 3
+#define ALH_TIER_TABLE_VERSION 7
 
 struct AlhTierCfg {
     int tier;
     int levels;            // 金字塔层数；0 = 自动
     int adaptive_levels;   // 1 = 小运动自动减一层
     int block;             // 块尺寸（8）
-    int block_fine;        // 二次细网格（4 = Pro 的 4x4 精修，0 = 关）
+    int block_fine;        // DIS 步长（4）或兼容路径的二次细网格
     int win;               // 匹配窗外扩（每边）
     int rad_fine;          // 最细层搜索半径（预测+菱形）
     int rad_coarse;        // 粗层穷举半径
-    int flow_mode;         // 0 单向/旧块场，1/2 兼容，3 Pro 变分，4 Standard 双向 OBMC
+    int flow_mode;         // 0 单向/旧块场，1/2 兼容，3 Pro 变分，4 Standard DIS
     int reverse_field;     // 1 = 需要反向场（可见性/遮挡/候选）
     int subpixel;          // 0 无 / 1 抛物线 SAD / 2 块内 Gauss-Newton
     int refine_iters;      // 块内精修轮数
@@ -41,7 +41,7 @@ struct AlhTierCfg {
     int hyps;              // 多假设路数 1..3（F / F+G / F+G+块场）
     int thin_protect;      // 1 = 细线保护（强边缘跳过中值）
     int static_guard;      // 1 = 极静对直接同时刻混合（防沸腾）
-    int dense_gn;          // 稠密流全分辨率 GN 轮数
+    int dense_gn;          // 全分辨率稠密细化轮数
     int gn_ref;            // 额外全分辨率 GN 轮数（块场路径）
     int ofres;             // 稠密流解算短边（250/400）
     int tent_radius;       // tent 半径（1=3x3，2=5x5）
@@ -51,13 +51,13 @@ struct AlhTierCfg {
 
 // ---------------- 三档预设 ----------------
 // Lite：单向块匹配，最粗层穷举，细层局部搜索，双线性运动场。
-// Standard：独立双向块场、受保护的亚像素更新、5×5 重叠补偿。
-// Pro：双向变分场，连续表面精确逆采样，遮挡边界分层散射。
+// Standard：双向 DIS、像素级平滑、对称逆向采样。
+// Pro：全分辨率 Census 变分、边缘引导、遮挡分层散射。
 inline const AlhTierCfg ALH_TIERS[3] = {
     // tier, levels, adaptive, block, block_fine, win, rad_fine, rad_coarse, flow, rev, sub, it, med, sample, obmc, vis, bicu, det, revcand, cut, diss, dedup, seed, guided, occ, feather, hyps, thin, staticg, dense_gn, gn_ref, ofres, tent, temporal, pen
     { 0, 3, 1, 8, 0, 2, 2, 6, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 250, 1, 30, -1 },
-    { 1, 4, 0, 8, 0, 4, 4, 8, 4, 1, 2, 2, 1, 2, 3, 2, 1, 0, 1, 1, 1, 1, 8, 0, 1, 0, 3, 1, 1, 0, 0, 250, 2, 0, -1 },
-    { 2, 6, 0, 8, 0, 3, 4, 10, 3, 1, 2, 1, 0, 1, 0, 2, 1, 0, 1, 1, 1, 1, 12, 0, 1, 0, 2, 1, 1, 2, 0, 0, 1, 0, 30 }
+    { 1, 4, 0, 8, 4, 4, 2, 10, 4, 1, 2, 4, 0, 1, 0, 2, 1, 0, 1, 1, 1, 1, 8, 0, 1, 0, 2, 1, 1, 1, 0, 0, 0, 0, -1 },
+    { 2, 6, 0, 8, 4, 4, 2, 12, 3, 1, 2, 5, 0, 1, 0, 2, 1, 0, 1, 1, 1, 1, 12, 1, 1, 0, 2, 1, 1, 5, 0, 0, 0, 45, 30 }
 };
 
 inline uint32_t alh_fnva(uint32_t h, const void* p, size_t n) {

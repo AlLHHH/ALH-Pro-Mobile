@@ -4,7 +4,13 @@ using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
 using Android.OS;
+using Microsoft.Maui.ApplicationModel;
+using Microsoft.Maui.Storage;
 using SkiaSharp;
 
 namespace ALHProMobile.Services;
@@ -192,6 +198,373 @@ public static class UpscaleService
 	{
 		return $"{model.Key}|{Build.Hardware}|{Build.Model}|{Build.VERSION.SdkInt}";
 	}
+	private const double GpuSpeedupThreshold = 1.20;
+
+	private const string BackendCacheHeader = "ALHUPX1";
+
+	private sealed class BackendCacheEntry
+	{
+		public string Key { get; set; } = "";
+
+		public bool UseGpu { get; set; }
+
+		public bool GpuFp16 { get; set; } = true;
+
+		public string Note { get; set; } = "";
+
+		public double CpuMs { get; set; }
+
+		public double GpuMs { get; set; }
+
+		public string SavedAt { get; set; } = "";
+	}
+
+	private static bool ShouldPreferGpuBySpeed(double cpuMs, double gpuMs)
+	{
+		if (double.IsNaN(cpuMs) || double.IsNaN(gpuMs) || double.IsInfinity(cpuMs) || double.IsInfinity(gpuMs))
+		{
+			return false;
+		}
+		if (cpuMs <= 0.0 || gpuMs <= 0.0)
+		{
+			return false;
+		}
+		return cpuMs / gpuMs >= GpuSpeedupThreshold;
+	}
+
+	private static string FormatGflops(double flops, double ms)
+	{
+		if (flops <= 0.0 || ms <= 0.0 || double.IsNaN(ms) || double.IsInfinity(ms))
+		{
+			return "";
+		}
+		return $" ≈ {(flops / (ms / 1000.0) / 1000000000.0):0.0} GFLOPS";
+	}
+
+	private static double EstimateProbeFlops(string paramPath, int side)
+	{
+		try
+		{
+			double macsPerPixel = 0.0;
+			foreach (string line in File.ReadLines(paramPath))
+			{
+				string[] parts = line.Split(new char[2] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+				if (parts.Length < 5 || parts[0] != "Convolution")
+				{
+					continue;
+				}
+				for (int i = 4; i < parts.Length; i++)
+				{
+					if (parts[i].StartsWith("6=", StringComparison.Ordinal))
+					{
+						if (double.TryParse(parts[i].Substring(2), NumberStyles.Integer, CultureInfo.InvariantCulture, out double weightSize))
+						{
+							macsPerPixel += weightSize;
+						}
+						break;
+					}
+				}
+			}
+			if (macsPerPixel > 0.0)
+			{
+				return 2.0 * macsPerPixel * (double)side * (double)side;
+			}
+		}
+		catch
+		{
+		}
+		return 0.0;
+	}
+
+	private static double MeasureProbeMs(NcnnNet net, float[] input, int side, int runs, CancellationToken ct)
+	{
+		if (runs < 1)
+		{
+			runs = 1;
+		}
+		Stopwatch sw = Stopwatch.StartNew();
+		for (int i = 0; i < runs; i++)
+		{
+			ct.ThrowIfCancellationRequested();
+			ProbeForward(net, input, side);
+		}
+		sw.Stop();
+		return sw.Elapsed.TotalMilliseconds / (double)runs;
+	}
+
+	private static string ComputeFileFingerprint(string path)
+	{
+		try
+		{
+			FileInfo fileInfo = new FileInfo(path);
+			if (!fileInfo.Exists)
+			{
+				return "missing";
+			}
+			using (FileStream stream = File.OpenRead(path))
+			using (SHA256 sha = SHA256.Create())
+			{
+				return fileInfo.Length + ":" + Convert.ToHexString(sha.ComputeHash(stream));
+			}
+		}
+		catch
+		{
+			try
+			{
+				FileInfo fileInfo2 = new FileInfo(path);
+				return fileInfo2.Exists ? (fileInfo2.Length + ":" + fileInfo2.LastWriteTimeUtc.Ticks) : "missing";
+			}
+			catch
+			{
+				return "?";
+			}
+		}
+	}
+
+	private static string TryGetNcnnLibFingerprint()
+	{
+		try
+		{
+			Android.Content.Context context = Android.App.Application.Context;
+			string dir = context?.ApplicationInfo?.NativeLibraryDir;
+			if (!string.IsNullOrEmpty(dir))
+			{
+				FileInfo fileInfo = new FileInfo(Path.Combine(dir, "libncnn.so"));
+				if (fileInfo.Exists)
+				{
+					return fileInfo.Length + ":" + fileInfo.LastWriteTimeUtc.Ticks;
+				}
+			}
+		}
+		catch
+		{
+		}
+		return "ncnn";
+	}
+
+	private static int SafeVulkanDeviceCount()
+	{
+		try
+		{
+			return NcnnCpu.VulkanDeviceCount();
+		}
+		catch
+		{
+			return -1;
+		}
+	}
+
+	private static string BuildBackendCacheKey(UpscaleModel model, bool useX2, bool gpuEnabled, string paramPath, string binPath)
+	{
+		string abi = "?";
+		try
+		{
+			if (Build.SupportedAbis != null && Build.SupportedAbis.Count > 0 && !string.IsNullOrEmpty(Build.SupportedAbis[0]))
+			{
+				abi = Build.SupportedAbis[0];
+			}
+			else
+			{
+				abi = RuntimeInformation.ProcessArchitecture.ToString();
+			}
+		}
+		catch
+		{
+		}
+		string soc = "";
+		try
+		{
+			if (OperatingSystem.IsAndroidVersionAtLeast(31))
+			{
+				soc = (Build.SocManufacturer + " " + Build.SocModel).Trim();
+			}
+		}
+		catch
+		{
+		}
+		string appVersion = "?";
+		try
+		{
+			appVersion = AppInfo.Current.VersionString + "+" + AppInfo.Current.BuildString;
+		}
+		catch
+		{
+		}
+		StringBuilder sb = new StringBuilder();
+		sb.Append("cache=").Append(BackendCacheHeader).Append('|');
+		sb.Append("app=").Append(appVersion).Append('|');
+		sb.Append("dev=").Append(Build.Manufacturer).Append('/').Append(Build.Model).Append('/').Append(Build.Device).Append('/').Append(Build.Hardware).Append('|');
+		sb.Append("soc=").Append(soc).Append('|');
+		sb.Append("sdk=").Append((int)Build.VERSION.SdkInt).Append('/').Append(Build.VERSION.Release).Append('|');
+		sb.Append("abi=").Append(abi).Append('|');
+		sb.Append("ncnn=").Append(TryGetNcnnLibFingerprint()).Append('|');
+		sb.Append("nvk=").Append(gpuEnabled ? SafeVulkanDeviceCount().ToString() : "off").Append('|');
+		sb.Append("model=").Append(model.Key).Append(useX2 ? "#x2" : "#native").Append('|');
+		sb.Append("param=").Append(ComputeFileFingerprint(paramPath)).Append('|');
+		sb.Append("bin=").Append(ComputeFileFingerprint(binPath)).Append('|');
+		sb.Append("mode=").Append(gpuEnabled ? "gpu" : "cpu");
+		return sb.ToString();
+	}
+
+	private static string BackendCachePath()
+	{
+		return Path.Combine(FileSystem.AppDataDirectory, "upscale_backend_cache.txt");
+	}
+
+	private static BackendCacheEntry LoadBackendCache(string key)
+	{
+		if (string.IsNullOrEmpty(key))
+		{
+			return null;
+		}
+		try
+		{
+			string path = BackendCachePath();
+			if (!File.Exists(path))
+			{
+				return null;
+			}
+			string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+			if (lines.Length == 0 || lines[0] != BackendCacheHeader)
+			{
+				return null;
+			}
+			for (int i = 1; i < lines.Length; i++)
+			{
+				string[] parts = lines[i].Split('\t');
+				if (parts.Length < 8 || parts[7] != "end")
+				{
+					continue;
+				}
+				string storedKey;
+				try
+				{
+					storedKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+				}
+				catch
+				{
+					continue;
+				}
+				if (!string.Equals(storedKey, key, StringComparison.Ordinal))
+				{
+					continue;
+				}
+				if (!bool.TryParse(parts[1], out bool useGpu) || !bool.TryParse(parts[2], out bool fp16))
+				{
+					continue;
+				}
+				if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double cpuMs) || !double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out double gpuMs))
+				{
+					continue;
+				}
+				string note;
+				try
+				{
+					note = Encoding.UTF8.GetString(Convert.FromBase64String(parts[5]));
+				}
+				catch
+				{
+					continue;
+				}
+				if (string.IsNullOrEmpty(note))
+				{
+					continue;
+				}
+				return new BackendCacheEntry
+				{
+					Key = key,
+					UseGpu = useGpu,
+					GpuFp16 = fp16,
+					Note = note,
+					CpuMs = cpuMs,
+					GpuMs = gpuMs,
+					SavedAt = parts[6]
+				};
+			}
+		}
+		catch (Exception ex)
+		{
+			AppDebug.LogD("超分后端缓存读取失败(忽略): " + ex.GetType().Name);
+		}
+		return null;
+	}
+
+	private static void SaveBackendCacheEntry(string key, bool useGpu, bool gpuFp16, string note, double cpuMs, double gpuMs, string reason)
+	{
+		if (string.IsNullOrEmpty(key))
+		{
+			return;
+		}
+		try
+		{
+			string savedAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+			string newLine = string.Join("\t", new string[8]
+			{
+				Convert.ToBase64String(Encoding.UTF8.GetBytes(key)),
+				useGpu ? "True" : "False",
+				gpuFp16 ? "True" : "False",
+				cpuMs.ToString("R", CultureInfo.InvariantCulture),
+				gpuMs.ToString("R", CultureInfo.InvariantCulture),
+				Convert.ToBase64String(Encoding.UTF8.GetBytes(note ?? "")),
+				savedAt,
+				"end"
+			});
+			string path = BackendCachePath();
+			List<string> oldLines = new List<string>();
+			try
+			{
+				if (File.Exists(path))
+				{
+					string[] old = File.ReadAllLines(path, Encoding.UTF8);
+					if (old.Length > 0 && old[0] == BackendCacheHeader)
+					{
+						for (int i = 1; i < old.Length && oldLines.Count < 11; i++)
+						{
+							string[] parts = old[i].Split('\t');
+							if (parts.Length < 8 || parts[7] != "end")
+							{
+								continue;
+							}
+							string oldKey;
+							try
+							{
+								oldKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+							}
+							catch
+							{
+								continue;
+							}
+							if (!string.Equals(oldKey, key, StringComparison.Ordinal))
+							{
+								oldLines.Add(old[i]);
+							}
+						}
+					}
+				}
+			}
+			catch
+			{
+			}
+			List<string> lines = new List<string>();
+			lines.Add(BackendCacheHeader);
+			lines.Add(newLine);
+			lines.AddRange(oldLines);
+			string dir = Path.GetDirectoryName(path);
+			if (!string.IsNullOrEmpty(dir))
+			{
+				Directory.CreateDirectory(dir);
+			}
+			string tmp = path + ".tmp";
+			File.WriteAllLines(tmp, lines, new UTF8Encoding(false));
+			File.Move(tmp, path, overwrite: true);
+			AppDebug.LogD($"超分后端缓存已写入: {(useGpu ? "GPU" : "CPU")}({reason})");
+		}
+		catch (Exception ex)
+		{
+			AppDebug.LogD("超分后端缓存写入失败(忽略): " + ex.GetType().Name);
+		}
+	}
+
 
 	private static async Task<UpscaleRunner> GetRunnerAsync(double scale, int modelIndex = -1, CancellationToken ct = default(CancellationToken))
 	{
@@ -213,101 +586,9 @@ public static class UpscaleService
 			{
 				return _runner;
 			}
-			bool gpu = AppSettings.GpuAccelerate;
-			if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
-			{
-				throw new InvalidOperationException(value);
-			}
-			try
-			{
-				string ncnnParam = await MobileModels.EnsureAsync(useX2 ? model.X2Param : model.NcnnParam);
-				string text = await MobileModels.EnsureAsync(useX2 ? model.X2Bin : model.NcnnBin);
-				ct.ThrowIfCancellationRequested();
-				int nativeScale = (useX2 ? 2 : model.NativeScale);
-				AppDebug.LogModelFiles("超分 " + model.Label + "(ncnn)", ncnnParam, text);
-				int num = 257;
-				if (!gpu)
-				{
-					using (NcnnNet ncnnNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
-					{
-						ct.ThrowIfCancellationRequested();
-						ProbeForward(ncnnNet, GpuQualify.MakeInput(64, 64), 64);
-						ct.ThrowIfCancellationRequested();
-						AppDebug.Log("超分走 ncnn(CPU / " + model.Label + "): " + ncnnNet.Note);
-						return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, ncnnNet.Note, nativeScale));
-					}
-				}
-				float[] input = GpuQualify.MakeInput(num, num);
-				float[] array;
-				using (NcnnNet ncnnNet2 = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
-				{
-					ct.ThrowIfCancellationRequested();
-					array = ProbeForward(ncnnNet2, input, num);
-					ct.ThrowIfCancellationRequested();
-					string text2 = GpuQualify.Inspect(array);
-					if (text2 != null)
-					{
-						throw new InvalidOperationException("ncnn CPU 连参考帧都不合格:" + text2);
-					}
-					AppDebug.LogD($"超分基准(ncnn CPU)就绪:{num}×{num} → 输出 {array.Length / 3} 像素 — {ncnnNet2.Note}");
-				}
-				bool[] array2 = new bool[2] { true, false };
-				foreach (bool flag in array2)
-				{
-					// 取消后不必再跑第二轮 257×257 探针(每次要几百毫秒),直接抛给调用方。
-					ct.ThrowIfCancellationRequested();
-					string text3 = (flag ? "GPU(默认精度)" : "GPU(关半精度)");
-					string text4 = (flag ? "再试一次关半精度" : "不再降级,这趟不出片");
-					NcnnNet ncnnNet3 = null;
-					try
-					{
-						ncnnNet3 = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: true, registerRifeWarp: false, flag);
-						ct.ThrowIfCancellationRequested();
-						float[] array3 = ProbeForward(ncnnNet3, input, num);
-						ct.ThrowIfCancellationRequested();
-						string text5 = GpuQualify.Inspect(array3);
-						if (text5 != null)
-						{
-							AppDebug.Log("⚠ 超分:" + text3 + " 交出来的画面是坏的," + text4);
-							AppDebug.LogD($"超分判定 {text3} 输出不合格:{text5} — {ncnnNet3.Note}");
-							continue;
-						}
-						if (!GpuQualify.Compare(array, array3, flag, out string detail))
-						{
-							AppDebug.Log("⚠ 超分:" + text3 + " 的结果与 CPU 对不上," + text4);
-							AppDebug.LogD($"超分判定 {text3} 未过:{detail} — {ncnnNet3.Note}");
-							continue;
-						}
-						AppDebug.Log($"超分走 ncnn({text3} / {model.Label}): {ncnnNet3.Note}");
-						AppDebug.LogD($"超分判定 {text3} 通过:{detail}({num}×{num} 探针) · {DeviceCapabilities.Describe()}");
-						return Save(NewRunner(model, ncnnParam, text, useGpu: true, flag, ncnnNet3.Note, nativeScale));
-					}
-					catch (Exception ex) when (!(ex is System.OperationCanceledException))
-					{
-						AppDebug.Log($"⚠ 超分:{text3} 跑不起来,换 {text4}({ex.GetType().Name}: {ex.Message.Split('\n')[0]})");
-					}
-					finally
-					{
-						try
-						{
-							ncnnNet3?.Dispose();
-						}
-						catch
-						{
-						}
-					}
-				}
-				string text6 = "超分:这台机器的 GPU 输出与 CPU 对不上(半精度、全精度两档都没过)。「日志 → 详情」的「最近错误」里有逐档误差。";
-				_gateDead[GateKey(model)] = text6;
-				_gpuGateDead = true;
-				throw new InvalidOperationException(text6);
-			}
-			catch (Exception ex2) when (!(ex2 is InvalidOperationException) && !(ex2 is System.OperationCanceledException))
-			{
-				AppDebug.LogD($"超分不可用({ex2.GetType().Name}: {ex2.Message.Split('\n')[0]})");
-				RetireNets();
-				throw new InvalidOperationException("超分用不了:本机 ncnn/Vulkan 建不起来(" + ex2.Message.Split('\n')[0] + ")", ex2);
-			}
+			// P0-1: 模型 Ensure/建 Net/CPU+GPU 探针/实测全部放到线程池；调用方在 UI 线程 await 也不会同步内联冻结主线程。
+			return await Task.Run(() => BuildRunnerAsync(), ct).ConfigureAwait(continueOnCapturedContext: false);
+
 			UpscaleRunner Save(UpscaleRunner r)
 			{
 				if (useX2)
@@ -321,6 +602,196 @@ public static class UpscaleService
 					_runnerKey = model.Key;
 				}
 				return r;
+			}
+
+			async Task<UpscaleRunner> BuildRunnerAsync()
+			{
+				bool gpu = AppSettings.GpuAccelerate;
+				bool gateForcedCpu = false;
+				if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
+				{
+					AppDebug.Log("超分:本会话 GPU 此前已判不可用,改走 CPU(" + value.Split('\n')[0] + ")");
+					gpu = false;
+					gateForcedCpu = true;
+				}
+				try
+				{
+					string ncnnParam = await MobileModels.EnsureAsync(useX2 ? model.X2Param : model.NcnnParam).ConfigureAwait(continueOnCapturedContext: false);
+					string text = await MobileModels.EnsureAsync(useX2 ? model.X2Bin : model.NcnnBin).ConfigureAwait(continueOnCapturedContext: false);
+					ct.ThrowIfCancellationRequested();
+					int nativeScale = (useX2 ? 2 : model.NativeScale);
+					AppDebug.LogModelFiles("超分 " + model.Label + "(ncnn)", ncnnParam, text);
+					string cacheKey = "";
+					if (!gateForcedCpu)
+					{
+						try
+						{
+							cacheKey = BuildBackendCacheKey(model, useX2, gpu, ncnnParam, text);
+						}
+						catch (Exception exCacheKey)
+						{
+							AppDebug.LogD("超分后端缓存 key 生成失败(忽略): " + exCacheKey.GetType().Name);
+						}
+						if (cacheKey.Length > 0)
+						{
+							BackendCacheEntry cached = LoadBackendCache(cacheKey);
+							if (cached != null && (!cached.UseGpu || gpu))
+							{
+								string cachedBackend = cached.UseGpu ? "GPU" : "CPU";
+								AppDebug.Log($"超分后端缓存命中: {model.Label} · {cachedBackend} · {cached.Note}（跳过重型探针）");
+								return Save(NewRunner(model, ncnnParam, text, cached.UseGpu, cached.UseGpu ? cached.GpuFp16 : true, cached.Note, nativeScale));
+							}
+						}
+					}
+					int num = 257;
+					if (!gpu)
+					{
+						using (NcnnNet ncnnNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
+						{
+							ct.ThrowIfCancellationRequested();
+							ProbeForward(ncnnNet, GpuQualify.MakeInput(64, 64), 64);
+							ct.ThrowIfCancellationRequested();
+							AppDebug.Log("超分走 ncnn(CPU / " + model.Label + "): " + ncnnNet.Note);
+							string cpuOnlyNote = ncnnNet.Note;
+							if (!gateForcedCpu)
+							{
+								SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuOnlyNote, 0.0, 0.0, "CPU(设置关GPU)");
+							}
+							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, cpuOnlyNote, nativeScale));
+						}
+					}
+					float[] input = GpuQualify.MakeInput(num, num);
+					NcnnNet cpuNet = null;
+					NcnnNet gpuNet = null;
+					try
+					{
+						cpuNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false);
+						ct.ThrowIfCancellationRequested();
+						float[] array = ProbeForward(cpuNet, input, num);
+						ct.ThrowIfCancellationRequested();
+						string text2 = GpuQualify.Inspect(array);
+						if (text2 != null)
+						{
+							throw new InvalidOperationException("ncnn CPU 连参考帧都不合格:" + text2);
+						}
+						AppDebug.LogD($"超分基准(ncnn CPU)就绪:{num}×{num} → 输出 {array.Length / 3} 像素 — {cpuNet.Note}");
+						string cpuNote = cpuNet.Note;
+						double cpuMs = MeasureProbeMs(cpuNet, input, num, 2, ct);
+						double probeFlops = 0.0;
+						try
+						{
+							probeFlops = EstimateProbeFlops(ncnnParam, num);
+						}
+						catch
+						{
+							probeFlops = 0.0;
+						}
+						bool gpuFp16 = true;
+						bool[] array2 = new bool[2] { true, false };
+						foreach (bool flag in array2)
+						{
+							ct.ThrowIfCancellationRequested();
+							string text3 = (flag ? "GPU(默认精度)" : "GPU(关半精度)");
+							string text4 = (flag ? "再试一次关半精度" : "不再降级,这趟改用 CPU");
+							NcnnNet ncnnNet3 = null;
+							try
+							{
+								ncnnNet3 = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: true, registerRifeWarp: false, flag, useSharedPipelineCache: true);
+								ct.ThrowIfCancellationRequested();
+								if (!ncnnNet3.VulkanActive)
+								{
+									AppDebug.Log("⚠ 超分:" + text3 + " 没有真正启用 Vulkan,换 " + text4);
+									continue;
+								}
+								float[] array3 = ProbeForward(ncnnNet3, input, num);
+								ct.ThrowIfCancellationRequested();
+								string text5 = GpuQualify.Inspect(array3);
+								if (text5 != null)
+								{
+									AppDebug.Log("⚠ 超分:" + text3 + " 交出来的画面是坏的," + text4);
+									AppDebug.LogD($"超分判定 {text3} 输出不合格:{text5} — {ncnnNet3.Note}");
+									continue;
+								}
+								if (!GpuQualify.Compare(array, array3, flag, out string detail))
+								{
+									AppDebug.Log("⚠ 超分:" + text3 + " 的结果与 CPU 对不上," + text4);
+									AppDebug.LogD($"超分判定 {text3} 未过:{detail} — {ncnnNet3.Note}");
+									continue;
+								}
+								AppDebug.Log($"超分走 ncnn({text3} / {model.Label}): {ncnnNet3.Note}");
+								AppDebug.LogD($"超分判定 {text3} 通过:{detail}({num}×{num} 探针) · {DeviceCapabilities.Describe()}");
+								gpuNet = ncnnNet3;
+								ncnnNet3 = null;
+								gpuFp16 = flag;
+								break;
+							}
+							catch (Exception ex) when (!(ex is System.OperationCanceledException))
+							{
+								AppDebug.Log("⚠ 超分:" + text3 + " 跑不起来,换 " + text4 + "(" + ex.GetType().Name + ": " + ex.Message.Split('\n')[0] + ")");
+							}
+							finally
+							{
+								try
+								{
+									ncnnNet3?.Dispose();
+								}
+								catch
+								{
+								}
+							}
+						}
+						if (gpuNet == null)
+						{
+							string reason = "GPU 半精度/全精度两档探针都没过";
+							_gateDead[GateKey(model)] = reason;
+							_gpuGateDead = true;
+							AppDebug.Log("⚠ 超分:GPU 探针不可用(" + reason + "),回退 CPU 后端");
+							string fallbackNote = cpuNote + " · GPU不可用回退CPU";
+							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, fallbackNote, nativeScale));
+						}
+						ct.ThrowIfCancellationRequested();
+						double gpuMs = MeasureProbeMs(gpuNet, input, num, 2, ct);
+						ct.ThrowIfCancellationRequested();
+						bool pickGpu = ShouldPreferGpuBySpeed(cpuMs, gpuMs);
+						string speedup = (gpuMs > 0.0) ? (cpuMs / gpuMs).ToString("0.00") : "?";
+						string cpuGflops = FormatGflops(probeFlops, cpuMs);
+						string gpuGflops = FormatGflops(probeFlops, gpuMs);
+						string gflopsNote = (cpuGflops.Length > 0) ? (" · CPU" + cpuGflops + " · GPU" + gpuGflops) : "";
+						AppDebug.Log($"超分后端实测: GPU {gpuMs:0.#} ms vs CPU {cpuMs:0.#} ms → 选 {(pickGpu ? "GPU" : "CPU")}(GPU/CPU 加速比 {speedup}×,门槛 ≥{GpuSpeedupThreshold:0.00}×){gflopsNote}");
+						if (!pickGpu)
+						{
+							string cpuChosenNote = cpuNote + $" · 后端实测选CPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
+							SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuChosenNote, cpuMs, gpuMs, "CPU(实测更快)");
+							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, cpuChosenNote, nativeScale));
+						}
+						string gpuChosenNote = gpuNet.Note + $" · 后端实测选GPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
+						SaveBackendCacheEntry(cacheKey, useGpu: true, gpuFp16: gpuFp16, gpuChosenNote, cpuMs, gpuMs, "GPU(实测更快)");
+						return Save(NewRunner(model, ncnnParam, text, useGpu: true, gpuFp16: gpuFp16, gpuChosenNote, nativeScale));
+					}
+					finally
+					{
+						try
+						{
+							gpuNet?.Dispose();
+						}
+						catch
+						{
+						}
+						try
+						{
+							cpuNet?.Dispose();
+						}
+						catch
+						{
+						}
+					}
+				}
+				catch (Exception ex2) when (!(ex2 is InvalidOperationException) && !(ex2 is System.OperationCanceledException))
+				{
+					AppDebug.LogD($"超分不可用({ex2.GetType().Name}: {ex2.Message.Split('\n')[0]})");
+					RetireNets();
+					throw new InvalidOperationException("超分用不了:本机 ncnn/Vulkan 建不起来(" + ex2.Message.Split('\n')[0] + ")", ex2);
+				}
 			}
 		}
 		finally
@@ -365,7 +836,7 @@ public static class UpscaleService
 			{
 				return value;
 			}
-			NcnnNet ncnnNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, DeviceCapabilities.NcnnThreads, runner.UseGpu, registerRifeWarp: false, runner.GpuFp16);
+			NcnnNet ncnnNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, DeviceCapabilities.NcnnThreads, runner.UseGpu, registerRifeWarp: false, runner.GpuFp16, useSharedPipelineCache: true);
 			_ncnnNets[tuple] = ncnnNet;
 			_netOrder.Enqueue(tuple);
 			while (_ncnnNets.Count > 4 && _netOrder.Count > 0)
@@ -730,7 +1201,10 @@ public static class UpscaleService
 		int item2 = tuple.h;
 		bool flag = HasTransparency(src);
 		int tileInput = DeviceCapabilities.TileInput;
-		int num = tileInput - 64;
+		// animevideov3 主干 18 层 3x3，另留 2px 给采样及 4px 给贴回邻域。
+		// 其它模型保留 32px 单侧上下文。步长和裁剪共用同一个边界。
+		int margin = runner.Model.Key == "animevideov3" ? 24 : 32;
+		int num = tileInput - 2 * margin;
 		int num2 = ((width <= tileInput) ? 1 : ((width - tileInput + num - 1) / num + 1));
 		int num3 = ((height <= tileInput) ? 1 : ((height - tileInput + num - 1) / num + 1));
 		int num4 = num2 * num3;
@@ -744,6 +1218,9 @@ public static class UpscaleService
 		// num5/num6 是“目标像素 / 源像素”;相邻块共用同一取整公式,边界严格对齐。
 		double num5 = (double)item / (double)width;
 		double num6 = (double)item2 / (double)height;
+		long canvasBytes = checked((long)item * item2 * 4);
+		if (canvasBytes >= (16L << 20))
+			MemoryGuard.Require(canvasBytes * (flag ? 3 : 2) + (64L << 20), "超分");
 		SKBitmap sKBitmap3 = new SKBitmap(new SKImageInfo(item, item2, SKColorType.Bgra8888, SKAlphaType.Opaque));
 		using (SKCanvas sKCanvas = new SKCanvas(sKBitmap3))
 		{
@@ -762,26 +1239,23 @@ public static class UpscaleService
 					int num9 = i * num;
 					int num10 = Math.Min(tileInput, width - num8);
 					int num11 = Math.Min(tileInput, height - num9);
-					using (SKBitmap sKBitmap4 = new SKBitmap(new SKImageInfo(num10, num11, src.ColorType, src.AlphaType)))
+					using (SKBitmap sKBitmap4 = new SKBitmap())
 					{
-						using (SKCanvas sKCanvas2 = new SKCanvas(sKBitmap4))
-						{
-							sKCanvas2.DrawBitmap(src, new SKRect(num8, num9, num8 + num10, num9 + num11), new SKRect(0f, 0f, num10, num11));
-							sKCanvas2.Flush();
-						}
+						// 共享只读源像素，沿实际行跨度读取，不再为每个块分配和绘制一份副本。
+						if (!src.ExtractSubset(sKBitmap4, new SKRectI(num8, num9, num8 + num10, num9 + num11)))
+							throw new InvalidOperationException("无法读取图片分块");
 						// 单块(小图)保持旧的心跳文案与 50% 进度,多块才报“分块 n/m”。
 						int num31 = ((num4 == 1) ? 50 : (5 + (int)(85.0 * (double)num7 / (double)num4)));
 						string text = ((num4 == 1) ? "超分中" : $"分块 {Math.Min(num7 + 1, num4)}/{num4}");
-						SKBitmap sKBitmap5 = UpscaleTile(sKBitmap4, runner, num31, text, progress, ct);
-						int num12 = ((j != 0) ? 32 : 0);
-						int num13 = ((i != 0) ? 32 : 0);
-						int num14 = ((j == num2 - 1) ? num10 : (num10 - 32));
-						int num15 = ((i == num3 - 1) ? num11 : (num11 - 32));
+						using SKBitmap sKBitmap5 = UpscaleTile(sKBitmap4, runner, num31, text, progress, ct);
+						int num12 = ((j != 0) ? margin : 0);
+						int num13 = ((i != 0) ? margin : 0);
+						int num14 = ((j == num2 - 1) ? num10 : (num10 - margin));
+						int num15 = ((i == num3 - 1) ? num11 : (num11 - margin));
 						int num16 = num14 - num12;
 						int num17 = num15 - num13;
 						if (num16 <= 0 || num17 <= 0)
 						{
-							sKBitmap5.Dispose();
 							continue;
 						}
 						int num18 = (int)Math.Round((double)(num8 + num12) * num5);
@@ -790,12 +1264,11 @@ public static class UpscaleService
 						int num21 = (int)Math.Round((double)(num9 + num13 + num17) * num6) - num19;
 						if (num20 <= 0 || num21 <= 0)
 						{
-							sKBitmap5.Dispose();
 							continue;
 						}
-						// 目标倍率 < native 时每块要单独重采样;带上 8 源像素的邻域,
+						// 目标倍率 < native 时每块要单独重采样;带上 4~8 源像素的邻域,
 						// 避免块边界被“边缘像素钳制”采样出 1px 接缝(相邻块的重叠覆盖同一个边界,值一致)。
-						int num22 = 8;
+						int num22 = margin == 24 ? 4 : 8;
 						int num23 = Math.Max(0, num12 - num22);
 						int num24 = Math.Max(0, num13 - num22);
 						int num25 = Math.Min(num10, num14 + num22);
@@ -812,7 +1285,6 @@ public static class UpscaleService
 							});
 							sKCanvas3.Flush();
 						}
-						sKBitmap5.Dispose();
 					}
 					num7++;
 					if (num4 > 1)
@@ -843,7 +1315,7 @@ public static class UpscaleService
 		int height = src.Height;
 		int num = 3 * height * width;
 		float[] array = _pixelsScratch;
-		if (array == null || array.Length != num)
+		if (array == null || array.Length < num)
 		{
 			array = (_pixelsScratch = new float[num]);
 		}
@@ -891,7 +1363,7 @@ public static class UpscaleService
 	{
 		SKBitmap sKBitmap = src;
 		bool flag;
-		if ((src.ColorType == SKColorType.Bgra8888 || src.ColorType == SKColorType.Rgba8888) && src.AlphaType == SKAlphaType.Opaque && src.Info.RowBytes == w * 4)
+		if ((src.ColorType == SKColorType.Bgra8888 || src.ColorType == SKColorType.Rgba8888) && src.AlphaType == SKAlphaType.Opaque)
 		{
 			PerfCounters.UpscaleCopySkipped();
 			flag = src.ColorType == SKColorType.Rgba8888;
@@ -902,6 +1374,7 @@ public static class UpscaleService
 			SKBitmap sKBitmap2 = _flatScratch;
 			if (sKBitmap2 == null || sKBitmap2.Width != w || sKBitmap2.Height != h)
 			{
+				sKBitmap2?.Dispose();
 				sKBitmap2 = (_flatScratch = new SKBitmap(sKImageInfo));
 			}
 			src.CopyTo(sKBitmap2, SKColorType.Bgra8888);
@@ -911,6 +1384,7 @@ public static class UpscaleService
 		nint pixels = sKBitmap.GetPixels();
 		int plane = w * h;
 		int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), h);
+		int stride = sKBitmap.RowBytes;
 		byte* basePtr = (byte*)pixels;
 		int num2 = (flag ? 0 : 2);
 		int num3 = (flag ? 2 : 0);
@@ -918,14 +1392,17 @@ public static class UpscaleService
 		{
 			int num4 = (int)((long)h * (long)band / bands);
 			int num5 = (int)((long)h * (long)(band + 1) / bands);
-			for (int i = num4 * w; i < num5 * w; i++)
+			for (int row = num4; row < num5; row++)
+			for (int x = 0; x < w; x++)
 			{
-				byte* ptr = basePtr + (long)i * 4L;
+				int i = row * w + x;
+				byte* ptr = basePtr + (long)row * stride + x * 4;
 				tensor[i] = (float)(int)ptr[num2] / 255f;
 				tensor[plane + i] = (float)(int)ptr[1] / 255f;
 				tensor[plane * 2 + i] = (float)(int)ptr[num3] / 255f;
 			}
 		});
+		GC.KeepAlive(sKBitmap);
 	}
 
 	private unsafe static SKBitmap BitmapFromPlanes(float[] planes, int w, int h)

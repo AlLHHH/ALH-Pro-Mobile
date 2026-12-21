@@ -1838,12 +1838,9 @@ public class UpscalePage : ContentPage
 			await JobHost.EnsureNotifyPermissionAsync();
 			ScreenKeeper.Begin();
 			screenKept = true;
-			job = JobHost.Begin("超分");
-			// 进度从后台线程来：合并成单槽，只把最新一条送上 UI 线程，渲染/编码忙时不会积压回调。
-			CoalescedProgress prog = new CoalescedProgress(delegate(int pct, string msg)
-			{
-				ApplyRunProgress(runId, pct, msg);
-			});
+			var source = _cts;
+			job = JobHost.Begin("超分", () => { source.Cancel(); JobPause.Reset(); });
+			int total = _items.Count;
 			_timer = base.Dispatcher.CreateTimer();
 			_timer.Interval = TimeSpan.FromSeconds(1.0);
 			_timer.Tick += delegate
@@ -1854,6 +1851,12 @@ public class UpscalePage : ContentPage
 			foreach (ImageItem item in _items.ToList())
 			{
 				_cts.Token.ThrowIfCancellationRequested();
+				int index = done + failed;
+				var prog = new CoalescedProgress((pct, msg) =>
+				{
+					if (index != done + failed) return;
+					ApplyRunProgress(runId, (index * 100 + Math.Clamp(pct, 0, 100)) / total, $"{index + 1}/{total} · {msg}");
+				});
 				item.Status = "处理中…";
 				item.StatusColor = DesignV2.Warning;
 				string output = System.IO.Path.Combine(FileSystem.CacheDirectory, $"upx_{Guid.NewGuid():N}_{scale:0}x{ext}");
@@ -1878,6 +1881,9 @@ public class UpscalePage : ContentPage
 					item.StatusColor = DesignV2.Danger;
 					AppDebug.LogException("图片失败:" + System.IO.Path.GetFileName(item.Path), ex2, 2);
 				}
+				int batchPercent = (done + failed) * 100 / total;
+				ApplyRunProgress(runId, batchPercent, $"已处理 {done + failed}/{total}");
+				AppDebug.LogD($"图片批量进度 {done + failed}/{total} · {batchPercent}%");
 				Status.Text = $"处理中 {done + failed}/{_items.Count}…";
 			}
 			if (_cts.IsCancellationRequested)
@@ -1888,7 +1894,7 @@ public class UpscalePage : ContentPage
 			}
 			SetProgressSmooth(1.0);
 			FinishStatus();
-			Status.Text = ((failed > 0) ? $"✅ 完成 {done} 张,失败 {failed} 张(原因见日志) · 用时 {sw.Elapsed.TotalSeconds:0} 秒" : $"✅ 完成 {done} 张(用时 {sw.Elapsed.TotalSeconds:0} 秒)");
+			Status.Text = ((failed > 0) ? $"⚠ 完成 {done} 张,失败 {failed} 张(原因见日志) · 用时 {sw.Elapsed.TotalSeconds:0} 秒" : $"✅ 完成 {done} 张(用时 {sw.Elapsed.TotalSeconds:0} 秒)");
 			return;
 		}
 		catch (OperationCanceledException)
@@ -1908,10 +1914,12 @@ public class UpscalePage : ContentPage
 			bool flag = _cts?.IsCancellationRequested ?? false;
 			try
 			{
-				job?.Dispose();
+				if (done > 0 && !flag) await ShowSavePromptAsync();
+				else StopJobReceiver.NotifyResult(flag ? "图片放大已停止" : "图片放大失败");
 			}
-			catch
+			finally
 			{
+				job?.Dispose();
 			}
 			if (screenKept)
 			{
@@ -1956,14 +1964,6 @@ public class UpscalePage : ContentPage
 			CancelBtn.IsEnabled = true;
 			ProgBar.IsVisible = false;
 			StatusBox.IsVisible = true;
-			if (done > 0 && !flag)
-			{
-				if (done < _items.Count)
-				{
-					Status.Text = $"⚠ 完成 {done}/{_items.Count} 张,已完成的图片先行保存";
-				}
-				_ = ShowSavePromptAsync();
-			}
 			LockHint.IsVisible = false;
 			try
 			{
@@ -2368,11 +2368,13 @@ public class UpscalePage : ContentPage
 				}
 			}
 			Status.Text = summary;
+			StopJobReceiver.NotifyResult($"图片放大已保存 {results.Count}/{_items.Count} 张" + (outside > 0 ? $"，其中 {outside} 张在应用目录" : ""));
 			ShowResult("处理完成", $"完成 {results.Count} 张\n" + ((outside == 0) ? "已保存到手机相册" : $"{outside} 张已保存至应用目录(相册不可写或未授予存储权限):\n{outsideDir}"));
 		}
 		catch (Exception ex)
 		{
 			Status.Text = summary;
+			StopJobReceiver.NotifyResult("图片保存失败");
 			ShowResult("处理完成", $"完成 {results.Count} 张\n相册保存失败:{ex.Message.Split('\n')[0]}");
 		}
 		finally

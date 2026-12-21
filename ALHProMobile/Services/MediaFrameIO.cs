@@ -1086,7 +1086,7 @@ public static class MediaFrameIO
 						try
 						{
 							bmp.Dispose();
-							FeedFrame(() => SkiaToYuv420(scaled, _semiPlanar, _mat), durations, i2);
+							FeedFrame(() => _encoderScratch = SkiaToYuv420(scaled, _semiPlanar, _mat, _encoderScratch), durations, i2);
 						}
 						finally
 						{
@@ -1099,7 +1099,7 @@ public static class MediaFrameIO
 					}
 					using (bmp)
 					{
-						FeedFrame(() => SkiaToYuv420(bmp, _semiPlanar, _mat), durations, i2);
+						FeedFrame(() => _encoderScratch = SkiaToYuv420(bmp, _semiPlanar, _mat, _encoderScratch), durations, i2);
 					}
 				}
 			}
@@ -1156,7 +1156,25 @@ public static class MediaFrameIO
 			}
 		}
 
-		private void FeedFrame(Func<byte[]> toYuv, IReadOnlyList<double>? durations, int i)
+		private byte[]? _encoderScratch;
+		private bool _reportedPlanar;
+
+		internal bool CanFeedPlanar(int width, int height) =>
+			!_skipFirst && width == _w && height == _h && _mat.Name == ColorMat.Default.Name;
+
+		// ALH 输出按 I420 连续排列。直接在 MediaCodec 输入缓冲写入，NV12 仅需交错 UV。
+		internal void FeedPlanar(byte[] planes, int offset, double duration, CancellationToken ct)
+		{
+			ct.ThrowIfCancellationRequested();
+			if (!_reportedPlanar)
+			{
+				_reportedPlanar = true;
+				AppDebug.LogD("ALH Frame YUV420 直通编码 " + (_semiPlanar ? "NV12" : "I420"));
+			}
+			FeedFrame(() => planes, new[] { duration }, 0, offset);
+		}
+
+		private void FeedFrame(Func<byte[]> toYuv, IReadOnlyList<double>? durations, int i, int planarOffset = -1)
 		{
 			int num = -1;
 			long timestamp = Stopwatch.GetTimestamp();
@@ -1193,13 +1211,27 @@ public static class MediaFrameIO
 			byte[] array = toYuv();
 			inputBuffer.Clear();
 			int num2 = inputBuffer.Capacity();
-			if (array.Length > num2)
+			int luma = checked(_w * _h);
+			int size = planarOffset < 0 ? array.Length : checked(luma * 3 / 2);
+			int offset = Math.Max(0, planarOffset);
+			if (size > num2 || offset > array.Length - size)
+				throw new InvalidOperationException($"编码器输入缓冲不足(需 {size} 字节,仅 {num2})—— {_w}×{_h} 颜色格式 {_colorFormat}");
+			if (planarOffset >= 0 && _semiPlanar)
 			{
-				throw new InvalidOperationException($"编码器输入缓冲不足(需 {array.Length} 字节,仅 {num2})—— {_w}×{_h} 颜色格式 {_colorFormat} 可能不受支持");
+				inputBuffer.Put(array, offset, luma);
+				int u = offset + luma;
+				int v = u + luma / 4;
+				var uv = _encoderScratch ??= new byte[size];
+				for (int k = 0; k < luma / 4; k++)
+				{
+					uv[2 * k] = array[u + k];
+					uv[2 * k + 1] = array[v + k];
+				}
+				inputBuffer.Put(uv, 0, luma / 2);
 			}
-			inputBuffer.Put(array, 0, array.Length);
+			else inputBuffer.Put(array, offset, size);
 			long ptsUs = _timebase.PeekNextPtsUs();
-			_encoder.QueueInputBuffer(num, 0, array.Length, ptsUs, MediaCodecBufferFlags.None);
+			_encoder.QueueInputBuffer(num, 0, size, ptsUs, MediaCodecBufferFlags.None);
 			_timebase.Commit(durations, i);
 			while (true)
 			{
@@ -2442,7 +2474,7 @@ public static class MediaFrameIO
 		int num3 = num * 3 / 2;
 		byte[] array = ((reuse != null && reuse.Length == num3) ? reuse : new byte[num3]);
 		int[] array2 = RentPixelScratch(num);
-		int rowBytes = bmp.Info.RowBytes;
+		int rowBytes = bmp.RowBytes;
 		if (rowBytes == width * 4)
 		{
 			Marshal.Copy(bmp.GetPixels(), array2, 0, num);

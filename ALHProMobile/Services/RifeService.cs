@@ -32,6 +32,8 @@ public static class RifeService
 	private static bool _pendingReset;
 
 	private static int _cfgQuality;
+	private static int _cfgModel;
+	private static bool Use46 => (_cfgCaptured ? _cfgModel : AppSettings.InterpModel) == 1;
 
 	private static long _statSame;
 
@@ -44,6 +46,9 @@ public static class RifeService
 
 	[ThreadStatic]
 	private static float[]? _padB;
+
+	[ThreadStatic]
+	private static float[]? _padT;
 
 	private static int QualityWanted
 	{
@@ -189,12 +194,12 @@ public static class RifeService
 			{
 				return _ncnnCpu;
 			}
-			bool num = AppSettings.InterpModel == 1;
+			bool num = Use46;
 			string assetName = (num ? "models/video/rife46.param" : "models/video/rife413_flownet.param");
 			string assetName2 = (num ? "models/video/rife46.bin" : "models/video/rife413_flownet.bin");
 			string result = MobileModels.EnsureAsync(assetName).GetAwaiter().GetResult();
 			string result2 = MobileModels.EnsureAsync(assetName2).GetAwaiter().GetResult();
-			NcnnNet ncnnNet = NcnnNet.Create(result, result2, RifeThreads(), wantVulkan: false, registerRifeWarp: true);
+			NcnnNet ncnnNet = NcnnNet.Create(result, result2, RifeThreads(), wantVulkan: false, registerRifeWarp: true, timestepPlane: num);
 			AppDebug.Log("补帧运行在:CPU(本趟由 GPU 降级)");
 			AppDebug.LogD("补帧模型(ncnn RIFE,走 CPU 降级): " + ncnnNet.Note);
 			return _ncnnCpu = ncnnNet;
@@ -209,7 +214,7 @@ public static class RifeService
 			{
 				return _ncnn;
 			}
-			bool num = AppSettings.InterpModel == 1;
+			bool num = Use46;
 			string assetName = (num ? "models/video/rife46.param" : "models/video/rife413_flownet.param");
 			string assetName2 = (num ? "models/video/rife46.bin" : "models/video/rife413_flownet.bin");
 			string param = MobileModels.EnsureAsync(assetName).GetAwaiter().GetResult();
@@ -256,14 +261,24 @@ public static class RifeService
 					}
 				}
 			}
-			throw new InvalidOperationException("补帧用不了:GPU 半精度与全精度两档都没过(" + text + ")。「日志 → 详情」的「最近错误」里有逐档原因。");
+			try
+			{
+				bool verifiedCpu;
+				AppDebug.Log("⚠ 补帧:GPU 半精度与全精度两档都没过,尝试回退 CPU 补帧(速度会慢一些)");
+				return _ncnn = Build(wantVulkan: false, gpuFp16: true, out verifiedCpu);
+			}
+			catch (Exception ex2)
+			{
+				text = text + "；CPU 回退也失败(" + ex2.GetType().Name + ": " + ex2.Message.Split('\n')[0] + ")";
+			}
+			throw new InvalidOperationException("补帧用不了:GPU 半精度与全精度两档都没过,CPU 回退也失败(" + text + ")。「日志 → 详情」的「最近错误」里有逐档原因。");
 			NcnnNet Build(bool wantVulkan, bool gpuFp16, out bool verified)
 			{
 				NcnnNet ncnnNet2 = null;
 				verified = !wantVulkan;
 				try
 				{
-					ncnnNet2 = NcnnNet.Create(param, bin, RifeThreads(), wantVulkan, registerRifeWarp: true, gpuFp16);
+					ncnnNet2 = NcnnNet.Create(param, bin, RifeThreads(), wantVulkan, registerRifeWarp: true, gpuFp16, timestepPlane: num);
 					ProbeInterp(ncnnNet2);
 					if (wantVulkan)
 					{
@@ -271,7 +286,7 @@ public static class RifeService
 					}
 					string text2 = ((!wantVulkan) ? "CPU" : (gpuFp16 ? "GPU(半精度)" : "GPU(关半精度)"));
 					AppDebug.Log("补帧运行在:" + text2);
-					AppDebug.LogD("补帧模型(ncnn RIFE 4.13,走 " + text2 + "): " + ncnnNet2.Note);
+					AppDebug.LogD("补帧模型(ncnn " + (num ? "RIFE 4.6" : "RIFE 4.13") + ",走 " + text2 + "): " + ncnnNet2.Note);
 					return ncnnNet2;
 				}
 				catch
@@ -293,11 +308,12 @@ public static class RifeService
 	{
 		float[] input = GpuQualify.MakeInput(320, 320);
 		NcnnNet ncnnNet = null;
+		float[]? probeTimestep = null;
 		try
 		{
-			ncnnNet = NcnnNet.Create(param, bin, RifeThreads(), wantVulkan: false, registerRifeWarp: true);
-			float[] array = Run(ncnnNet);
-			float[] array2 = Run(gpuNet);
+			ncnnNet = NcnnNet.Create(param, bin, RifeThreads(), wantVulkan: false, registerRifeWarp: true, timestepPlane: gpuNet.TimestepPlane);
+			float[] array = Run(ncnnNet, ref probeTimestep);
+			float[] array2 = Run(gpuNet, ref probeTimestep);
 			string text = GpuQualify.Inspect(array);
 			if (text != null)
 			{
@@ -336,11 +352,26 @@ public static class RifeService
 			{
 			}
 		}
-		float[] Run(NcnnNet n)
+		float[] Run(NcnnNet n, ref float[]? timestepScratch)
 		{
 			int outW;
 			int outH;
 			int outC;
+			if (n.TimestepPlane)
+			{
+				float[] array = timestepScratch;
+				if (array == null || array.Length != 320 * 320)
+				{
+					array = (timestepScratch = new float[320 * 320]);
+				}
+				Array.Fill(array, 0.5f);
+				return n.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][]
+				{
+					input,
+					input,
+					array
+				}, new int[3] { 320, 320, 320 }, new int[3] { 320, 320, 320 }, new int[3] { 3, 3, 1 }, out outW, out outH, out outC);
+			}
 			return n.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][]
 			{
 				input,
@@ -356,12 +387,29 @@ public static class RifeService
 		int outW;
 		int outH;
 		int outC;
-		float[] array2 = net.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][]
+		float[] array2;
+		if (net.TimestepPlane)
 		{
-			array,
-			array,
-			new float[1] { 0.5f }
-		}, new int[3] { 32, 32, 1 }, new int[3] { 32, 32, 1 }, new int[3] { 3, 3, 1 }, out outW, out outH, out outC);
+			// RIFE 4.6 的 in2 会被 Concat 当第 7 个通道直接拼到帧特征上:必须是 1×H×W 平面填满时间步。
+			// 只传 1 个标量时 Concat 只会写入首个像素,其余通道是未初始化内存(输出错误/统计不确定)。
+			float[] plane = new float[32 * 32];
+			Array.Fill(plane, 0.5f);
+			array2 = net.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][]
+			{
+				array,
+				array,
+				plane
+			}, new int[3] { 32, 32, 32 }, new int[3] { 32, 32, 32 }, new int[3] { 3, 3, 1 }, out outW, out outH, out outC);
+		}
+		else
+		{
+			array2 = net.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][]
+			{
+				array,
+				array,
+				new float[1] { 0.5f }
+			}, new int[3] { 32, 32, 1 }, new int[3] { 32, 32, 1 }, new int[3] { 3, 3, 1 }, out outW, out outH, out outC);
+		}
 		if (outC != 3 || outW != 32 || outH != 32 || array2.Length != outW * outH * outC)
 		{
 			throw new InvalidOperationException($"探测输出形状不对:{outW}×{outH}×{outC},长度 {array2.Length}");
@@ -398,7 +446,7 @@ public static class RifeService
 		try
 		{
 			int qualityWanted = QualityWanted;
-			return $"模型 {((AppSettings.InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13 均衡")} · 质量档 {((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · 线程 {RifeThreads()}({DeviceCapabilities.RifeThreadsNote})";
+			return $"模型 {(Use46 ? "RIFE 4.6 高质量" : "RIFE 4.13 均衡")} · 质量档 {((qualityWanted == 1) ? "快速(半分辨率)" : "标准(全分辨率)")} · 线程 {RifeThreads()}({DeviceCapabilities.RifeThreadsNote})";
 		}
 		catch
 		{
@@ -406,12 +454,15 @@ public static class RifeService
 		}
 	}
 
-	public static void BeginRun()
+	public static void BeginRun(int model = -1, int quality = -1)
 	{
 		ResetStats();
 		try
 		{
-			_cfgQuality = AppSettings.InterpQuality;
+			int next = model < 0 ? AppSettings.InterpModel : model;
+			if (_cfgModel != next) ResetSession();
+			_cfgModel = next;
+			_cfgQuality = quality < 0 ? AppSettings.InterpQuality : quality;
 			_cfgCaptured = true;
 		}
 		catch
@@ -528,6 +579,7 @@ public static class RifeService
 			{
 				throw new InvalidOperationException("补帧输出不合格:" + text);
 			}
+			if (ow3 < w || oh3 < h) throw new InvalidOperationException("补帧输出尺寸不足");
 			using (SKBitmap sKBitmap3 = FrameFromPadded(array, ow3, oh3, w, h))
 			{
 				if (w == width && h == height)
@@ -568,6 +620,18 @@ public static class RifeService
 				int num2 = (h + align - 1) / align * align;
 				float[] array2 = ToPadded(img0, w, h, num, num2, ref _padA);
 				float[] array3 = ToPadded(img1, w, h, num, num2, ref _padB);
+				if (net.TimestepPlane)
+				{
+					// RIFE 4.6:in2 是 1×H×W 的时间步平面(与补边后的输入同尺寸),不是标量。
+					int count = num * num2;
+					float[] plane = _padT;
+					if (plane == null || plane.Length != count)
+					{
+						plane = (_padT = new float[count]);
+					}
+					Array.Fill(plane, time);
+					return net.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][] { array2, array3, plane }, new int[3] { num, num, num }, new int[3] { num2, num2, num2 }, new int[3] { 3, 3, 1 }, out ow2, out oh2, out oc2);
+				}
 				float[] array4 = new float[1] { time };
 				return net.RunMulti(new string[3] { "in0", "in1", "in2" }, new float[3][] { array2, array3, array4 }, new int[3] { num, num, 1 }, new int[3] { num2, num2, 1 }, new int[3] { 3, 3, 1 }, out ow2, out oh2, out oc2);
 			}

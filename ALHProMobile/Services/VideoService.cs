@@ -36,6 +36,8 @@ public static class VideoService
 
 		/// <summary>-1 = 沿用设置里的 ALH 档位;0 = Lite;1 = 标准;2 = Pro。非补帧作业保持 -1。</summary>
 		public int AlhTier { get; set; } = -1;
+		public int RifeModel { get; set; } = -1;
+		public int RifeQuality { get; set; } = -1;
 
 		public bool SceneCutEnabled { get; set; } = true;
 
@@ -63,27 +65,39 @@ public static class VideoService
 
 		public int DedupAnime { get; set; }
 
-		public int DedupFps { get; set; } = 12;
+		public double DedupFps { get; set; } = 12.0;
 
 		public int DedupAlgo { get; set; }
+
+		public bool DedupPhaseAlign { get; set; } = true;
 
 		public double DedupSadThr { get; set; } = 3.0;
 
 		public double DedupSsimThr { get; set; } = 0.97;
 
+		public bool DedupProtectSmallMotion { get; set; } = true;
+
+		public int DedupHi { get; set; } = 12;
+
+		public int DedupLo { get; set; } = 5;
+
+		public double DedupFrac { get; set; } = 0.33;
+
+		public double DedupSceneThr { get; set; } = 0.01;
+
 		public bool DedupPerFrame
 		{
 			get
 			{
-				if (DedupLevel != 0)
+				if (DedupLevel == 0)
 				{
-					if (DedupLevel == 2)
-					{
-						return DedupAlgo == 1;
-					}
-					return false;
+					return true;
 				}
-				return true;
+				if (DedupLevel == 2)
+				{
+					return DedupAlgo != 0;
+				}
+				return false;
 			}
 		}
 
@@ -140,238 +154,94 @@ public static class VideoService
 
 	private sealed class DedupSession
 	{
-		private readonly VideoOptions _opt;
+		private readonly DedupEngineSession _engine;
 
-		private readonly double _srcFps;
-
-		private bool _first = true;
-
-		private bool _grid;
-
-		private int _step = 1;
-
-		private int _firstGrid = 1;
-
-		private DedupPlanner? _planner;
+		private bool _loggedDecision;
 
 		public int Seen;
 
 		public int Kept;
 
-		private bool ManualSsim
-		{
-			get
-			{
-				if (_opt.DedupLevel == 2)
-				{
-					return _opt.DedupAlgo == 1;
-				}
-				return false;
-			}
-		}
+		public bool UsesGrid => _engine.UsesGrid;
 
-		private double MeanTol => ManualSsim ? DedupGuard.ClampMeanTol(_opt.DedupSadThr) : DedupGuard.AutoMeanTol;
+		public double EffectiveFps => _engine.EffectiveFps;
 
-		private double SsimTol => ManualSsim ? DedupGuard.ClampSsimTol(_opt.DedupSsimThr) : DedupGuard.AutoSsimTol;
-
-		public bool UsesGrid => _grid;
-
-		public string ActualText
-		{
-			get
-			{
-				if (_grid)
-				{
-					return $"按拍数采样(每 {_step} 帧留 1,变化帧保护)";
-				}
-				return $"逐帧比对(快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###},淡变/局部变化保护)";
-			}
-		}
+		public string ActualText => string.IsNullOrEmpty(_engine.DecisionSummary) ? "去除重复帧" : _engine.DecisionSummary;
 
 		public DedupSession(VideoOptions opt, double srcFps)
 		{
-			_opt = opt;
-			_srcFps = srcFps;
-			_step = 1;
-			_firstGrid = 1;
+			DedupConfig cfg = new DedupConfig(
+				Level: opt.DedupLevel,
+				SmartMode: opt.DedupSmart,
+				AnimeIndex: opt.DedupAnime,
+				ManualAlgo: opt.DedupAlgo,
+				ManualContentFps: opt.DedupFps,
+				PhaseAlign: opt.DedupPhaseAlign,
+				SadThr: opt.DedupSadThr,
+				SsimThr: opt.DedupSsimThr,
+				ProtectSmallMotion: opt.DedupProtectSmallMotion,
+				MpHi: opt.DedupHi,
+				MpLo: opt.DedupLo,
+				MpFrac: opt.DedupFrac,
+				SceneThr: opt.DedupSceneThr);
+			_engine = new DedupEngineSession(cfg, srcFps);
 		}
 
 		public List<MediaFrameIO.BatchFrame> Filter(List<MediaFrameIO.BatchFrame> batch, bool isLast, IProgress<(int pct, string msg)>? progress, int pctBase, int pctRange, CancellationToken ct, int totalEstSafe = 0)
 		{
 			List<MediaFrameIO.BatchFrame> kept = new List<MediaFrameIO.BatchFrame>(batch.Count);
-			int removedBase = Seen - Kept;
-			int seenInBatch = 0;
-			long stepT0 = Stopwatch.GetTimestamp();
 			if (batch.Count == 0)
 			{
-				return Done(kept);
+				return kept;
 			}
-			if (_first)
+			int removedBase = Seen - Kept;
+			int globalStart = batch[0].Index;
+			long stepT0 = Stopwatch.GetTimestamp();
+			bool useFullLuma = _engine.NeedsFullLumaForMpDecimate;
+			if (!_loggedDecision)
 			{
-				_first = false;
-				Decide(batch, progress, pctBase, pctRange);
+				progress?.Report((pctBase, "去除重复帧:分析画面"));
 			}
-			if (_planner == null)
-			{
-				_planner = new DedupPlanner(_grid, _step, ManualSsim, _opt.DedupSadThr, _opt.DedupSsimThr, _firstGrid);
-			}
-			for (int i = 0; i < batch.Count; i++)
-			{
-				ct.ThrowIfCancellationRequested();
-				bool isFirstFrame = Seen == 0 && i == 0;
-				bool isLastFrame = isLast && i == batch.Count - 1;
-				seenInBatch++;
-				DedupSample sample = LoadDedupSample(batch[i].Path);
-				if (_planner.ShouldKeep(batch[i].Index, sample, isFirstFrame, isLastFrame, out _))
+			List<int> keptLocal = _engine.FilterBatch(
+				batch.Count,
+				globalStart,
+				isLast,
+				idx =>
 				{
-					kept.Add(batch[i]);
-				}
-				Step(batch[i].Index, i == batch.Count - 1);
-			}
-			progress?.Report((pctBase + pctRange, "去除重复帧完成"));
-			return Done(kept);
-			List<MediaFrameIO.BatchFrame> Done(List<MediaFrameIO.BatchFrame> k)
-			{
-				Seen += batch.Count;
-				Kept += k.Count;
-				return k;
-			}
-			void Step(int index, bool force)
-			{
-				if (totalEstSafe > 0 && batch.Count != 0 && (force || Ms(stepT0) >= 150))
+					ct.ThrowIfCancellationRequested();
+					return useFullLuma ? LoadMpDecimateGray(batch[idx].Path) : LoadScale16Gray(batch[idx].Path);
+				},
+				(seenInBatch, keptInBatch) =>
 				{
-					stepT0 = Stopwatch.GetTimestamp();
-					string text = $"去除重复帧 {Math.Min(index + 1, totalEstSafe)}/{totalEstSafe} · 已去除 {removedBase + seenInBatch - kept.Count} 帧";
-					progress?.Report((pctBase + pctRange * seenInBatch / batch.Count, text));
-					AppDebug.Log(text);
-				}
-			}
-		}
-
-		private void Decide(List<MediaFrameIO.BatchFrame> batch, IProgress<(int pct, string msg)>? progress, int pctBase, int pctRange)
-		{
-			List<string> list = new List<string>(batch.Count);
-			foreach (MediaFrameIO.BatchFrame item3 in batch)
-			{
-				list.Add(item3.Path);
-			}
-			int sw;
-			if (_opt.DedupLevel == 0)
-			{
-				progress?.Report((pctBase, "去除重复帧:识别拍数"));
-				(double fps, double conf, double gap) tuple = EstimateContentFps(list, _srcFps, progress);
-				double item = tuple.fps;
-				double item2 = tuple.conf;
-				sw = _opt.DedupSmart;
-				double num = sw switch
-				{
-					1 => 0.35, 
-					2 => 0.7, 
-					_ => 0.5, 
-				};
-				bool flag = IsCommonFps(item, _srcFps);
-				if (item <= 0.5 || item2 < num || (_opt.DedupSmart == 2 && !flag))
-				{
-					progress?.Report((pctBase + pctRange / 2, "未识别出拍数,改用保守去除重复帧"));
-					AppDebug.LogD($"去除重复帧:未识别出稳定拍数({item:0.##}fps · 置信 {item2:0%})→ 改逐帧比对,快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###}");
-					AppDebug.Log("去除重复帧:未识别出稳定拍数,改用逐帧比对");
-					_grid = false;
-				}
-				else
-				{
-					double a = _srcFps / item;
-					_step = Math.Max(1, (int)Math.Round(a));
-					_grid = true;
-					AppDebug.LogD($"去除重复帧:识别到稳定拍数,内容帧率 ≈{item:0.##}fps(置信 {item2:0%})· 每 {_step} 帧留 1");
-					AppDebug.Log($"去除重复帧:识别到稳定拍数,每 {_step} 帧留 1");
-				}
-			}
-			else if (ManualSsim)
-			{
-				_grid = false;
-				AppDebug.LogD($"去除重复帧:逐帧比对(帧差快筛 {MeanTol:0.##} / 相似度 {SsimTol:0.###},淡变/局部变化保护)");
-				progress?.Report((pctBase, "去除重复帧:逐帧比对(帧差+SSIM)"));
-			}
-			else
-			{
-				double num2;
-				if (_opt.DedupLevel == 2)
-				{
-					num2 = _opt.DedupFps;
-				}
-				else
-				{
-					sw = _opt.DedupAnime;
-					num2 = sw switch
+					ct.ThrowIfCancellationRequested();
+					if (totalEstSafe > 0 && (seenInBatch == batch.Count || Ms(stepT0) >= 150))
 					{
-						1 => _srcFps / 3.0, 
-						2 => _srcFps / 2.5, 
-						3 => _srcFps / 1.5, 
-						4 => _srcFps / 4.0, 
-						_ => _srcFps / 2.0, 
-					};
-				}
-				double num3 = num2;
-				_step = Math.Max(1, (int)Math.Round(_srcFps / num3));
-				_grid = true;
-				AppDebug.Log($"去除重复帧:按拍数采样(内容帧率 ≈{num3:0.##}fps)· 每 {_step} 帧留 1");
-			}
-			// ── 智能档的"拍数"结论必须现场验证 ──────────────────────────────
-			// EstimateContentFps 只看 16x16 亮度:整段素材**色相在变但亮度不变**(色卡、
-			//   霓虹、纯色切换)时它会把变化当成"没有变化",算出极低的内容帧率,于是每 23 帧
-			//   才留 1 帧 —— 实测把 300 帧的素材删成 13 帧,成片成了幻灯片。
-			// 判据:隔着 _step 的两帧必须"基本一模一样"才算重复帧;差一点就算假设不成立,
-			//   退回逐帧比对(宁可少删,不能删掉画面)。亮度与颜色两个信号都用。
-			if (_grid && _opt.DedupLevel == 0 && batch.Count > _step + 2)
-			{
-				int probes = 0;
-				int changed = 0;
-				for (int i = 0; i + _step < batch.Count && probes < 24; i += _step)
-				{
-					int pa, pb;
-					byte[] ga = SampleGray(batch[i].Path, 16, out pa, out pb);
-					byte[] gb = SampleGray(batch[i + _step].Path, 16, out pa, out pb);
-					double luma = MeanAbsDiff(ga, gb);
-					AreaProbe(batch[i].Path, 8, 8, out int ar1, out int ag1, out int ab1);
-					AreaProbe(batch[i + _step].Path, 8, 8, out int ar2, out int ag2, out int ab2);
-					bool colorMoved = ar1 >= 0 && ar2 >= 0 &&
-						(Math.Abs(ar1 - ar2) + Math.Abs(ag1 - ag2) + Math.Abs(ab1 - ab2)) >= 24;
-					if (luma > 4.0 || colorMoved)
-					{
-						changed++;
+						stepT0 = Stopwatch.GetTimestamp();
+						int curIdx = batch[Math.Clamp(seenInBatch - 1, 0, batch.Count - 1)].Index;
+						string text = $"去除重复帧 {Math.Min(curIdx + 1, totalEstSafe)}/{totalEstSafe} · 已去除 {removedBase + seenInBatch - keptInBatch} 帧";
+						progress?.Report((pctBase + pctRange * seenInBatch / batch.Count, text));
+						AppDebug.Log(text);
 					}
-					probes++;
-				}
-				if (probes > 0 && changed * 2 > probes)
-				{
-					_grid = false;
-					AppDebug.LogD($"去除重复帧:每 {_step} 帧采样站不住({changed}/{probes} 组仍有变化)→ 改逐帧比对");
-					AppDebug.Log("去除重复帧:拍数判断不可靠,改用逐帧比对");
-					progress?.Report((pctBase + pctRange / 2, "去除重复帧:改用逐帧比对"));
-				}
-			}
-			// 拍数网格的起点:从 0 开始按拍数留帧时,首帧在整段静止时也应保留(旧逻辑取模会漏掉片头并让时基变短)。
-			// 这里只找内容真正开始变化的帧作为网格锚点;找不到就按 _step 间隔留基准帧(首帧由规划器强制保留)。
-			// 真正的“不删变化帧”由 DedupPlanner 逐帧检查保证:非基准帧只要不是上一保留帧的近似重复就保留并重新锚定。
-			_firstGrid = _step;
-			if (_grid && _step > 1)
+				});
+			for (int i = 0; i < keptLocal.Count; i++)
 			{
-				int probeLimit = Math.Min(batch.Count, 50);
-				int sw2;
-				int sh2;
-				byte[] prevGray = ((probeLimit > 1) ? SampleGray(batch[0].Path, 16, out sw2, out sh2) : null);
-				for (int i = 1; i < probeLimit; i++)
-				{
-					byte[] curGray = SampleGray(batch[i].Path, 16, out sw2, out sh2);
-					if (prevGray != null && prevGray.Length > 1 && prevGray.Length == curGray.Length && MeanAbsDiff(prevGray, curGray) > 4.0)
-					{
-						_firstGrid = i;
-						break;
-					}
-					prevGray = curGray;
-				}
+				kept.Add(batch[keptLocal[i]]);
 			}
+			if (!_loggedDecision && !string.IsNullOrEmpty(_engine.DecisionSummary))
+			{
+				_loggedDecision = true;
+				AppDebug.LogD("去除重复帧:" + _engine.DecisionSummary);
+				AppDebug.Log("去除重复帧:" + _engine.DecisionSummary);
+			}
+			if (!string.IsNullOrEmpty(_engine.WarningMessage))
+			{
+				AppDebug.Log(_engine.WarningMessage);
+				progress?.Report((pctBase + pctRange, _engine.WarningMessage));
+			}
+			Seen += batch.Count;
+			Kept += kept.Count;
 			progress?.Report((pctBase + pctRange, "去除重复帧完成"));
+			return kept;
 		}
 	}
 
@@ -382,6 +252,9 @@ public static class VideoService
 	private const long TargetBatchBytes = 629145600L;
 
 	private const int MaxNkPerPair = 12;
+
+	// P1-4: 内存直通超分相同帧复用保留上一帧输出的上限（36 MiB，覆盖 1080p 2x/4K 等常见画布，超限不保留以控内存）。
+	private const long MaxReuseBitmapBytes = 37748736L;
 
 	// 作业全部收尾后不立刻销毁常驻 ncnn 网络：留一个短暂的空闲窗口。
 	// 同一队列的下一作业（或用户马上再点开始）可直接命中 UpscaleService/RifeService 里已校验的网络，
@@ -762,6 +635,7 @@ public static class VideoService
 		Directory.CreateDirectory(frameDir);
 		MediaFrameIO.FrameExtractor extractor = null;
 		MediaFrameIO.FrameEncodeSession enc = null;
+		SKBitmap upPrevMem = null;
 		double srcFps;
 		double srcDur;
 		long px;
@@ -980,7 +854,13 @@ public static class VideoService
 				{
 					AlhFlowService.BeginRun(tier);
 				}
-				RifeService.BeginRun();
+				RifeService.BeginRun(opt.RifeModel, opt.RifeQuality);
+				int quality = opt.RifeQuality < 0 ? AppSettings.InterpQuality : opt.RifeQuality;
+				// 预留编解码和中间帧空间。按补边后尺寸估算 RIFE 激活张量，Pro 1080p 内核约 174 MiB。
+				long pixels = checked((long)srcW * srcH);
+				long padded = ((srcW + 63L) / 64 * 64) * ((srcH + 63L) / 64 * 64);
+				long estimate = useAlh ? pixels * (tier == 2 ? 96 : 64) : padded * (quality == 1 ? 80 : 320);
+				MemoryGuard.Require(estimate + (48L << 20), "补帧");
 				NcnnNet.ResetWarpStats();
 			}
 			needDurs = opt.Dedup || vfrActive || opt.Interpolate;
@@ -1045,6 +925,11 @@ public static class VideoService
 				int num13 = SlicePct(31, 39, b2 + 1, batchEst);
 				int aB = SlicePct(90, 100, b2 + 1, batchEst);
 				TryDeleteDir(frameDir);
+				if (upPrevMem != null)
+				{
+					upPrevMem.Dispose();
+					upPrevMem = null;
+				}
 				long timestamp = Stopwatch.GetTimestamp();
 				int emitted2 = emitted;
 				List<MediaFrameIO.BatchFrame> list;
@@ -1094,7 +979,12 @@ public static class VideoService
 					if (opt.Dedup)
 					{
 						double num15;
-						if (opt.DedupPerFrame)
+						if (dedup != null && dedup.UsesGrid && dedup.EffectiveFps > 0.5)
+						{
+							// 网格路径（智能命中 / 动漫 5 档 / 手动内容帧率）：统一按网格有效帧率算补帧倍率
+							num15 = dedup.EffectiveFps;
+						}
+						else if (opt.DedupPerFrame || dedup != null)
 						{
 							double num14 = kept.Count;
 							int from = ((kept.Count > 0) ? kept[0].Index : 0);
@@ -1103,24 +993,9 @@ public static class VideoService
 						}
 						else
 						{
-							double num16;
-							if (opt.DedupLevel == 2)
-							{
-								num16 = opt.DedupFps;
-							}
-							else
-							{
-								double num17 = srcFps;
-								num16 = num17 / opt.DedupAnime switch
-								{
-									1 => 3.0, 
-									2 => 2.5, 
-									3 => 1.5, 
-									4 => 4.0, 
-									_ => 2.0, 
-								};
-							}
-							num15 = num16;
+							num15 = (opt.DedupLevel == 2)
+								? opt.DedupFps
+								: (srcFps / DedupAlgorithms.AnimeDivisor(opt.DedupAnime));
 						}
 						num18 = num15;
 					}
@@ -1211,11 +1086,10 @@ public static class VideoService
 							{
 								double num22 = MeanAbsDiff(array, array2) / 255.0;
 								double num23 = ((list3.Count >= 8) ? Median(list3) : 0.0);
-								double val3 = Math.Max(val2, 0.55);
-								bool flag3 = num22 >= Math.Max(val3, 1.8 * num23);
-								bool flag4 = HistCorr(array, array2) < 0.6;
-								bool flag5 = ar >= 0 && ar2 >= 0 && Math.Abs(ar - ar2) + Math.Abs(ag - ag2) + Math.Abs(ab - ab2) >= 150;
-								isCut[l] = (flag3 && flag4) || flag5;
+								int rgbDiff = ar >= 0 && ar2 >= 0
+									? Math.Abs(ar - ar2) + Math.Abs(ag - ag2) + Math.Abs(ab - ab2)
+									: -1;
+								isCut[l] = SceneDetector.IsCut(val2, num22, num23, HistCorr(array, array2), rgbDiff);
 								list3.Add(num22);
 								if (list3.Count > 30)
 								{
@@ -1336,6 +1210,13 @@ public static class VideoService
 												EmitMemNow(bmp, d2);
 												got++;
 												ReportFrame("补帧", p.li, p.ri, i, nk, force: false);
+											}, (i, planes, offset) =>
+											{
+												if (!enc.CanFeedPlanar(sKBitmap.Width, sKBitmap.Height)) return false;
+												EmitMemNow(null, d2, planes: planes, offset: offset);
+												got++;
+												ReportFrame("补帧", p.li, p.ri, i, nk, force: false);
+												return true;
 											});
 										}
 										catch (System.Exception ex5) when (!(ex5 is OperationCanceledException) && !(ex5 is IOException) && !(ex5 is ObjectDisposedException))
@@ -1352,6 +1233,7 @@ public static class VideoService
 									{
 										for (int num28 = 1; num28 < nk; num28++)
 										{
+											ct.ThrowIfCancellationRequested();
 											SKBitmap sKBitmap3 = null;
 											try
 											{
@@ -1713,7 +1595,7 @@ public static class VideoService
 				holdIdx = num34;
 				holdPath = ((num34 >= 0) ? carryPath : null);
 				batchNo++;
-				void EmitMemNow(SKBitmap bmp, double dur, bool asTail = false)
+				void EmitMemNow(SKBitmap bmp, double dur, bool asTail = false, byte[] planes = null, int offset = 0)
 				{
 					long totalPausedMs = JobPause.TotalPausedMs;
 					JobThrottle.ReportFrameMs((emitPrev == 0L) ? 0 : (Ms(emitPrev) - (totalPausedMs - emitPrevPaused)));
@@ -1725,10 +1607,19 @@ public static class VideoService
 					}
 					catch
 					{
-						bmp.Dispose();
+						bmp?.Dispose();
 						throw;
 					}
-					FeedOut(bmp, dur, asTail);
+					if (planes == null) FeedOut(bmp, dur, asTail);
+					else
+					{
+						long started = Stopwatch.GetTimestamp();
+						try { enc.FeedPlanar(planes, offset, dur, ct); }
+						catch (OperationCanceledException) { throw; }
+						catch (System.Exception ex) { throw new IOException("光流帧编码失败", ex); }
+						emitted++;
+						msEncode += Ms(started);
+					}
 					if (needDurs)
 					{
 						emittedDur += dur;
@@ -1759,7 +1650,47 @@ public static class VideoService
 						long tu = Stopwatch.GetTimestamp();
 						if (memPipe)
 						{
-							mem = await UpscaleService.UpscaleToBitmapAsync(path, upScale, opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp, opt.Dehaze, opt.Detail, opt.Deblur, progress2, ct, upModel, maxOutputSide: 0, maxComposeBytes: 0).ConfigureAwait(continueOnCapturedContext: false);
+							// P1-4: 内存直通路同样支持“与上一帧画面完全相同则复用上次超分结果”。
+							// 保留一份独立副本（upPrevMem），复用帧只把 Copy() 交给 FeedOut（FeedFrames 会 Dispose 传入位图）；
+							// 仅在输出画布 <= MaxReuseBitmapBytes 时保留，超出上限直接不保留以控制内存。
+							byte[] memDigest = FramePixelDigest(path);
+							if (memDigest != null && upPrevMem != null && upPrevHash != null && memDigest.SequenceEqual(upPrevHash))
+							{
+								SKBitmap cloned = null;
+								try
+								{
+									cloned = upPrevMem.Copy();
+								}
+								catch
+								{
+									cloned = null;
+								}
+								if (cloned != null)
+								{
+									mem = cloned;
+									reused = true;
+									int num56 = reuseHits;
+									reuseHits = num56 + 1;
+								}
+							}
+							if (!reused)
+							{
+								mem = await UpscaleService.UpscaleToBitmapAsync(path, upScale, opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp, opt.Dehaze, opt.Detail, opt.Deblur, progress2, ct, upModel, maxOutputSide: 0, maxComposeBytes: 0).ConfigureAwait(continueOnCapturedContext: false);
+								upPrevMem?.Dispose();
+								upPrevMem = null;
+								if (memDigest != null && mem != null && (long)mem.Width * (long)mem.Height * 4L <= MaxReuseBitmapBytes)
+								{
+									try
+									{
+										upPrevMem = mem.Copy();
+									}
+									catch
+									{
+										upPrevMem = null;
+									}
+								}
+								upPrevHash = ((upPrevMem != null) ? memDigest : null);
+							}
 						}
 						else
 						{
@@ -1895,7 +1826,7 @@ public static class VideoService
 				LogPhase("补帧", msInterp, emitted);
 				(long same, long ran) tuple7 = RifeService.StatsSnapshot();
 				long num41 = tuple7.ran + tuple7.same;
-				AppDebug.LogD($"补帧统计: 共 {num41} 对帧 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关:未查切点,所有帧对照常插帧"));
+				AppDebug.LogD($"RIFE 统计: 共 {num41} 次请求 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关:未查切点,所有帧对照常插帧"));
 				AppDebug.Log($"补帧完成:新增 {interpMadeAll} 帧" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
 			}
 			if (opt.Upscale)
@@ -2005,7 +1936,14 @@ public static class VideoService
 		catch (System.Exception ex10)
 		{
 			jobFailed = true;
-			AppDebug.LogException("VideoService.ProcessCoreAsync", ex10);
+			if (ex10 is OperationCanceledException && ct.IsCancellationRequested)
+			{
+				AppDebug.Log("任务被用户停止(已取消,不按错误记录)");
+			}
+			else
+			{
+				AppDebug.LogException("VideoService.ProcessCoreAsync", ex10);
+			}
 			throw;
 		}
 		finally
@@ -2024,6 +1962,15 @@ public static class VideoService
 			catch
 			{
 			}
+			try
+			{
+				upPrevMem?.Dispose();
+			}
+			catch
+			{
+			}
+			upPrevMem = null;
+			if (opt.Interpolate) AlhFlowService.EndRun();
 			TryDeleteDir(workDir);
 			if (jobFailed || ct.IsCancellationRequested)
 			{
@@ -2388,9 +2335,15 @@ public static class VideoService
 	{
 		return o.DedupLevel switch
 		{
-			0 => "智能", 
-			1 => "动漫", 
-			_ => (o.DedupAlgo == 1) ? "手动-帧差+SSIM" : "手动-帧率采样", 
+			0 => "智能检测",
+			1 => "动漫模式",
+			_ => o.DedupAlgo switch
+			{
+				1 => "手动-帧差+SSIM",
+				2 => "手动-重复帧检测",
+				3 => "手动-画面变化阈值",
+				_ => "手动-内容帧率采样",
+			},
 		};
 	}
 
@@ -2407,9 +2360,15 @@ public static class VideoService
 			string value = (o.SceneCutEnabled ? $"转场判定 {o.SceneCut}" : "转场判定 关");
 			string text = (o.Dedup ? (o.DedupLevel switch
 			{
-				2 => (o.DedupAlgo == 1) ? $"开({DedupModeName(o)}/快筛 {o.DedupSadThr:0.##}/相似度 {o.DedupSsimThr:0.###})" : $"开({DedupModeName(o)} {o.DedupFps}fps)", 
-				1 => $"开({DedupModeName(o)}/档位 {o.DedupAnime})", 
-				_ => $"开({DedupModeName(o)}/策略 {o.DedupSmart})", 
+				2 => o.DedupAlgo switch
+				{
+					1 => $"开({DedupModeName(o)}/快筛 {o.DedupSadThr:0.##}/相似度 {o.DedupSsimThr:0.###}/微动防线 {(o.DedupProtectSmallMotion ? "开" : "关")})",
+					2 => $"开({DedupModeName(o)}/变化 {o.DedupHi}/相似 {o.DedupLo}/比例 {o.DedupFrac:0.##})",
+					3 => $"开({DedupModeName(o)}/阈值 {o.DedupSceneThr:0.###})",
+					_ => $"开({DedupModeName(o)} {o.DedupFps:0.##}fps/相位对齐 {(o.DedupPhaseAlign ? "开" : "关")})",
+				},
+				1 => $"开({DedupModeName(o)}/{DedupAlgorithms.AnimeLabel(o.DedupAnime)}/相位对齐 {(o.DedupPhaseAlign ? "开" : "关")})",
+				_ => $"开({DedupModeName(o)}/{DedupTier.Name(o.DedupSmart)})",
 			}) : "关");
 			string value2 = text;
 			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o)) : "关");
@@ -2580,148 +2539,11 @@ public static class VideoService
 		return list3;
 	}
 
-	private static (double fps, double conf, double gap) EstimateContentFps(List<string> frames, double srcFps, IProgress<(int pct, string msg)>? progress = null)
-	{
-		if (frames.Count < 8)
-		{
-			return (fps: 0.0, conf: 0.3, gap: 0.0);
-		}
-		int step = Math.Max(1, (frames.Count + 119) / 120);
-		List<string> list = ((step == 1) ? frames : frames.Where((string _, int i) => i % step == 0).ToList());
-		List<double> list2 = new List<double>();
-		int sw;
-		int sh;
-		byte[] a = SampleGray(list[0], 16, out sw, out sh);
-		AppDebug.Log($"去除重复帧:识别拍数中,抽样 {list.Count} 帧");
-		long timestamp = Stopwatch.GetTimestamp();
-		for (int j = 1; j < list.Count; j++)
-		{
-			byte[] array = SampleGray(list[j], 16, out sw, out sh);
-			double num = MeanAbsDiff(a, array);
-			list2.Add(Math.Clamp(num / 32.0, 0.0, 1.0));
-			a = array;
-			if (j % 10 == 0)
-			{
-				progress?.Report((32 + (int)(1.0 * (double)j / (double)Math.Max(1, list.Count)), "去除重复帧:识别拍数"));
-			}
-			if (Ms(timestamp) >= 1500 || j == list.Count - 1)
-			{
-				timestamp = Stopwatch.GetTimestamp();
-				AppDebug.Log($"去除重复帧:识别拍数中 {j}/{list.Count - 1}");
-			}
-		}
-		if (list2.Count < 4)
-		{
-			return (fps: 0.0, conf: 0.3, gap: 0.0);
-		}
-		List<int> list3 = new List<int>();
-		double[] array2 = new double[3] { 0.02, 0.01, 0.005 };
-		foreach (double num2 in array2)
-		{
-			list3.Clear();
-			for (int l = 0; l < list2.Count; l++)
-			{
-				if (list2[l] > num2)
-				{
-					list3.Add(l);
-				}
-			}
-			if (list3.Count >= 4)
-			{
-				break;
-			}
-		}
-		if (list3.Count < 4)
-		{
-			return (fps: 0.0, conf: 0.3, gap: 0.0);
-		}
-		List<double> list4 = new List<double>();
-		for (int m = 1; m < list3.Count; m++)
-		{
-			list4.Add(list3[m] - list3[m - 1]);
-		}
-		list4.Sort();
-		double med = list4[list4.Count / 2];
-		List<double> list5 = list4.Where((double g) => g >= med * 0.5 && g <= med * 2.0).ToList();
-		if (list5.Count < 3)
-		{
-			list5 = list4;
-		}
-		double meanGap = list5.Average();
-		double num3 = meanGap * (double)step;
-		if (num3 < 1.2)
-		{
-			return (fps: srcFps, conf: 0.25, gap: num3);
-		}
-		double item = Math.Clamp(srcFps / num3, 0.5, srcFps);
-		int num4 = list5.Count((double g) => Math.Abs(g - meanGap) <= 1.0);
-		double d = list5.Sum((double g) => (g - meanGap) * (g - meanGap)) / (double)Math.Max(1, list5.Count);
-		double num5 = ((meanGap > 0.0) ? (Math.Sqrt(d) / meanGap) : 1.0);
-		double item2 = Math.Clamp((double)num4 / (double)Math.Max(1, list5.Count) * Math.Max(0.0, 1.0 - num5) * (double)list5.Count / (double)Math.Max(1, list4.Count), 0.0, 1.0);
-		return (fps: item, conf: item2, gap: num3);
-	}
-
-	private static bool IsCommonFps(double fps, double srcFps)
-	{
-		int[] array = new int[7] { 8, 10, 12, 15, 20, 24, 30 };
-		foreach (double num in array)
-		{
-			if (Math.Abs(fps - num) / Math.Max(num, 1.0) < 0.05)
-			{
-				return true;
-			}
-		}
-		return false;
-	}
-
-	private static byte[] SampleGray(string png, int scale, out int sw, out int sh)
-	{
-		BitmapFactory.Options options = new BitmapFactory.Options
-		{
-			InJustDecodeBounds = true
-		};
-		BitmapFactory.DecodeFile(png, options);
-		if (options.OutWidth <= 0)
-		{
-			sw = 1;
-			sh = 1;
-			return new byte[1];
-		}
-		int num = 1;
-		while (options.OutWidth / (num * 2) >= scale * 2 && options.OutHeight / (num * 2) >= scale * 2)
-		{
-			num *= 2;
-		}
-		options = new BitmapFactory.Options
-		{
-			InSampleSize = num,
-			InPreferredConfig = Bitmap.Config.Argb8888
-		};
-		using Bitmap bitmap = BitmapFactory.DecodeFile(png, options);
-		if (bitmap == null)
-		{
-			sw = 1;
-			sh = 1;
-			return new byte[1];
-		}
-		sw = Math.Max(1, bitmap.Width);
-		sh = Math.Max(1, bitmap.Height);
-		byte[] array = new byte[sw * sh];
-		int[] array2 = new int[sw * sh];
-		bitmap.GetPixels(array2, 0, sw, 0, 0, sw, sh);
-		for (int i = 0; i < array2.Length; i++)
-		{
-			int num2 = array2[i];
-			array[i] = (byte)(77 * ((num2 >> 16) & 0xFF) + 150 * ((num2 >> 8) & 0xFF) + 29 * (num2 & 0xFF) >> 8);
-		}
-		return array;
-	}
-
 	/// <summary>
-	/// 去重专用取样:按 2 的幂降采样解码后平滑缩到 160×90,一次填充 DedupSample(亮度 + 平均色块)。
-	/// 解码失败返回 Valid=false 的样本,规划器会保守地保留该帧而不是误删。
+	/// 按电脑免费版 SampleGray(file, scale=16) 口径加载下采样 BT.601 灰度图：
+	/// 优先用 2 的幂 InSampleSize 解码降负载，再步进采样至 origW/16 × origH/16。
 	/// </summary>
-	private static DedupSample LoadDedupSample(string png)
+	private static DedupGrayFrame LoadScale16Gray(string path)
 	{
 		try
 		{
@@ -2729,13 +2551,17 @@ public static class VideoService
 			{
 				InJustDecodeBounds = true
 			};
-			BitmapFactory.DecodeFile(png, bounds);
-			if (bounds.OutWidth <= 0 || bounds.OutHeight <= 0)
+			BitmapFactory.DecodeFile(path, bounds);
+			int origW = bounds.OutWidth;
+			int origH = bounds.OutHeight;
+			if (origW <= 0 || origH <= 0)
 			{
-				return new DedupSample();
+				return DedupGrayFrame.Invalid;
 			}
+			int targetW = Math.Max(1, origW / DedupAlgorithms.DefaultScale);
+			int targetH = Math.Max(1, origH / DedupAlgorithms.DefaultScale);
 			int sample = 1;
-			while (bounds.OutWidth / (sample * 2) >= DedupSample.Width * 2 && bounds.OutHeight / (sample * 2) >= DedupSample.Height * 2)
+			while (sample < DedupAlgorithms.DefaultScale && origW / (sample * 2) >= targetW && origH / (sample * 2) >= targetH)
 			{
 				sample *= 2;
 			}
@@ -2744,39 +2570,68 @@ public static class VideoService
 				InSampleSize = sample,
 				InPreferredConfig = Bitmap.Config.Argb8888
 			};
-			using Bitmap bitmap = BitmapFactory.DecodeFile(png, options);
-			if (bitmap == null)
+			using Bitmap bitmap = BitmapFactory.DecodeFile(path, options);
+			if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
 			{
-				return new DedupSample();
+				return DedupGrayFrame.Invalid;
 			}
-			Bitmap scaled = null;
-			Bitmap use = bitmap;
-			if (bitmap.Width != DedupSample.Width || bitmap.Height != DedupSample.Height)
-			{
-				scaled = Bitmap.CreateScaledBitmap(bitmap, DedupSample.Width, DedupSample.Height, true);
-				if (scaled != null)
-				{
-					use = scaled;
-				}
-			}
-			try
-			{
-				if (use.Width != DedupSample.Width || use.Height != DedupSample.Height)
-				{
-					return new DedupSample();
-				}
-				int[] pixels = new int[DedupSample.Span];
-				use.GetPixels(pixels, 0, DedupSample.Width, 0, 0, DedupSample.Width, DedupSample.Height);
-				return DedupSample.FromArgb(pixels);
-			}
-			finally
-			{
-				scaled?.Dispose();
-			}
+			int bw = bitmap.Width;
+			int bh = bitmap.Height;
+			int[] pixels = new int[bw * bh];
+			bitmap.GetPixels(pixels, 0, bw, 0, 0, bw, bh);
+			int remStep = Math.Max(1, DedupAlgorithms.DefaultScale / sample);
+			return (remStep <= 1)
+				? DedupGrayFrame.FromArgbFull(pixels, bw, bh)
+				: DedupGrayFrame.FromArgbDownsampled(pixels, bw, bh, remStep);
 		}
 		catch
 		{
-			return new DedupSample();
+			return DedupGrayFrame.Invalid;
+		}
+	}
+
+	/// <summary>
+	/// 重复帧检测(mpdecimate)专用亮度平面加载：保留 8×8 块结构，长边超过 640 时按 2 的幂降采样防大帧 OOM。
+	/// </summary>
+	private static DedupGrayFrame LoadMpDecimateGray(string path)
+	{
+		try
+		{
+			BitmapFactory.Options bounds = new BitmapFactory.Options
+			{
+				InJustDecodeBounds = true
+			};
+			BitmapFactory.DecodeFile(path, bounds);
+			int origW = bounds.OutWidth;
+			int origH = bounds.OutHeight;
+			if (origW <= 0 || origH <= 0)
+			{
+				return DedupGrayFrame.Invalid;
+			}
+			int sample = 1;
+			while (Math.Max(origW / sample, origH / sample) > 640 && Math.Min(origW / (sample * 2), origH / (sample * 2)) >= 16)
+			{
+				sample *= 2;
+			}
+			BitmapFactory.Options options = new BitmapFactory.Options
+			{
+				InSampleSize = sample,
+				InPreferredConfig = Bitmap.Config.Argb8888
+			};
+			using Bitmap bitmap = BitmapFactory.DecodeFile(path, options);
+			if (bitmap == null || bitmap.Width <= 0 || bitmap.Height <= 0)
+			{
+				return DedupGrayFrame.Invalid;
+			}
+			int bw = bitmap.Width;
+			int bh = bitmap.Height;
+			int[] pixels = new int[bw * bh];
+			bitmap.GetPixels(pixels, 0, bw, 0, 0, bw, bh);
+			return DedupGrayFrame.FromArgbFull(pixels, bw, bh);
+		}
+		catch
+		{
+			return DedupGrayFrame.Invalid;
 		}
 	}
 

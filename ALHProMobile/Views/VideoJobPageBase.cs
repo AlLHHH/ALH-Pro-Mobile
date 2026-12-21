@@ -2165,6 +2165,8 @@ public abstract class VideoJobPageBase : ContentPage
 
 	private volatile bool _batchRunning;
 
+	private IDisposable? _batchScope;
+
 	/// <summary>导出/保存相册进行中：与批量任务互斥，避免保存到一半又清空结果开始下一批。</summary>
 	private bool _exporting;
 
@@ -2195,9 +2197,37 @@ public abstract class VideoJobPageBase : ContentPage
 
 	private int _itemTotal;
 
-	private static readonly string[] AnimeNames = new string[5] { "一拍二", "一拍三", "二与三", "半拍二", "一拍四" };
+	private static readonly string[] AnimeNames = DedupAlgorithms.AnimeLabels;
 
-	private static readonly double[] AnimeDiv = new double[5] { 2.0, 3.0, 2.5, 1.5, 4.0 };
+	private static readonly double[] AnimeDiv = DedupAlgorithms.AnimeDivisors;
+
+	private Grid? DedupPhaseAlignAnimeRow;
+
+	private CheckBox? DedupPhaseAlignAnimeCheck;
+
+	private Grid? DedupPhaseAlignManualRow;
+
+	private CheckBox? DedupPhaseAlignManualCheck;
+
+	private Grid? DedupProtectSmallMotionRow;
+
+	private CheckBox? DedupProtectSmallMotionCheck;
+
+	private VerticalStackLayout? DedupMpRows;
+
+	private SlideRow? DedupHiSlider;
+
+	private SlideRow? DedupLoSlider;
+
+	private SlideRow? DedupFracSlider;
+
+	private VerticalStackLayout? DedupSceneRows;
+
+	private SlideRow? DedupSceneSlider;
+
+	private Label? DedupRiskHint;
+
+	private bool _syncingPhaseAlign;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Button PickVideoBtn;
@@ -2445,7 +2475,7 @@ public abstract class VideoJobPageBase : ContentPage
 	protected override void OnDisappearing()
 	{
 		JobHost.Changed -= OnJobChanged;
-		VideoJobQueue.Changed -= OnQueueChanged;
+		if (!_batchRunning) VideoJobQueue.Changed -= OnQueueChanged;
 		try
 		{
 			if (DedupFpsEntry != null && DedupFpsEntry.IsFocused)
@@ -3277,7 +3307,7 @@ public abstract class VideoJobPageBase : ContentPage
 		};
 		if (IsInterpPage)
 		{
-			IVScalePills.SetOptions(new string[2] { "2x", "4x" });
+			IVScalePills.SetOptions(new string[3] { "2x", "3x", "4x" });
 			IVScalePills.Select(0);
 			bool alhReady = NativeProbe.HasAlh;
 			VInterpEnginePick.ItemsSource = new string[2] { "RIFE", (alhReady ? "ALH Frame" : "ALH Frame(本机不可用)") };
@@ -3358,15 +3388,14 @@ public abstract class VideoJobPageBase : ContentPage
 			};
 			UpdateInterpCfgUi();
 			DedupPills.SetOptions(new string[2] { "关", "开" });
-			DedupModePills.SetOptions(new string[3] { "智能", "动漫", "手动" });
+			DedupModePills.SetOptions(new string[3] { "智能检测", "动漫模式", "手动模式" });
 			DedupSmartPills.SetOptions(new string[3] { "均衡", "激进", "保守" });
-			DedupAnimePills.SetOptions(new string[5] { "一拍二", "一拍三", "二与三", "半拍二", "一拍四" });
-			DedupFpsPills.SetOptions(new string[5] { "8", "12", "15", "24", "自定义" });
-			DedupAlgoPills.SetOptions(new string[2] { "内容帧率采样", "帧差+SSIM" });
+			DedupAnimePills.SetOptions(DedupAlgorithms.AnimeLabels);
+			DedupAlgoPills.SetOptions(new string[4] { "内容帧率采样", "帧差+SSIM 精确去重", "重复帧检测", "画面变化阈值" });
+			BuildAlignedDedupControls();
 			DedupPills.SelectionChanged += UpdateDedupRows;
 			DedupModePills.SelectionChanged += UpdateDedupRows;
 			DedupAlgoPills.SelectionChanged += UpdateDedupRows;
-			DedupFpsPills.SelectionChanged += UpdateDedupRows;
 			DedupAnimePills.SelectionChanged += UpdateDedupRows;
 			DedupSmartPills.SelectionChanged += UpdateDedupRows;
 			IVScalePills.SelectionChanged += ApplyInterpRows;
@@ -3380,7 +3409,7 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		else
 		{
-			VScalePills.SetOptions(new string[1] { "2x" });
+			VScalePills.SetOptions(new string[3] { "2x", "3x", "4x" });
 			VScalePills.Select(0);
 			VModelPills.SetOptions(new string[2] { "通用", "动漫/视频" });
 			VModelPills.Select(Math.Clamp(AppSettings.VideoModel, 0, 1));
@@ -3402,29 +3431,263 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		void UpdateDedupRows()
 		{
-			// 去重只在补帧页出现,且必须在补帧开启时使用;补帧页恒为开启。
+			// 去除重复帧仅挂在视频补帧页,不支持不补帧单独去重。
 			DedupNeedInterp.IsVisible = false;
-			bool flag2 = DedupPills.SelectedIndex != 0;
-			int selectedIndex2 = DedupModePills.SelectedIndex;
-			bool flag3 = flag2 && selectedIndex2 == 2;
-			bool flag4 = flag3 && DedupAlgoPills.SelectedIndex == 1;
-			DedupModeRow.IsVisible = flag2;
-			DedupSmartRow.IsVisible = flag2 && selectedIndex2 == 0;
-			DedupAnimeRow.IsVisible = flag2 && selectedIndex2 == 1;
-			DedupAlgoRow.IsVisible = flag3;
-			DedupSampleRows.IsVisible = flag3 && !flag4;
-			DedupSsimRows.IsVisible = flag4;
-			DedupFpsInputRow.IsVisible = DedupFpsPills.SelectedIndex == DedupFpsPills.CountOptions - 1;
-			Label dedupModeHint = DedupModeHint;
-			string text = ((!flag2) ? "" : (selectedIndex2 switch
+			bool on = DedupPills.SelectedIndex != 0;
+			int mode = DedupModePills.SelectedIndex;
+			bool isAnime = on && mode == 1;
+			bool isManual = on && mode == 2;
+			int algo = DedupAlgoPills.SelectedIndex;
+			DedupModeRow.IsVisible = on;
+			DedupSmartRow.IsVisible = on && mode == 0;
+			DedupAnimeRow.IsVisible = isAnime;
+			if (DedupPhaseAlignAnimeRow != null)
 			{
-				0 => "智能=自动识别素材拍数(一拍N)均匀采样;均衡/激进/保守调节采用门槛。", 
-				1 => AnimeHint(), 
-				_ => flag4 ? "帧差+SSIM:逐帧比对结构相似度,仅移除确认的重复帧/静止帧,判定最精确;实际移除数量取决于素材,处理完成后日志将给出帧数。" : "内容帧率采样=按指定帧率均匀取帧(拍N素材首选,无误删风险)。", 
-			}));
-			dedupModeHint.Text = text;
-			DedupModeHint.IsVisible = flag2;
+				DedupPhaseAlignAnimeRow.IsVisible = isAnime;
+			}
+			DedupAlgoRow.IsVisible = isManual;
+			DedupSampleRows.IsVisible = isManual && algo == 0;
+			DedupFpsRow.IsVisible = false;
+			DedupFpsInputRow.IsVisible = isManual && algo == 0;
+			if (DedupPhaseAlignManualRow != null)
+			{
+				DedupPhaseAlignManualRow.IsVisible = isManual && algo == 0;
+			}
+			DedupSsimRows.IsVisible = isManual && algo == 1;
+			if (DedupMpRows != null)
+			{
+				DedupMpRows.IsVisible = isManual && algo == 2;
+			}
+			if (DedupSceneRows != null)
+			{
+				DedupSceneRows.IsVisible = isManual && algo == 3;
+			}
+			string hint = (!on) ? "" : (mode switch
+			{
+				0 => "自动识别画面每隔几帧变化一次，再按这个节奏采样；均衡、激进、保守调节采用门槛与回退力度。",
+				1 => AnimeHint(),
+				_ => algo switch
+				{
+					1 => "先按帧差筛选，再验证画面结构是否相似，可保护局部微动。",
+					2 => "将画面按 8×8 分块比较，可调变化判线、相似判线和重复比例。",
+					3 => "按整幅画面的差异判断是否重复，阈值越低保留的帧越多。",
+					_ => "按填写的内容帧率均匀采样（24 fps 一拍二填 12，一拍三填 8），采样点之间的小动作可能丢失。"
+				}
+			});
+			DedupModeHint.Text = hint;
+			DedupModeHint.IsVisible = on;
+			if (DedupRiskHint != null)
+			{
+				DedupRiskHint.IsVisible = on;
+			}
 		}
+	}
+
+	/// <summary>
+	/// 将去除重复帧卡片的二级选项、开关、滑块与重置按钮 1:1 对齐电脑免费版（不增不减）。
+	/// </summary>
+	private void BuildAlignedDedupControls()
+	{
+		if (DedupCard?.Content is not VerticalStackLayout stack)
+		{
+			return;
+		}
+		// 移除手机版私自多加的 8/12/15/24/自定义 预设胶囊行，改为直接浮点输入
+		DedupFpsRow.IsVisible = false;
+		DedupSampleRows.Children.Remove(DedupFpsRow);
+		foreach (Label lbl in DedupFpsInputRow.Children.OfType<Label>())
+		{
+			lbl.Text = "内容帧率";
+		}
+		DedupFpsEntry.Text = "12";
+		DedupFpsEntry.Placeholder = "如 12";
+		DedupFpsEntry.Keyboard = Keyboard.Numeric;
+		DedupFpsInputRow.IsVisible = true;
+
+		// 动漫模式：相位自动对齐(网格模式)开关（默认开，与手动模式双向同步）
+		(DedupPhaseAlignAnimeRow, DedupPhaseAlignAnimeCheck) = MakeDedupToggleRow("相位自动对齐(网格模式)", true);
+		DedupPhaseAlignAnimeCheck.CheckedChanged += delegate(object? _, CheckedChangedEventArgs e)
+		{
+			SyncPhaseAlignChecks(e.Value);
+		};
+		int animeIdx = stack.Children.IndexOf(DedupAnimeRow);
+		if (animeIdx >= 0)
+		{
+			stack.Children.Insert(animeIdx + 1, DedupPhaseAlignAnimeRow);
+		}
+
+		// 手动-内容帧率采样：相位自动对齐(网格模式)开关（默认开，与动漫模式双向同步）
+		(DedupPhaseAlignManualRow, DedupPhaseAlignManualCheck) = MakeDedupToggleRow("相位自动对齐(网格模式)", true);
+		DedupPhaseAlignManualCheck.CheckedChanged += delegate(object? _, CheckedChangedEventArgs e)
+		{
+			SyncPhaseAlignChecks(e.Value);
+		};
+		DedupSampleRows.Children.Add(DedupPhaseAlignManualRow);
+
+		// 手动-帧差+SSIM 精确去重：给差异快筛/相似度阈值补重置按钮 + 微动防线开关（默认开）
+		DedupSsimRows.Children.Clear();
+		DedupSadSlider.Title = "差异快筛";
+		DedupSadSlider.Minimum = 0.5;
+		DedupSadSlider.Maximum = 10.0;
+		DedupSadSlider.Value = 3.0;
+		DedupSadSlider.Decimals = 1;
+		DedupSsimRows.Children.Add(MakeSliderWithResetRow(DedupSadSlider, 3.0, "重置差异快筛"));
+
+		DedupSsimSlider.Title = "相似度阈值";
+		DedupSsimSlider.Minimum = 0.90;
+		DedupSsimSlider.Maximum = 0.999;
+		DedupSsimSlider.Value = 0.97;
+		DedupSsimSlider.Decimals = 3;
+		DedupSsimRows.Children.Add(MakeSliderWithResetRow(DedupSsimSlider, 0.97, "重置相似度阈值"));
+
+		(DedupProtectSmallMotionRow, DedupProtectSmallMotionCheck) = MakeDedupToggleRow("微动防线(防口型/眨眼误删)", true);
+		DedupProtectSmallMotionRow.IsVisible = true;
+		DedupSsimRows.Children.Add(DedupProtectSmallMotionRow);
+
+		// 手动-重复帧检测（mpdecimate）：变化判线(4~24 默12)、相似判线(2~10 默5)、重复比例(0.1~0.6 默0.33) + 重置按钮
+		DedupMpRows = new VerticalStackLayout
+		{
+			Spacing = 2.0,
+			IsVisible = false
+		};
+		DedupHiSlider = new SlideRow { Title = "变化判线", Minimum = 4.0, Maximum = 24.0, Value = 12.0, Decimals = 0 };
+		DedupLoSlider = new SlideRow { Title = "相似判线", Minimum = 2.0, Maximum = 10.0, Value = 5.0, Decimals = 0 };
+		DedupFracSlider = new SlideRow { Title = "重复比例", Minimum = 0.1, Maximum = 0.6, Value = 0.33, Decimals = 2 };
+		DedupMpRows.Children.Add(MakeSliderWithResetRow(DedupHiSlider, 12.0, "重置变化判线"));
+		DedupMpRows.Children.Add(MakeSliderWithResetRow(DedupLoSlider, 5.0, "重置相似判线"));
+		DedupMpRows.Children.Add(MakeSliderWithResetRow(DedupFracSlider, 0.33, "重置重复比例"));
+		stack.Children.Add(DedupMpRows);
+
+		// 手动-画面变化阈值（scene）：变化阈值(0.001~0.5 默0.01) + 重置按钮
+		DedupSceneRows = new VerticalStackLayout
+		{
+			Spacing = 2.0,
+			IsVisible = false
+		};
+		DedupSceneSlider = new SlideRow { Title = "变化阈值", Minimum = 0.001, Maximum = 0.5, Value = 0.01, Decimals = 3 };
+		DedupSceneRows.Children.Add(MakeSliderWithResetRow(DedupSceneSlider, 0.01, "重置变化阈值"));
+		stack.Children.Add(DedupSceneRows);
+
+		// 底部统一微动提示（去重开启时显示）
+		DedupRiskHint = new Label
+		{
+			Text = "口型、眨眼等细微动作可能被删。",
+			FontSize = DesignV2.FontCaption,
+			TextColor = DesignV2.TextTertiary,
+			LineBreakMode = LineBreakMode.WordWrap,
+			IsVisible = false,
+			Margin = new Thickness(0.0, 2.0, 0.0, 0.0)
+		};
+		stack.Children.Add(DedupRiskHint);
+	}
+
+	private void SyncPhaseAlignChecks(bool value)
+	{
+		if (_syncingPhaseAlign)
+		{
+			return;
+		}
+		_syncingPhaseAlign = true;
+		try
+		{
+			if (DedupPhaseAlignAnimeCheck != null && DedupPhaseAlignAnimeCheck.IsChecked != value)
+			{
+				DedupPhaseAlignAnimeCheck.IsChecked = value;
+			}
+			if (DedupPhaseAlignManualCheck != null && DedupPhaseAlignManualCheck.IsChecked != value)
+			{
+				DedupPhaseAlignManualCheck.IsChecked = value;
+			}
+		}
+		finally
+		{
+			_syncingPhaseAlign = false;
+		}
+	}
+
+	private static (Grid row, CheckBox check) MakeDedupToggleRow(string title, bool defaultChecked)
+	{
+		Grid row = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)),
+			ColumnSpacing = 8.0,
+			MinimumHeightRequest = 44.0,
+			IsVisible = false
+		};
+		CheckBox check = new CheckBox
+		{
+			IsChecked = defaultChecked,
+			Color = DesignV2.Primary,
+			VerticalOptions = LayoutOptions.Center
+		};
+		Label label = new Label
+		{
+			Text = title,
+			FontSize = 13.0,
+			TextColor = DesignV2.TextSecondary,
+			VerticalOptions = LayoutOptions.Center,
+			LineBreakMode = LineBreakMode.WordWrap
+		};
+		Grid.SetColumn(check, 0);
+		Grid.SetColumn(label, 1);
+		row.Children.Add(check);
+		row.Children.Add(label);
+		AttachLabelToggle(row, check);
+		return (row, check);
+	}
+
+	private static Grid MakeSliderWithResetRow(SlideRow slider, double defaultValue, string resetDescription)
+	{
+		Grid row = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
+			ColumnSpacing = 8.0
+		};
+		Button resetBtn = new Button
+		{
+			Text = "重置",
+			FontSize = 12.0,
+			HeightRequest = 32.0,
+			WidthRequest = 48.0,
+			Padding = new Thickness(0.0),
+			CornerRadius = 8,
+			BackgroundColor = DesignV2.Surface2,
+			TextColor = DesignV2.TextSecondary,
+			BorderColor = DesignV2.HairlineSoft,
+			BorderWidth = 1.0,
+			VerticalOptions = LayoutOptions.Center
+		};
+		resetBtn.SetValue(SemanticProperties.DescriptionProperty, resetDescription);
+		DesignV2.AttachPressFeedback(resetBtn);
+		resetBtn.Clicked += delegate
+		{
+			slider.Value = defaultValue;
+		};
+		Grid.SetColumn(slider, 0);
+		Grid.SetColumn(resetBtn, 1);
+		row.Children.Add(slider);
+		row.Children.Add(resetBtn);
+		return row;
+	}
+
+	private bool TryParseDedupFps(out double fps)
+	{
+		fps = 0.0;
+		string raw = (DedupFpsEntry?.Text ?? "").Trim();
+		if (raw.Length == 0)
+		{
+			return false;
+		}
+		if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+		{
+			return false;
+		}
+		if (double.IsNaN(parsed) || double.IsInfinity(parsed) || parsed <= 0.01)
+		{
+			return false;
+		}
+		fps = parsed;
+		return true;
 	}
 
 	private async void DedupFpsEntry_Focused(object sender, FocusEventArgs e)
@@ -3493,19 +3756,10 @@ public abstract class VideoJobPageBase : ContentPage
 	private string AnimeHint()
 	{
 		double num = SrcFpsForHint();
-		StringBuilder stringBuilder = new StringBuilder($"动漫:按动画拍摄格数移除重复保持帧。按源 {num:0.#}fps 换算:");
-		for (int i = 0; i < AnimeNames.Length; i++)
-		{
-			StringBuilder stringBuilder2 = stringBuilder;
-			StringBuilder.AppendInterpolatedStringHandler handler = new StringBuilder.AppendInterpolatedStringHandler(4, 3, stringBuilder2);
-			handler.AppendFormatted((i > 0) ? " · " : "");
-			handler.AppendFormatted(AnimeNames[i]);
-			handler.AppendLiteral("≈");
-			handler.AppendFormatted(num / AnimeDiv[i], "0.#");
-			handler.AppendLiteral("fps");
-			stringBuilder2.Append(ref handler);
-		}
-		return stringBuilder.Append("。选准档位,内容帧率自动换算。").ToString();
+		int idx = Math.Clamp(DedupAnimePills.SelectedIndex, 0, AnimeDiv.Length - 1);
+		double div = AnimeDiv[idx];
+		double target = num / div;
+		return $"按源 {num:0.#}fps 换算：{AnimeNames[idx]}约 {target:0.##}fps（每幅画面连续 {div:0.#} 帧）。";
 	}
 
 	private VideoItem? CurrentItem()
@@ -3536,6 +3790,10 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			// 长文件名中间省略，保留扩展名；卡片最多 6 行，不把参数区顶下去。
 			VideoInfoText.Text = $"{(videoItem.IsSelected ? "▶ " : "")}{CompactName(videoItem.Name)}\n时长 {videoItem.DurSec:0.0} 秒 · {videoItem.Width}×{videoItem.Height} · {videoItem.Fps:0.#}fps" + (videoItem.IsVfr ? " · ⚠ 可变帧率(VFR)" : "") + ((_items.Count > 1) ? $"\n(共 {_items.Count} 个,点击列表项可切换查看)" : "");
+			if (IsInterpPage && DedupPills?.SelectedIndex != 0 && DedupModePills?.SelectedIndex == 1 && DedupModeHint != null)
+			{
+				DedupModeHint.Text = AnimeHint();
+			}
 			return;
 		}
 		double num = 0.0;
@@ -3805,6 +4063,11 @@ public abstract class VideoJobPageBase : ContentPage
 					AppDebug.LogAction("视频补帧页:Pro 档内存确认 → 改用标准档");
 				}
 			}
+			if (IsInterpPage && DedupPills.SelectedIndex != 0 && DedupModePills.SelectedIndex == 2 && DedupAlgoPills.SelectedIndex == 0 && !TryParseDedupFps(out _))
+			{
+				await DisplayAlert("无法开始", "内容帧率未填写或格式不正确，请输入大于 0 的数字（例如 24 fps 一拍二填 12）。", "确定");
+				return;
+			}
 			// 独立作业构造:每个视频都构造成本页面唯一的一种作业(补帧 或 超分),先全部校验再入队。
 			List<VideoJobSpec> specs = new List<VideoJobSpec>(_items.Count);
 			foreach (VideoItem item in _items)
@@ -3819,6 +4082,8 @@ public abstract class VideoJobPageBase : ContentPage
 				specs.Add(spec);
 			}
 			await JobHost.EnsureNotifyPermissionAsync();
+			if (JobHost.Busy || VideoJobQueue.IsBusy || VideoJobQueue.PendingCount > 0) return;
+			_batchScope = JobHost.Begin(JobKindName, VideoJobQueue.CancelAll);
 			_jobItems.Clear();
 			_activeJobIds.Clear();
 			try
@@ -3841,6 +4106,8 @@ public abstract class VideoJobPageBase : ContentPage
 					VideoJobQueue.Cancel(id);
 				}
 				_jobItems.Clear();
+				_batchScope?.Dispose();
+				_batchScope = null;
 				await DisplayAlert("无法开始", "加入队列失败: " + ex.Message.Split('\n')[0], "确定");
 				return;
 			}
@@ -3878,6 +4145,8 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		catch (Exception ex)
 		{
+			_batchScope?.Dispose();
+			_batchScope = null;
 			AppDebug.LogException($"{JobKindName}页:开始处理失败", ex);
 			try
 			{
@@ -3897,7 +4166,7 @@ public abstract class VideoJobPageBase : ContentPage
 	}
 
 	/// <summary>
-	/// 页面只订阅 02 的作业队列,不自己 Begin/Report 前台任务。
+	/// 页面持有整批保活范围直到相册写入完成，单条进度仍由队列报告。
 	/// 队列在后台线程按约 200ms 一次的节奏上报进度；这里不再每次事件都 BeginInvoke 一个主线程回调，
 	/// 而是写入单槽脏标记，主线程最多排一个 Drain。渲染占满 CPU 时旧进度帧会被自然合并，最终状态不丢。
 	/// </summary>
@@ -4041,12 +4310,14 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 	}
 
-	private void FinishBatch(int done, int failed, int stopped)
+	private async void FinishBatch(int done, int failed, int stopped)
 	{
 		if (!_batchRunning)
 		{
 			return;
 		}
+		using var batchScope = _batchScope;
+		_batchScope = null;
 		_batchRunning = false;
 		_cancelRequested = false;
 		_timer?.Stop();
@@ -4069,7 +4340,7 @@ public abstract class VideoJobPageBase : ContentPage
 		CancelBtn.IsEnabled = true;
 		LockHint.IsVisible = false;
 		AnimateProgress(1.0);
-		Status.Text = $"✅ 完成 {done} 个" + ((failed > 0) ? $",失败 {failed} 个(原因见下方日志)" : "") + ((stopped > 0) ? $",已停止 {stopped} 个" : "") + $" · 用时 {_sw.Elapsed.TotalSeconds:0} 秒";
+		Status.Text = (failed > 0 ? "⚠ " : stopped > 0 ? "" : "✅ ") + $"完成 {done} 个" + ((failed > 0) ? $",失败 {failed} 个(原因见下方日志)" : "") + ((stopped > 0) ? $",已停止 {stopped} 个" : "") + $" · 用时 {_sw.Elapsed.TotalSeconds:0} 秒";
 		LogTail.Finish(LogScroll, LogLabel);
 		try
 		{
@@ -4080,8 +4351,9 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		if (done > 0)
 		{
-			_ = ShowSavePromptAsync(done, failed);
+			await ShowSavePromptAsync(done, failed);
 		}
+		else StopJobReceiver.NotifyResult($"{JobKindName}失败 {failed} 个，停止 {stopped} 个");
 	}
 
 	/// <summary>
@@ -4093,12 +4365,13 @@ public abstract class VideoJobPageBase : ContentPage
 	{
 		if (IsInterpPage)
 		{
-			int result;
-			int dedupFps = ((DedupFpsPills.SelectedIndex == DedupFpsPills.CountOptions - 1) ? Math.Clamp(int.TryParse(DedupFpsEntry.Text, out result) ? result : 8, 1, 120) : int.Parse(DedupFpsPills.Options[DedupFpsPills.SelectedIndex]));
-			VideoJobSpec spec = VideoJobSpec.CreateInterp(inputPath, (IVScalePills.SelectedIndex == 1) ? 4 : 2);
+			double dedupFps = TryParseDedupFps(out double parsedFps) ? Math.Clamp(parsedFps, 1.0, 120.0) : 12.0;
+			VideoJobSpec spec = VideoJobSpec.CreateInterp(inputPath, 2 + Math.Clamp(IVScalePills.SelectedIndex, 0, 2));
 			// 引擎与档位按入队瞬间做快照:入队后再改设置不会连带改掉已排队的作业。
 			spec.InterpEngine = ((AppSettings.InterpEngine == 1) ? 1 : 0);
 			spec.AlhTier = Math.Clamp(AppSettings.AlhTier, 0, 2);
+			spec.RifeModel = AppSettings.InterpModel;
+			spec.RifeQuality = AppSettings.InterpQuality;
 			spec.SceneCutEnabled = VSceneCutCheck.IsChecked;
 			spec.SceneCut = (int)VSceneCutSlider.Value;
 			spec.Dedup = (DedupPills.SelectedIndex != 0);
@@ -4107,13 +4380,19 @@ public abstract class VideoJobPageBase : ContentPage
 			spec.DedupAnime = DedupAnimePills.SelectedIndex;
 			spec.DedupFps = dedupFps;
 			spec.DedupAlgo = DedupAlgoPills.SelectedIndex;
+			spec.DedupPhaseAlign = DedupPhaseAlignAnimeCheck?.IsChecked ?? true;
 			spec.DedupSadThr = DedupSadSlider.Value;
 			spec.DedupSsimThr = DedupSsimSlider.Value;
+			spec.DedupProtectSmallMotion = DedupProtectSmallMotionCheck?.IsChecked ?? true;
+			spec.DedupHi = (int)Math.Round(DedupHiSlider?.Value ?? 12.0);
+			spec.DedupLo = (int)Math.Round(DedupLoSlider?.Value ?? 5.0);
+			spec.DedupFrac = DedupFracSlider?.Value ?? 0.33;
+			spec.DedupSceneThr = DedupSceneSlider?.Value ?? 0.01;
 			spec.VfrMode = VfrPills.SelectedIndex;
 			spec.HighQuality = (VFmtPills.SelectedIndex >= 1);
 			return spec.Normalize();
 		}
-		VideoJobSpec upscale = VideoJobSpec.CreateUpscale(inputPath, 2.0);
+		VideoJobSpec upscale = VideoJobSpec.CreateUpscale(inputPath, 2 + Math.Clamp(VScalePills.SelectedIndex, 0, 2));
 		upscale.UpscaleModel = VModelPills.SelectedIndex;
 		upscale.VfrMode = VfrPills.SelectedIndex;
 		upscale.HighQuality = (VFmtPills.SelectedIndex >= 1);
@@ -4445,11 +4724,13 @@ public abstract class VideoJobPageBase : ContentPage
 				}
 			}
 			Status.Text = summary;
+			StopJobReceiver.NotifyResult($"{JobKindName}已保存 {ok} 个，失败 {fail} 个" + (outside > 0 ? $"，其中 {outside} 个在应用目录" : ""));
 			ShowResult("导出完成", $"导出成功 {ok} 个,失败 {fail} 个\n" + ((outside == 0) ? "已保存到手机相册" : $"{outside} 个已保存至应用目录(相册不可写或未授予存储权限):\n{outsideDir}"));
 		}
 		catch (Exception ex)
 		{
 			Status.Text = summary;
+			StopJobReceiver.NotifyResult($"{JobKindName}保存失败");
 			ShowResult("导出完成", $"导出成功 {ok} 个,失败 {fail} 个\n相册保存失败:{ex.Message.Split('\n')[0]}");
 		}
 		finally
@@ -5316,7 +5597,7 @@ public abstract class VideoJobPageBase : ContentPage
 		});
 		verticalStackLayout2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout2.SetValue(StackBase.SpacingProperty, 8.0);
-		label2.SetValue(Label.TextProperty, IsInterpPage ? "选择视频（可多选）\n补帧 / 去除重复帧 / 转场" : "选择视频（可多选）\n超分 2 倍");
+		label2.SetValue(Label.TextProperty, IsInterpPage ? "选择视频（可多选）\n补帧 / 去除重复帧 / 转场" : "选择视频（可多选）\n超分 2 / 3 / 4 倍");
 		label2.SetValue(Label.FontSizeProperty, 15.0);
 		label2.SetValue(Label.HorizontalTextAlignmentProperty, TextAlignment.Center);
 		staticResourceExtension6.Key = "Gray400";
@@ -7412,7 +7693,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid8.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(new GridLength(70.0)), new ColumnDefinition(GridLength.Star)));
 		grid8.SetValue(Grid.ColumnSpacingProperty, 10.0);
 		grid8.SetValue(VisualElement.IsVisibleProperty, new VisibilityConverter().ConvertFromInvariantString("False"));
-		label16.SetValue(Label.TextProperty, "动漫档位");
+		label16.SetValue(Label.TextProperty, "动画档位");
 		staticResourceExtension31.Key = "OptLabel";
 		XamlServiceProvider xamlServiceProvider34 = new XamlServiceProvider();
 		Type? typeFromHandle67 = typeof(IProvideValueTarget);
@@ -7473,7 +7754,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid9.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(new GridLength(70.0)), new ColumnDefinition(GridLength.Star)));
 		grid9.SetValue(Grid.ColumnSpacingProperty, 10.0);
 		grid9.SetValue(VisualElement.IsVisibleProperty, new VisibilityConverter().ConvertFromInvariantString("False"));
-		label18.SetValue(Label.TextProperty, "检测算法");
+		label18.SetValue(Label.TextProperty, "去重算法");
 		staticResourceExtension33.Key = "OptLabel";
 		XamlServiceProvider xamlServiceProvider36 = new XamlServiceProvider();
 		Type? typeFromHandle71 = typeof(IProvideValueTarget);

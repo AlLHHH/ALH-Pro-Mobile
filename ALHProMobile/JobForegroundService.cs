@@ -29,7 +29,7 @@ namespace ALHProMobile;
 ///   · 旧任务身份不匹配时不会误停新任务；WakeLock 只在当前活跃会话成功进入前台后获取，
 ///     并在停止请求/OnDestroy/TryStop 时释放，防止泄漏。
 /// </summary>
-[Service(Exported = false, ForegroundServiceType = ForegroundService.TypeSpecialUse, Label = "ALH Pro 处理任务")]
+[Service(Name = "com.alhhh.alhpro.JobForegroundService", Exported = false, ForegroundServiceType = ForegroundService.TypeSpecialUse, Label = "ALH Pro 处理任务")]
 public class JobForegroundService : Service
 {
 	public const string ChannelId = "alh_pro_job";
@@ -248,6 +248,7 @@ public class JobForegroundService : Service
 				title = _title;
 			}
 			return new NotificationCompat.Builder(this, ChannelId)
+				.SetForegroundServiceBehavior(NotificationCompat.ForegroundServiceImmediate)
 				.SetSmallIcon(JobNotificationIcons.FallbackSmallIconResId)
 				.SetContentTitle(title)
 				.SetContentText("准备中…")
@@ -262,6 +263,23 @@ public class JobForegroundService : Service
 			return null;
 		}
 	}
+
+	// net8-android 的 API 34 引用没有完整的两个 Java 回调，显式导出两个重载。
+	[Java.Interop.Export("onTimeout")]
+	public void OnTimeout(int startId)
+	{
+		if (startId != _lastStartId) return;
+		long session = Interlocked.Read(ref _desiredSession);
+		try { JobHost.StopFromNotification(session); }
+		finally
+		{
+			StopForSession(session);
+			StopSelfResult(startId);
+		}
+	}
+
+	[Java.Interop.Export("onTimeout")]
+	public void OnTimeout(int startId, int serviceType) => OnTimeout(startId);
 
 	public override void OnDestroy()
 	{
@@ -669,6 +687,7 @@ public class JobForegroundService : Service
 		string text = $"刷新 {DateTime.Now:HH:mm:ss}";
 		string contentText = ((stateText == null) ? "准备中…" : stateText);
 		NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, "alh_pro_job").SetSmallIcon(JobNotificationIcons.GetSmallIconResId(ctx)).SetContentTitle(_title).SetContentText(contentText)
+			.SetForegroundServiceBehavior(NotificationCompat.ForegroundServiceImmediate)
 			.SetSubText((stateText == null) ? "" : text)
 			.SetOngoing(true)
 			.SetOnlyAlertOnce(true)
@@ -678,6 +697,13 @@ public class JobForegroundService : Service
 		{
 			Intent intent = new Intent(ctx, Class.FromType(typeof(MainActivity))).SetFlags(ActivityFlags.NewTask | ActivityFlags.SingleTop);
 			builder.SetContentIntent(PendingIntent.GetActivity(ctx, 0, intent, PendingIntentFlags.Immutable));
+			long session = Interlocked.Read(ref _desiredSession);
+			if (session != 0)
+			{
+				var stop = new Intent(ctx, typeof(StopJobReceiver)).PutExtra(ExtraSession, session);
+				builder.AddAction(JobNotificationIcons.FallbackSmallIconResId, "停止",
+					PendingIntent.GetBroadcast(ctx, unchecked((int)session), stop, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent));
+			}
 		}
 		catch
 		{
