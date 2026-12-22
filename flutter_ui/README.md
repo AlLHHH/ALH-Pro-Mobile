@@ -1,0 +1,73 @@
+# Android 客户端开发指南
+
+[返回项目首页](../README.md)
+
+发布包采用 Flutter 界面。Android 入口为 `com.alhhh.alhpro.FlutterHome`，复用 .NET 8 Android 工程中的模型推理、媒体编解码、任务服务和相册保存。根目录的 `publish.ps1` 用于原生 MAUI 界面，复现 GitHub 安装包请使用本目录的 `build.ps1`。
+
+## 准备环境
+
+在 Windows 上使用 PowerShell 7。下表列出 1.0.0 验证环境。
+
+| 工具 | 版本与配置 |
+| --- | --- |
+| Flutter | 3.35.7，Dart 3.9.2。将 `FLUTTER_ROOT` 指向 Flutter SDK 根目录，并将其 `bin` 加到 PATH。 |
+| .NET | .NET 8 Android 目标框架及 MAUI Android 工作负载。 |
+| Android | SDK Platform 34、Build Tools、Platform Tools，设置 `ANDROID_HOME`。 |
+| Java | JDK 17，设置 `JAVA_HOME`。 |
+| 可选原生工具 | 重编 HEVC 库使用 NDK 29.0.14206865 和 CMake 3.22.1。 |
+
+推理模型和三种架构的原生库均在仓库中。首次打包需要下载 Flutter Android 引擎、Dart 和 NuGet 依赖，以及 Maven Central 的 ReLinker 1.4.5。脚本在使用 ReLinker 前检查文件摘要。
+
+## 打包
+
+从仓库根目录执行。多个架构共用中间目录，请串行运行。
+
+```powershell
+dotnet workload restore .\ALHProMobile\ALHProMobile.csproj
+flutter precache --android
+.\flutter_ui\build.ps1 -Arch universal
+```
+
+默认输出文件为 `flutter_ui/build/ALHPro-Flutter-universal.apk`。只需要一个架构时可将 `universal` 换成 `arm64`、`arm` 或 `x64`。脚本会复制图像资源，合并启动入口，打包 Flutter AOT 与 Android 主机，并检查 APK 内的模型依赖库、Flutter 入口和架构。已安装依赖且锁文件未变时可以使用 `-SkipPub`。
+
+应用包名为 `com.alhhh.alhpro`，最低 Android API 24。脚本沿用本机 Android 签名配置。仓库不含签名私钥。自行签名的包通常无法直接覆盖仓库发布包。
+
+## 本地验证
+
+先完成上面的资源准备与打包，再运行以下命令。
+
+```powershell
+dotnet run --project .\tests\InferenceLifecycle\InferenceLifecycle.csproj -c Release
+Push-Location flutter_ui
+try {
+    dart analyze lib test
+    flutter test --no-pub
+} finally {
+    Pop-Location
+}
+```
+
+修改视频逻辑后，建议使用含音频、重复帧、局部运动和连续运动的短片，检查帧数、时间戳、分块接缝及中途取消后的文件清理。模拟器可覆盖 CPU 路径。Vulkan、厂商硬件编解码器、温控和后台回收需要在对应设备上验证。
+
+## 代码导航
+
+| 入口 | 作用 |
+| --- | --- |
+| [lib/main.dart](lib/main.dart) 和 [lib/engine.dart](lib/engine.dart) | 页面、参数恢复、批量任务、进度和取消。 |
+| [lib/updates.dart](lib/updates.dart) 和 [lib/update_dialog.dart](lib/update_dialog.dart) | 查询 [GitHub 最新正式版](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)，请求失败时读取同一仓库的官方发布页跳转。用数字比较三段版本号，忽略预发布版本。 |
+| [lib/dock_lens.dart](lib/dock_lens.dart) 和 [shaders/dock_lens.frag](shaders/dock_lens.frag) | 底栏图标使用超采样蒙版计算折射，拖动时复用蒙版。文字单独按屏幕分辨率绘制。 |
+| [android/FlutterHome.java](android/FlutterHome.java) | 通过 `alh/mobile` 通道接收请求，调用系统文件选择器、通知设置和分享面板。 |
+| [FlutterEndpoint.cs](../ALHProMobile/Platforms/Android/FlutterEndpoint.cs) | 应用内 Android Provider，连接 Flutter 与 .NET 服务。 |
+| [VideoService.cs](../ALHProMobile/Services/VideoService.cs) 和 [MediaFrameIO.cs](../ALHProMobile/Services/MediaFrameIO.cs) | 解码、推理、编码、音轨和时间戳。 |
+| [InferenceMemoryPolicy.cs](../ALHProMobile/Services/InferenceMemoryPolicy.cs) 和 [VideoTileReuse.cs](../ALHProMobile/Services/VideoTileReuse.cs) | 内存预算、分块、相邻画面的精确区域比较和缓存回收。 |
+| [Native](../ALHProMobile/Native) | ALH Frame 版本记录、RIFE Warp 与软件 HEVC 的重编脚本。 |
+
+三种工具各自维护输入、参数和最近一次运行状态。原生服务一次只接受一个任务。任务运行时，其他工具可以准备输入，进度、控制和本次日志只显示在发起页。会重置模型会话的设置推迟到任务结束后应用。
+
+[通用模型的视频 2× 参数](../ALHProMobile/Assets/models/upx/realesr_general_x4v3_video_x2.ncnn.param) 复用 4× 权重和完整输入，在原输出末尾增加双三次缩放与限幅。传回应用的像素数减少 75%，主干卷积计算量不变。自动模式会先验证 GPU 输出，再根据测速选择设备。
+
+若系统编码器无法处理目标尺寸，视频超分会在内存与编码规格允许时尝试内置 HEVC。仍需调整输出尺寸时，服务先把拟用尺寸交给界面确认。性能模式只调整任务节奏，所有档位保留内存保护。
+
+## 后续更新
+
+更新应用版本时，同步修改项目和 Flutter 清单的用户可见版本与 Android 内部版本号。发布正式版使用如 `v1.0.1` 的三段式标签，并将通用 APK 命名为 `ALH-Pro-Mobile.apk`。在同一标签下替换附件不会触发版本升级提示。旧包用户须通过原发布页手动下载首个带有检查更新功能的安装包。

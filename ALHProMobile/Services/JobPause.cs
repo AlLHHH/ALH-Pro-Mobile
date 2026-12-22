@@ -29,7 +29,10 @@ public static class JobPause
 		}
 	}
 
-	public static long TotalPausedMs => _pausedMs + ((_pauseStart > 0) ? (Environment.TickCount64 - _pauseStart) : 0);
+	public static long TotalPausedMs
+	{
+		get { lock (_sync) return _pausedMs + (_paused ? Environment.TickCount64 - _pauseStart : 0); }
+	}
 
 	public static void Set(bool paused)
 	{
@@ -58,6 +61,8 @@ public static class JobPause
 		}
 		if (flag)
 		{
+			// Paused workers stop reporting frames. Refresh without waiting for a heartbeat.
+			JobHost.NotifyControlChange();
 			if (paused)
 			{
 				JobHost.SetEta("");

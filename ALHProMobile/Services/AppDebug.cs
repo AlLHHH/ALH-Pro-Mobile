@@ -176,16 +176,15 @@ public static class AppDebug
 		try
 		{
 			string value = "?";
-			string value2 = "?";
 			try
 			{
 				value = AppInfo.Current.VersionString;
-				value2 = AppInfo.Current.BuildString;
 			}
 			catch
 			{
 			}
-			Append($"===== 应用启动 v{value}({value2}) =====");
+			Append($"===== 应用启动 {value} =====");
+			Append("上次退出: " + LastExitText);
 		}
 		catch
 		{
@@ -216,7 +215,11 @@ public static class AppDebug
 				string[] array = text.Split('\n');
 				foreach (string text2 in array)
 				{
-					if (text2.Length > 0 && !IsDetailLine(text2))
+					// Older logs contain startup headers with internal package revisions.
+					// Keep the diagnostic file intact, but omit those headers from the UI.
+					if (text2.Length > 0 && !IsDetailLine(text2)
+						&& !text2.StartsWith("===== 应用启动 ", StringComparison.Ordinal)
+						&& !text2.Contains("版本: v", StringComparison.Ordinal))
 					{
 						Buffer.Add(ShortForUi(text2));
 					}
@@ -255,6 +258,7 @@ public static class AppDebug
 				lock (Lock)
 				{
 					Buffer.Add(ShortForUi(line));
+					_uiLogSequence++;
 					if (Buffer.Count > 400)
 					{
 						Buffer.RemoveAt(0);
@@ -336,6 +340,22 @@ public static class AppDebug
 		return "· 明细 " + text2;
 	}
 
+	public static string ExitSummary { get; private set; } = "暂无上次任务中断记录";
+	internal static void MarkTask(bool running)
+	{
+		try
+		{
+			string marker = Path.Combine(LogDir, "active-job");
+			if (running)
+			{
+				Directory.CreateDirectory(LogDir);
+				File.WriteAllText(marker, $"{System.Environment.ProcessId},{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
+			}
+			else File.Delete(marker);
+		}
+		catch (System.Exception e) { LogD("任务状态记录失败 " + e.Message); }
+	}
+
 	public static void ProbeLastExit()
 	{
 		try
@@ -401,12 +421,41 @@ public static class AppDebug
 			}
 			else
 			{
-				LastExitText = "未见崩溃报告(上次应属正常退出)";
+				LastExitText = "无本地崩溃报告，无法判定退出原因";
 			}
 		}
 		catch
 		{
 			LastExitText = "未知(读取失败)";
+		}
+		if (!OperatingSystem.IsAndroidVersionAtLeast(30)) return;
+		try
+		{
+			var context = Android.App.Application.Context;
+			var manager = context.GetSystemService("activity") as ActivityManager;
+			var exits = manager?.GetHistoricalProcessExitReasons(context.PackageName, 0, 8);
+			if (exits == null) return;
+			string marker = Path.Combine(LogDir, "active-job");
+			var parts = File.Exists(marker) ? File.ReadAllText(marker).Split(',') : Array.Empty<string>();
+			int pid = 0;
+			long start = 0;
+			bool interrupted = parts.Length == 2 && int.TryParse(parts[0], out pid) && long.TryParse(parts[1], out start);
+			if (interrupted) ExitSummary = "上次任务未结束，系统未提供匹配的退出记录";
+			foreach (var exit in exits)
+			{
+				if (exit.ProcessName != context.PackageName) continue;
+				if (interrupted && !ExitReason.Matches(pid, start, exit.Pid, exit.Timestamp)) continue;
+				string desc = (exit.Description ?? "").Replace('\n', ' ').Replace('\r', ' ');
+				string reason = ExitReason.Label((int)exit.Reason, desc);
+				var date = DateTimeOffset.FromUnixTimeMilliseconds(exit.Timestamp).LocalDateTime;
+				if (interrupted) ExitSummary = $"上次任务中断 {date:MM-dd HH:mm} " + ExitReason.Summary((int)exit.Reason, reason);
+				LastExitText += (interrupted ? " 匹配上次任务 " : " 未关联任务 ") + $"系统最近记录 {date:yyyy-MM-dd HH:mm:ss} pid={exit.Pid} {reason}({(int)exit.Reason}) status={exit.Status} RSS={exit.Rss} KiB PSS={exit.Pss} KiB {desc}";
+				return;
+			}
+		}
+		catch (System.Exception error)
+		{
+			LastExitText += " · 读取系统退出历史失败 " + error.GetType().Name;
 		}
 	}
 
@@ -649,13 +698,11 @@ public static class AppDebug
 	{
 		System.Text.StringBuilder sb = new System.Text.StringBuilder();
 		string value = "未知";
-		string value2 = "未知";
 		string value3 = "未知";
 		string value4 = "未知";
 		try
 		{
 			value = AppInfo.Current.VersionString;
-			value2 = AppInfo.Current.BuildString;
 		}
 		catch
 		{
@@ -674,10 +721,10 @@ public static class AppDebug
 		catch
 		{
 		}
-		L($"版本: v{value}(构建 {value2}) · 包名 {value3} · pid {value4}");
+		L($"版本: {value} · 包名 {value3} · pid {value4}");
 		try
 		{
-			L("电池优化: " + (JobHost.IsBatteryExempt() ? "已豁免(灭屏可继续处理)" : "未豁免(灭屏后可能被省电策略掐掉)"));
+			L("电池优化: " + (JobHost.IsBatteryExempt() ? "已豁免(仍受系统资源与厂商策略限制)" : "未豁免(灭屏后可能被省电策略掐掉)"));
 		}
 		catch
 		{
@@ -871,7 +918,10 @@ public static class AppDebug
 		}
 	}
 
-	public static string Recent(int n = 10)
+	private static long _uiLogSequence;
+	internal static long UiLogSequence { get { lock (Lock) return _uiLogSequence; } }
+
+	public static string Recent(int n = 10, long? since = null)
 	{
 		try
 		{
@@ -883,6 +933,7 @@ public static class AppDebug
 					return "";
 				}
 				int num = Math.Min(n, Buffer.Count);
+				if (since.HasValue) num = (int)Math.Clamp(_uiLogSequence - since.Value, 0L, num);
 				return string.Join("\n", Buffer.GetRange(Buffer.Count - num, num));
 			}
 		}

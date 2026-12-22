@@ -1,6 +1,7 @@
 using System;
 using System.CodeDom.Compiler;
 using System.Diagnostics.CodeAnalysis;
+using ALHProMobile.Resources.Styles;
 using Microsoft.Maui;
 using Microsoft.Maui.Controls;
 using Microsoft.Maui.Controls.Internals;
@@ -12,7 +13,7 @@ namespace ALHProMobile.Controls;
 [XamlFilePath("Controls\\SlideRow.xaml")]
 public class SlideRow : ContentView
 {
-	private const double RowHeight = 42.0;
+	private const double RowHeight = 44.0;
 
 	private const double LabelWidth = 78.0;
 
@@ -33,10 +34,7 @@ public class SlideRow : ContentView
 
 	public int Decimals
 	{
-		get
-		{
-			return _decimals;
-		}
+		get => _decimals;
 		set
 		{
 			_decimals = value;
@@ -46,62 +44,32 @@ public class SlideRow : ContentView
 
 	public string Title
 	{
-		get
-		{
-			return TitleLabel.Text;
-		}
-		set
-		{
-			TitleLabel.Text = value;
-		}
+		get => TitleLabel.Text;
+		set => TitleLabel.Text = value;
 	}
 
 	public double Minimum
 	{
-		get
-		{
-			return ValueSlider.Minimum;
-		}
-		set
-		{
-			ValueSlider.Minimum = value;
-		}
+		get => ValueSlider.Minimum;
+		set => ValueSlider.Minimum = value;
 	}
 
 	public double Value
 	{
-		get
-		{
-			return ValueSlider.Value;
-		}
-		set
-		{
-			ValueSlider.Value = value;
-		}
+		get => ValueSlider.Value;
+		set => ValueSlider.Value = value;
 	}
 
 	public double DefaultValue
 	{
-		get
-		{
-			return ValueSlider.Minimum;
-		}
-		set
-		{
-			ValueSlider.Value = value;
-		}
+		get => ValueSlider.Minimum;
+		set => ValueSlider.Value = value;
 	}
 
 	public double Maximum
 	{
-		get
-		{
-			return ValueSlider.Maximum;
-		}
-		set
-		{
-			ValueSlider.Maximum = value;
-		}
+		get => ValueSlider.Maximum;
+		set => ValueSlider.Maximum = value;
 	}
 
 	public event Action? ValueChanged;
@@ -130,7 +98,7 @@ public class SlideRow : ContentView
 	{
 		try
 		{
-			ResourceDictionary resources = Application.Current?.Resources;
+			ResourceDictionary? resources = Application.Current?.Resources;
 			if (resources != null && resources.TryGetValue(key, out object value) && value is Color color)
 			{
 				return color;
@@ -180,26 +148,29 @@ public class SlideRow : ContentView
 		slideRow.SetValue(VisualElement.HeightRequestProperty, RowHeight);
 		grid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(new GridLength(LabelWidth)), new ColumnDefinition(GridLength.Star), new ColumnDefinition(new GridLength(ValueWidth))));
 		grid.SetValue(Grid.ColumnSpacingProperty, ColumnGap);
+
 		label.SetValue(Label.TextProperty, "");
-		label.SetValue(Label.TextColorProperty, Theme("TextSecondary", "#A8ADB5"));
+		DesignV2.BindText(label, "TextSecondary");
 		label.SetValue(Label.FontSizeProperty, 13.5);
 		label.SetValue(Label.MaxLinesProperty, 1);
 		label.SetValue(Label.LineBreakModeProperty, LineBreakMode.TailTruncation);
 		label.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		grid.Children.Add(label);
+
 		slider.SetValue(Grid.ColumnProperty, 1);
 		slider.SetValue(Slider.MinimumProperty, 0.0);
 		slider.SetValue(Slider.MaximumProperty, 100.0);
 		slider.SetValue(Slider.ValueProperty, 0.0);
-		slider.SetValue(Slider.MinimumTrackColorProperty, Theme("Primary", "#4C8DFF"));
-		slider.SetValue(Slider.MaximumTrackColorProperty, Theme("Surface3", "#2A2D32"));
-		slider.SetValue(Slider.ThumbColorProperty, Theme("TextPrimary", "#F2F3F5"));
+		slider.SetDynamicResource(Slider.MinimumTrackColorProperty, "Primary");
+		slider.SetDynamicResource(Slider.MaximumTrackColorProperty, "Surface3");
+		slider.SetDynamicResource(Slider.ThumbColorProperty, "Primary");
 		slider.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-		slider.SetValue(VisualElement.HeightRequestProperty, 24.0);
+		slider.SetValue(VisualElement.HeightRequestProperty, 28.0);
 		grid.Children.Add(slider);
+
 		label2.SetValue(Grid.ColumnProperty, 2);
 		label2.SetValue(Label.TextProperty, "0");
-		label2.SetValue(Label.TextColorProperty, Theme("TextTertiary", "#8A9099"));
+		DesignV2.BindText(label2, "TextTertiary");
 		label2.SetValue(Label.FontSizeProperty, 12.5);
 		label2.SetValue(Label.FontFamilyProperty, "monospace");
 		label2.SetValue(Label.MaxLinesProperty, 1);
@@ -207,6 +178,7 @@ public class SlideRow : ContentView
 		label2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		label2.SetValue(Label.HorizontalTextAlignmentProperty, TextAlignment.End);
 		grid.Children.Add(label2);
+
 		slideRow.SetValue(ContentView.ContentProperty, grid);
 	}
 }

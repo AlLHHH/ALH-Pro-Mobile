@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Diagnostics;
+using Switch = Microsoft.Maui.Controls.Switch;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
@@ -39,6 +40,16 @@ namespace ALHProMobile.Views;
 /// </summary>
 public abstract class VideoJobPageBase : ContentPage
 {
+	private const double PagePadding = 16.0;
+
+	private const double CardPadding = DesignV2.CardInset;
+
+	private const double CardGap = 12.0;
+
+	private const double CardRadius = 18.0;
+
+	private const double MinRowHeight = 48.0;
+
 	public class VideoItem : INotifyPropertyChanged
 	{
 		private ImageSource? _thumb;
@@ -98,7 +109,10 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			get
 			{
-				return _statusColor;
+				return _statusColor == DesignV2.TextPrimary ? DesignV2.CurTextPrimary
+					: _statusColor == DesignV2.Danger ? DesignV2.CurDanger
+					: _statusColor == DesignV2.Warning ? DesignV2.CurWarning
+					: DesignV2.CurTextSecondary;
 			}
 			set
 			{
@@ -139,6 +153,8 @@ public abstract class VideoJobPageBase : ContentPage
 		public bool IsVfr { get; set; }
 
 		public event PropertyChangedEventHandler? PropertyChanged;
+
+		internal void RefreshTheme() => OnChanged(nameof(StatusColor));
 
 		private void OnChanged([CallerMemberName] string? name = null)
 		{
@@ -1950,10 +1966,10 @@ public abstract class VideoJobPageBase : ContentPage
 			border.transientNamescope = nameScope590;
 			tapGestureRecognizer2.transientNamescope = nameScope590;
 			label3.transientNamescope = nameScope590;
-			grid.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(10.0, 10.0));
-			grid.SetValue(VisualElement.MinimumHeightRequestProperty, 64.0);
+			grid.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(0.0, 4.0));
+			grid.SetValue(VisualElement.MinimumHeightRequestProperty, 56.0);
 			grid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
-			grid.SetValue(Grid.ColumnSpacingProperty, 10.0);
+			grid.SetValue(Grid.ColumnSpacingProperty, 12.0);
 			tapGestureRecognizer.Tapped += root.SelectItem_Tapped;
 			bindingExtension.Path = ".";
 			BindingBase binding = ((IMarkupExtension<BindingBase>)bindingExtension).ProvideValue((IServiceProvider)null);
@@ -1969,7 +1985,7 @@ public abstract class VideoJobPageBase : ContentPage
 			Border v2Thumb = new Border();
 			v2Thumb.SetValue(VisualElement.WidthRequestProperty, 60.0);
 			v2Thumb.SetValue(VisualElement.HeightRequestProperty, 42.0);
-			v2Thumb.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			DesignV2.BindBg(v2Thumb, "Surface2");
 			v2Thumb.SetValue(Border.StrokeThicknessProperty, 0.0);
 			v2Thumb.SetValue(Border.PaddingProperty, new Thickness(0.0));
 			v2Thumb.SetValue(Border.StrokeShapeProperty, new RoundRectangle
@@ -1987,7 +2003,7 @@ public abstract class VideoJobPageBase : ContentPage
 			BindingBase binding3 = ((IMarkupExtension<BindingBase>)bindingExtension3).ProvideValue((IServiceProvider)null);
 			label.SetBinding(Label.TextProperty, binding3);
 			label.SetValue(Label.FontSizeProperty, 14.0);
-			label.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+			label.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
 			label.SetValue(Label.LineBreakModeProperty, LineBreakMode.TailTruncation);
 			label.SetValue(Label.MaxLinesProperty, 1);
 			verticalStackLayout.Children.Add(label);
@@ -2003,9 +2019,8 @@ public abstract class VideoJobPageBase : ContentPage
 			verticalStackLayout.Children.Add(label2);
 			grid.Children.Add(verticalStackLayout);
 			border.SetValue(Grid.ColumnProperty, 2);
-			border.SetValue(VisualElement.WidthRequestProperty, 44.0);
-			border.SetValue(VisualElement.HeightRequestProperty, 44.0);
-			border.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface3);
+			border.SetValue(VisualElement.WidthRequestProperty, 48.0);
+			border.SetValue(VisualElement.HeightRequestProperty, 48.0);
 			staticResourceExtension.Key = "CardBorder";
 			XamlServiceProvider xamlServiceProvider = new XamlServiceProvider();
 			Type? typeFromHandle = typeof(IProvideValueTarget);
@@ -2029,7 +2044,7 @@ public abstract class VideoJobPageBase : ContentPage
 			border.SetValue(Border.StrokeThicknessProperty, 1.0);
 			border.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 			{
-				CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+				CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 			});
 			staticResourceExtension2.Key = "CardBg";
 			XamlServiceProvider xamlServiceProvider2 = new XamlServiceProvider();
@@ -2052,7 +2067,8 @@ public abstract class VideoJobPageBase : ContentPage
 			object obj2 = ((IMarkupExtension)staticResourceExtension2).ProvideValue((IServiceProvider)xamlServiceProvider2);
 			border.SetValue(VisualElement.BackgroundColorProperty, (obj2 == null || !typeof(BindingBase).IsAssignableFrom(obj2.GetType())) ? obj2 : obj2);
 			border.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-			border.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			border.BackgroundColor = Colors.Transparent;
+			border.Background = Microsoft.Maui.Controls.Brush.Transparent;
 			border.SetValue(Border.StrokeThicknessProperty, 0.0);
 			border.SetValue(Border.PaddingProperty, new Thickness(0.0));
 			border.SetValue(Border.StrokeShapeProperty, new RoundRectangle
@@ -2091,6 +2107,7 @@ public abstract class VideoJobPageBase : ContentPage
 			label3.SetValue(View.HorizontalOptionsProperty, LayoutOptions.Center);
 			label3.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 			Microsoft.Maui.Controls.Image v2Trash = new Microsoft.Maui.Controls.Image();
+			v2Trash.StyleId = "ALHDeleteIcon";
 			v2Trash.SetValue(Microsoft.Maui.Controls.Image.SourceProperty, ImageSource.FromFile("icon_delete.png"));
 			v2Trash.SetValue(VisualElement.WidthRequestProperty, 20.0);
 			v2Trash.SetValue(VisualElement.HeightRequestProperty, 20.0);
@@ -2119,8 +2136,8 @@ public abstract class VideoJobPageBase : ContentPage
 	private bool _cfgSyncing;
 
 	/// <summary>
-	/// 档位/引擎下拉当前挂的是哪套列表(-1 未建,0 = RIFE 两档,1 = ALH 三档)。
-	/// 只有真正换引擎才重建 ItemsSource:MAUI 的 Picker 改 ItemsSource 会把 SelectedIndex 冲成 -1
+	/// 档位/引擎下拉当前挂的是哪套列表(-1 未建,0 = RIFE 高质量两档,1 = ALH 三档,2 = RIFE 均衡三档)。
+	/// 只有真正换引擎或模型才重建 ItemsSource:MAUI 的 Picker 改 ItemsSource 会把 SelectedIndex 冲成 -1
 	/// 并回调 SelectedIndexChanged,列表没变还去重建只会多出一次闪烁和一次误写设置的机会。
 	/// </summary>
 	private int _cfgListMode = -1;
@@ -2133,13 +2150,6 @@ public abstract class VideoJobPageBase : ContentPage
 
 	/// <summary>「选择视频」的防连点闸门:系统选片器是异步的,连点会开出两个选片器。</summary>
 	private bool _picking;
-
-	/// <summary>
-	/// 补帧档位下方那行说明。放代码区而不是生成区:生成区是 XAML 展开的固定样板,
-	/// 这里只需要在档位行下面插一行小字,按父级找到容器即可,不必改整段布局代码。
-	/// ALH 引擎显示当前档位代价,RIFE 引擎隐藏(质量档/模型两行已经够用)。
-	/// </summary>
-	private Label VInterpCfgHint;
 
 	/// <summary>引擎行/档位行的 SelectRow 代理(原生 Picker 已隐藏,只为兼容既有事件链与回归断言保留)。</summary>
 	private SelectRow VInterpEngineRow;
@@ -2165,10 +2175,11 @@ public abstract class VideoJobPageBase : ContentPage
 
 	private volatile bool _batchRunning;
 
-	private IDisposable? _batchScope;
+	private CancellationTokenSource? _batchSource;
+	private Task<BatchResult>? _batchTask;
 
 	/// <summary>导出/保存相册进行中：与批量任务互斥，避免保存到一半又清空结果开始下一批。</summary>
-	private bool _exporting;
+	private bool _exporting => _batchRunning && _batchTask != null && _activeJobIds.Count == 0;
 
 	/// <summary>用户已确认停止：停止请求发出到队列收尾之间保持“停止中…”不被每秒刷新的 ETA 覆盖。</summary>
 	private bool _cancelRequested;
@@ -2203,15 +2214,15 @@ public abstract class VideoJobPageBase : ContentPage
 
 	private Grid? DedupPhaseAlignAnimeRow;
 
-	private CheckBox? DedupPhaseAlignAnimeCheck;
+	private Switch? DedupPhaseAlignAnimeCheck;
 
 	private Grid? DedupPhaseAlignManualRow;
 
-	private CheckBox? DedupPhaseAlignManualCheck;
+	private Switch? DedupPhaseAlignManualCheck;
 
 	private Grid? DedupProtectSmallMotionRow;
 
-	private CheckBox? DedupProtectSmallMotionCheck;
+	private Switch? DedupProtectSmallMotionCheck;
 
 	private VerticalStackLayout? DedupMpRows;
 
@@ -2284,7 +2295,7 @@ public abstract class VideoJobPageBase : ContentPage
 	private Grid VSceneCutRow;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private CheckBox VSceneCutCheck;
+	private Switch VSceneCutCheck;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private SlideRow VSceneCutSlider;
@@ -2356,7 +2367,7 @@ public abstract class VideoJobPageBase : ContentPage
 	private PillGroup VFmtPills;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private CheckBox VAiMemPipeCheck;
+	private Switch VAiMemPipeCheck;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Border LogBox;
@@ -2435,11 +2446,15 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			ShowHistoryHint();
 		}
+		DesignV2.RefreshCardShadows(this, DesignV2.IsDarkTheme);
 		if (!_pageEntered)
 		{
 			_pageEntered = true;
-			// 只在首次进入时做一次柔和入场(180ms),不在列表刷新里重复播,避免旧的 90ms 闪屏廉价感。
-			DesignV2.AnimatePageEnter(this.Content as VisualElement);
+			DesignV2.AnimatePageEnter(ParamScroll as VisualElement ?? this.Content as VisualElement);
+		}
+		else if (ParamScroll != null)
+		{
+			SpringMotion.AnimateTabEnter(ParamScroll, SpringMotion.LastTabDirection);
 		}
 	}
 
@@ -2489,96 +2504,36 @@ public abstract class VideoJobPageBase : ContentPage
 		base.OnDisappearing();
 	}
 
+	// 标准和快速决定整帧尺寸，半分辨率光流有独立的尺寸策略，三者互斥。
+	private static int CurrentConfigList => AppSettings.InterpEngine == 1 ? 1 : AppSettings.InterpModel == 0 ? 2 : 0;
+
 	private void UpdateInterpCfgUi()
 	{
-		bool flag = AppSettings.InterpEngine == 1;
-		VInterpCfgLabel.Text = (flag ? "ALH 档位" : "质量档");
-		int num = (flag ? 1 : 0);
+		int mode = CurrentConfigList;
+		bool alh = mode == 1;
+		VInterpCfgLabel.Text = alh ? "ALH 档位" : "质量档";
 		_cfgSyncing = true;
 		try
 		{
-			// 只有换引擎才重建列表:重设 ItemsSource 会让平台侧先回调一次 SelectedIndex=-1,
-			// 轻则下拉闪一下,重则把 AlhTier/InterpQuality 写错。
-			if (_cfgListMode != num)
+			if (_cfgListMode != mode)
 			{
-				VInterpCfgPick.ItemsSource = ((!flag) ? new string[2] { "标准(全分辨率)", "快速(半分辨率)" } : new string[3] { AlhFlowService.TierName(0), AlhFlowService.TierName(1), AlhFlowService.TierName(2) });
-				_cfgListMode = num;
+				VInterpCfgPick.ItemsSource = mode switch
+				{
+					1 => new[] { AlhFlowService.TierName(0), AlhFlowService.TierName(1), AlhFlowService.TierName(2) },
+					2 => new[] { "标准", "快速（整帧缩小）", "半分辨率光流" },
+					_ => new[] { "标准", "快速（整帧缩小）" }
+				};
+				_cfgListMode = mode;
 			}
-			VInterpCfgPick.SelectedIndex = (flag ? Math.Clamp(AppSettings.AlhTier, 0, 2) : ((AppSettings.InterpQuality == 1) ? 1 : 0));
+			VInterpCfgPick.SelectedIndex = alh ? Math.Clamp(AppSettings.AlhTier, 0, 2) : AppSettings.RifeQualityIndex;
+			if (!alh) VInterpModelPills.Select(AppSettings.InterpModel == 1 ? 1 : 0);
 		}
 		finally
 		{
 			_cfgSyncing = false;
 		}
-		VInterpModelRow.IsVisible = !flag;
-		UpdateInterpCfgHint();
-	}
-
-	/// <summary>
-	/// 档位说明行:ALH 引擎显示 <see cref="AlhFlowService.TierHint"/> 里当前档位的那句,
-	/// 切换引擎/档位都即时刷新;RIFE 引擎下整行隐藏,避免参数区堆字。
-	/// </summary>
-	private void UpdateInterpCfgHint()
-	{
-		EnsureInterpCfgHint();
+		VInterpModelRow.IsVisible = !alh;
 		SyncSelectRows();
-		if (VInterpCfgHint == null)
-		{
-			return;
-		}
-		bool flag = AppSettings.InterpEngine == 1;
-		if (flag)
-		{
-			VInterpCfgHint.Text = AlhFlowService.TierHint(Math.Clamp(AppSettings.AlhTier, 0, 2));
-		}
-		VInterpCfgHint.IsVisible = flag;
-	}
-
-	/// <summary>
-	/// 说明行只建一次,插在「档位标签 + 下拉」那一行的紧下面。
-	/// 父级链是 下拉 -> 档位行 Grid -> 参数区 VerticalStackLayout(sourcegen 生成),拿不到就跳过,不抛。
-	/// </summary>
-	private void EnsureInterpCfgHint()
-	{
-		if (VInterpCfgHint != null)
-		{
-			return;
-		}
-		if (!(VInterpCfgPick?.Parent is Grid grid) || !(grid.Parent is Layout stack))
-		{
-			return;
-		}
-		Microsoft.Maui.Graphics.Color textColor = DesignV2.TextTertiary;
-		try
-		{
-			// 与页面里其它说明文字同一档次要色(资源在 App 的 ResourceDictionary 里),取不到再退回 Design V2 常量。
-			ResourceDictionary resources = Application.Current?.Resources;
-			if (resources != null && resources.TryGetValue("TextTertiary", out object value) && value is Microsoft.Maui.Graphics.Color found)
-			{
-				textColor = found;
-			}
-		}
-		catch
-		{
-		}
-		Label label = new Label
-		{
-			FontSize = DesignV2.FontCaption,
-			TextColor = textColor,
-			LineBreakMode = LineBreakMode.WordWrap,
-			Margin = new Thickness(0.0, 2.0, 0.0, 8.0),
-			IsVisible = false
-		};
-		int num = stack.Children.IndexOf(grid);
-		if (num >= 0)
-		{
-			stack.Children.Insert(num + 1, label);
-		}
-		else
-		{
-			stack.Children.Add(label);
-		}
-		VInterpCfgHint = label;
 	}
 
 	private void ShowHistoryHint()
@@ -2598,66 +2553,190 @@ public abstract class VideoJobPageBase : ContentPage
 	}
 
 	/// <summary>
-	/// Design V2 视觉精修:卡片、按钮、说明文字、滚动列表、弹层与原生 Picker 代理都在这里一次落地。
-	/// 只改外观与控件形态,不碰任何业务标识符/事件/队列逻辑;任何一步失败都只记日志,不影响页面可用性。
+	/// Design V2 统一布局精修：卡片/分组/行对齐、圆角与边距规范、底部安全余量。
+	/// 只改外观与布局层次,不碰任何业务标识符/事件/队列逻辑。
 	/// </summary>
 	private void ApplyDesignV2Polish()
 	{
 		try
 		{
+			DesignV2.BindBg(this, "AppBg");
 			StylePrimary(RunBtn);
 			StyleSecondary(PauseBtn);
 			StyleDanger(CancelBtn);
 			StylePickVideoButton();
-			StyleCard(VideoListCard, DesignV2.RadiusLarge, 6.0);
-			// 列表卡高 = 上下 6dp 内边距 + 整数行 64dp；CollectionView 自带 8dp Margin 会让最后一行被裁掉。
+			StyleCard(VideoListCard, CardRadius, CardPadding);
+			// 列表卡高 = 上下 16dp 内边距 + 整数行 56dp；CollectionView 不再叠加额外 Margin。
 			VideoList.Margin = new Thickness(0);
-			if (Content is Grid pageRoot)
+			Busy.SetDynamicResource(ActivityIndicator.ColorProperty, "Primary");
+
+			// 小屏自适应：把左标右胶囊混合行统一成「上标 + 下全宽分段槽」，不再用固定 70dp 标签挤压控件。
+			StackLabelOverPills(VInterpModelRow, VInterpModelPills);
+			StackLabelOverPills(DedupModeRow, DedupModePills);
+			StackLabelOverPills(DedupSmartRow, DedupSmartPills);
+			StackLabelOverPills(DedupAnimeRow, DedupAnimePills);
+			StackLabelOverPills(DedupAlgoRow, DedupAlgoPills);
+			StackLabelOverPills(VfrPills?.Parent as Grid, VfrPills);
+			StackLabelOverPills(VFmtPills?.Parent as Grid, VFmtPills);
+			StackLabelOverControl(DedupFpsInputRow, DedupFpsEntry);
+			if (DedupFpsEntry != null)
 			{
-				pageRoot.Padding = new Thickness(16.0, 12.0, 16.0, 8.0);
-				pageRoot.RowSpacing = 12.0;
+				DedupFpsEntry.HeightRequest = MinRowHeight;
+				DedupFpsEntry.SetDynamicResource(Entry.TextColorProperty, "TextPrimary");
+				DedupFpsEntry.SetDynamicResource(Entry.PlaceholderColorProperty, "TextTertiary");
+				DedupFpsEntry.SetDynamicResource(VisualElement.BackgroundColorProperty, "Surface2");
 			}
+			StyleToggleRow(VSceneCutRow, VSceneCutCheck);
+			StyleToggleRow(VAiMemPipeCheck?.Parent as Grid, VAiMemPipeCheck);
+			AttachLabelToggle(VSceneCutRow, VSceneCutCheck);
+			if (VAiMemPipeCheck?.Parent is Grid aiRow)
+			{
+				AttachLabelToggle(aiRow, VAiMemPipeCheck);
+			}
+			StyleHintLabel(DedupNeedInterp);
+			StyleHintLabel(DedupModeHint);
+			StyleHintLabel(DedupRiskHint);
+			if (DedupSampleRows != null) DedupSampleRows.Spacing = 8.0;
+			if (DedupSsimRows != null) DedupSsimRows.Spacing = 8.0;
+			if (DedupMpRows != null) DedupMpRows.Spacing = 8.0;
+			if (DedupSceneRows != null) DedupSceneRows.Spacing = 8.0;
+			foreach (SlideRow? slider in new SlideRow?[] { VSceneCutSlider, DedupSadSlider, DedupSsimSlider, DedupHiSlider, DedupLoSlider, DedupFracSlider, DedupSceneSlider })
+			{
+				if (slider != null)
+				{
+					slider.MinimumHeightRequest = MinRowHeight;
+				}
+			}
+
 			if (ParamScroll?.Content is VerticalStackLayout paramStack)
 			{
-				paramStack.Spacing = 12.0;
-				List<Border> cards = paramStack.Children.OfType<Border>().ToList();
+				paramStack.Spacing = CardGap;
+				paramStack.Padding = new Thickness(PagePadding, 4.0, PagePadding, DesignV2.FloatingBarBottomPadding);
+				List<Border> cards = paramStack.Children.OfType<Border>()
+					.Where(card => !ReferenceEquals(card, LogBox)).ToList();
 				foreach (Border card in cards)
 				{
-					StyleCard(card, DesignV2.RadiusLarge, DesignV2.Space16);
-					AddTitleDivider(card);
+					StyleCard(card, CardRadius, CardPadding);
+					PromoteCardTitleOutside(paramStack, card);
 				}
-				List<BoxView> spacers = paramStack.Children.OfType<BoxView>()
-					.Where(b => Math.Abs(b.HeightRequest - 28.0) < 0.1).ToList();
+				foreach (Border card in cards)
+				{
+					if (card.Content is VerticalStackLayout contentStack)
+					{
+						contentStack.Spacing = CardGap;
+					}
+				}
+				if (UpscaleCard?.Content is VerticalStackLayout upscaleStack)
+				{
+					foreach (Label label in upscaleStack.Children.OfType<Label>())
+					{
+						StyleFieldLabel(label);
+					}
+				}
+				if (IVScalePills?.Parent is VerticalStackLayout interpStack)
+				{
+					foreach (Label label in interpStack.Children.OfType<Label>())
+					{
+						StyleFieldLabel(label);
+					}
+				}
+				// 去掉旧的透明占位 BoxView，页面间距统一由 12dp 流间距控制。
+				List<BoxView> spacers = paramStack.Children.OfType<BoxView>().ToList();
 				foreach (BoxView spacer in spacers)
 				{
-					spacer.HeightRequest = 8.0;
+					paramStack.Children.Remove(spacer);
 				}
 			}
 			StyleLogBox();
 			StyleOverlay(StopOverlay);
 			StyleOverlay(ResultOverlay);
 			VideoList.ItemSizingStrategy = ItemSizingStrategy.MeasureFirstItem;
-			VSceneCutCheck.Color = DesignV2.Primary;
-			VAiMemPipeCheck.Color = DesignV2.Primary;
-			VSceneCutRow.MinimumHeightRequest = 52.0;
-			if (VAiMemPipeCheck?.Parent is Grid aiRow)
-			{
-				aiRow.MinimumHeightRequest = 52.0;
-			}
-			AttachLabelToggle(VSceneCutRow, VSceneCutCheck);
-			if (VAiMemPipeCheck?.Parent is Grid aiRow2)
-			{
-				AttachLabelToggle(aiRow2, VAiMemPipeCheck);
-			}
 			ProgBar.HeightRequest = 6.0;
-			ProgBar.BackgroundColor = DesignV2.Surface3;
-			// 状态/锁定提示最多占 4/2 行：长错误或窄屏时不会把上方参数滚动区挤到零高度，完整信息留在日志/结果弹层。
+			ProgBar.BackgroundColor = Colors.Transparent;
+			ProgBar.SetDynamicResource(ProgressBar.ProgressColorProperty, "Primary");
+			StyleHintLabel(Status, "TextSecondary");
 			Status.MaxLines = 4;
+			Status.LineHeight = 1.4;
+			StyleHintLabel(LockHint, "TextTertiary");
 			LockHint.MaxLines = 2;
+			LockHint.HorizontalTextAlignment = TextAlignment.Center;
 			VideoInfoText.MaxLines = 6;
+			VideoInfoText.FontSize = 13.0;
+			VideoInfoText.LineHeight = 1.4;
+			DesignV2.BindText(VideoInfoText, "TextSecondary");
 			SetupSelectRows();
 			SetupLogToggle();
+
+			// 顶栏由 BrandHeader 统一处理 + 统一全屏滚动流（统一避让底部导航）
+			if (Content is Grid pageRoot && ParamScroll?.Content is VerticalStackLayout scrollStack)
+			{
+				DesignV2.BindBg(pageRoot, "AppBg");
+				pageRoot.Padding = new Thickness(0.0);
+				pageRoot.RowSpacing = 0.0;
+				pageRoot.RowDefinitions = new RowDefinitionCollection(
+					new RowDefinition(GridLength.Auto),
+					new RowDefinition(GridLength.Star));
+
+				if (PickVideoBtn?.Parent is VerticalStackLayout headerStack)
+				{
+					headerStack.Spacing = 0.0;
+					headerStack.Padding = new Thickness(PagePadding, 12.0, PagePadding, 0.0);
+					Grid.SetRow(headerStack, 0);
+				}
+
+				// 将选视频卡与列表卡移入统一滚动流最顶部
+				if (_pickCard != null)
+				{
+					if (_pickCard.Parent is Layout oldPickParent) oldPickParent.Children.Remove(_pickCard);
+					scrollStack.Children.Insert(0, _pickCard);
+				}
+				if (VideoListCard != null)
+				{
+					pageRoot.Children.Remove(VideoListCard);
+					int insertAt = _pickCard != null ? 1 : 0;
+					scrollStack.Children.Insert(insertAt, VideoListCard);
+				}
+
+				// 将底部操作按钮、进度状态、暂停停止条并入滚动流末尾（位于折叠日志上方）
+				View? runContainer = RunBtn?.Parent as View;
+				View? statusContainer = StatusBox;
+				View? ctlContainer = RunCtlBar;
+				int logInsertIdx = _logToggle != null ? scrollStack.Children.IndexOf(_logToggle) : scrollStack.Children.Count;
+				if (logInsertIdx < 0) logInsertIdx = scrollStack.Children.Count;
+
+				if (runContainer != null && pageRoot.Children.Contains(runContainer))
+				{
+					pageRoot.Children.Remove(runContainer);
+					scrollStack.Children.Insert(logInsertIdx++, runContainer);
+				}
+				if (statusContainer != null && pageRoot.Children.Contains(statusContainer))
+				{
+					pageRoot.Children.Remove(statusContainer);
+					scrollStack.Children.Insert(logInsertIdx++, statusContainer);
+				}
+				if (ctlContainer != null && pageRoot.Children.Contains(ctlContainer))
+				{
+					pageRoot.Children.Remove(ctlContainer);
+					ctlContainer.Margin = new Thickness(0.0);
+					scrollStack.Children.Insert(logInsertIdx++, ctlContainer);
+				}
+
+				if (PickVideoBtn?.Parent is VerticalStackLayout brand) BrandHeader.FloatOver(pageRoot, brand, ParamScroll, scrollStack);
+				ParamScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Never;
+				if (StopOverlay != null)
+				{
+					Grid.SetRow(StopOverlay, 0);
+					Grid.SetRowSpan(StopOverlay, 2);
+				}
+				if (ResultOverlay != null)
+				{
+					Grid.SetRow(ResultOverlay, 0);
+					Grid.SetRowSpan(ResultOverlay, 2);
+				}
+			}
+
 			PolishTextTree(this);
+			DesignV2.TrackPage(this, static page => { foreach (var item in page._items) item.RefreshTheme(); });
 		}
 		catch (Exception ex)
 		{
@@ -2665,62 +2744,195 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 	}
 
-	/// <summary>卡片统一:Surface1 底 + r16 + padding16 + 默认无描边,层次靠底色不靠描边。</summary>
+	/// <summary>卡片统一：Design V2 圆角 18 + 1dp 柔边 + 16dp 内边距 + 轻弥散微影。</summary>
 	private static void StyleCard(Border card, double radius, double padding)
 	{
 		if (card == null)
 		{
 			return;
 		}
-		card.BackgroundColor = DesignV2.Surface1;
-		card.Stroke = new SolidColorBrush(Colors.Transparent);
-		card.StrokeThickness = 0.0;
-		card.Padding = new Thickness(padding);
-		card.StrokeShape = new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(radius)
-		};
+		DesignV2.BindCardTheme(card, radius);
+		card.Padding = new Thickness(padding, DesignV2.Space16);
 	}
 
-	/// <summary>开关行:点文字也能切换,配合 52dp 行高形成舒适点击区(不改变 CheckBox 自身事件)。</summary>
-	private static void AttachLabelToggle(Grid row, CheckBox check)
+	/// <summary>卡外分组标题：复用 DesignV2 统一分组头，左侧与卡片边缘对齐。</summary>
+	private static Label MakeSectionHeader(string text)
 	{
-		if (row == null || check == null)
+		return DesignV2.CreateSectionHeader(text, 0.0);
+	}
+
+	/// <summary>卡内字段小标题：13sp 半粗体 TextSecondary，统一左对齐。</summary>
+	private static void StyleFieldLabel(Label? label)
+	{
+		if (label == null)
+		{
+			return;
+		}
+		label.FontSize = 13.0;
+		label.FontAttributes = FontAttributes.Bold;
+		label.HorizontalOptions = LayoutOptions.Start;
+		label.HorizontalTextAlignment = TextAlignment.Start;
+		label.VerticalOptions = LayoutOptions.Center;
+		label.Margin = new Thickness(0.0);
+		DesignV2.BindText(label, "TextSecondary");
+	}
+
+	/// <summary>说明/状态文字：最小 12sp、自动换行、统一动态主题色。</summary>
+	private static void StyleHintLabel(Label? label, string key = "TextTertiary")
+	{
+		if (label == null)
+		{
+			return;
+		}
+		label.FontSize = DesignV2.FontCaption;
+		label.LineBreakMode = LineBreakMode.WordWrap;
+		DesignV2.BindText(label, key);
+	}
+
+	/// <summary>把「左标 + 右控件」的 Grid 行改为「上标 + 下全宽控件」，适配窄屏并统一左右对齐。</summary>
+	private static void StackLabelOverControl(Grid? rowGrid, View? control)
+	{
+		if (rowGrid == null || control == null)
+		{
+			return;
+		}
+		Label? rowLbl = rowGrid.Children.OfType<Label>().FirstOrDefault();
+		if (rowLbl == null)
+		{
+			return;
+		}
+		rowGrid.ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star));
+		rowGrid.RowDefinitions = new RowDefinitionCollection(new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Auto));
+		rowGrid.RowSpacing = 6.0;
+		rowGrid.ColumnSpacing = 0.0;
+		rowGrid.Padding = new Thickness(0.0);
+		rowGrid.MinimumHeightRequest = 0.0;
+		rowLbl.ClearValue(VisualElement.WidthRequestProperty);
+		StyleFieldLabel(rowLbl);
+		Grid.SetRow(rowLbl, 0);
+		Grid.SetColumn(rowLbl, 0);
+		Grid.SetColumnSpan(rowLbl, 1);
+		Grid.SetRow(control, 1);
+		Grid.SetColumn(control, 0);
+		Grid.SetColumnSpan(control, 1);
+		control.HorizontalOptions = LayoutOptions.Fill;
+	}
+
+	private static void StackLabelOverPills(Grid? rowGrid, PillGroup? pills)
+	{
+		StackLabelOverControl(rowGrid, pills);
+	}
+
+	/// <summary>开关行：最小 48dp，左侧主文字、右侧原生 Switch，整行可点。</summary>
+	private static void StyleToggleRow(Grid? row, Switch? toggle)
+	{
+		if (row == null)
+		{
+			return;
+		}
+		row.ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto));
+		row.ColumnSpacing = 8.0;
+		row.Padding = new Thickness(0.0);
+		row.MinimumHeightRequest = MinRowHeight;
+		Label? lbl = row.Children.OfType<Label>().FirstOrDefault();
+		if (lbl != null)
+		{
+			lbl.FontSize = DesignV2.FontBody;
+			lbl.HorizontalOptions = LayoutOptions.Fill;
+			lbl.VerticalOptions = LayoutOptions.Center;
+			lbl.VerticalTextAlignment = TextAlignment.Center;
+			lbl.MinimumHeightRequest = MinRowHeight;
+			lbl.LineBreakMode = LineBreakMode.WordWrap;
+			DesignV2.BindText(lbl, "TextPrimary");
+			Grid.SetColumn(lbl, 0);
+			Grid.SetColumnSpan(lbl, 1);
+		}
+		if (toggle != null)
+		{
+			toggle.HorizontalOptions = LayoutOptions.End;
+			toggle.VerticalOptions = LayoutOptions.Center;
+			toggle.MinimumHeightRequest = MinRowHeight;
+			toggle.HeightRequest = MinRowHeight;
+			if (lbl != null && !string.IsNullOrWhiteSpace(lbl.Text))
+			{
+				toggle.SetValue(SemanticProperties.DescriptionProperty, lbl.Text);
+			}
+			Grid.SetColumn(toggle, 1);
+			Grid.SetColumnSpan(toggle, 1);
+		}
+	}
+
+	/// <summary>开关行：点文字也能切换（只挂一次手势，避免与 Switch 自身点击重复触发）。</summary>
+	private static void AttachLabelToggle(Grid? row, Switch? toggle)
+	{
+		if (row == null || toggle == null)
 		{
 			return;
 		}
 		foreach (Label label in row.Children.OfType<Label>())
 		{
+			if (label.GestureRecognizers.OfType<TapGestureRecognizer>().Any())
+			{
+				continue;
+			}
 			TapGestureRecognizer tap = new TapGestureRecognizer();
 			tap.Tapped += delegate
 			{
-				check.IsChecked = !check.IsChecked;
+				if (toggle.IsEnabled && row.IsEnabled) toggle.IsToggled = !toggle.IsToggled;
 			};
 			label.GestureRecognizers.Add(tap);
 		}
 	}
 
-	/// <summary>卡内分层:标题下方一条 1px Hairline,替代嵌套描边卡片。</summary>
-	private static void AddTitleDivider(Border card)
+	/// <summary>卡外分组小标题：将卡内首行大标题提拔到卡片上方外部（无冗余横线，与图片页/设置页统一）。</summary>
+	private static void PromoteCardTitleOutside(VerticalStackLayout parentStack, Border card)
 	{
 		if (card?.Content is not VerticalStackLayout stack || stack.Children.Count == 0)
 		{
 			return;
 		}
-		if (!(stack.Children[0] is Label))
+		if (stack.Children[0] is not Label titleLbl || string.IsNullOrWhiteSpace(titleLbl.Text))
 		{
 			return;
 		}
-		foreach (IView child in stack.Children)
+		string raw = titleLbl.Text.Trim();
+		string headerText = raw switch
 		{
-			if (child is BoxView existing && Math.Abs(existing.HeightRequest - 1.0) < 0.1)
-			{
-				return;
-			}
+			"补帧(倍数)" => "补帧设置",
+			"超分(输出倍率)" => "视频超分",
+			"导出" => "导出设置",
+			_ => raw
+		};
+		stack.Spacing = CardGap;
+		// 卡片首行改作第一个选项的小标题（如「补帧倍率」「输出倍率」），或直接移出到卡外分组头
+		if (raw == "补帧(倍数)")
+		{
+			titleLbl.Text = "补帧倍率";
+			StyleFieldLabel(titleLbl);
 		}
-		BoxView hairline = DesignV2.MakeHairline();
-		hairline.Margin = new Thickness(0.0, 2.0, 0.0, 2.0);
-		stack.Children.Insert(1, hairline);
+		else if (raw == "超分(输出倍率)")
+		{
+			titleLbl.Text = "输出倍率";
+			StyleFieldLabel(titleLbl);
+		}
+		else
+		{
+			stack.Children.RemoveAt(0);
+		}
+		int idx = parentStack.Children.IndexOf(card);
+		if (idx >= 0)
+		{
+			Label header = MakeSectionHeader(headerText);
+			header.IsVisible = card.IsVisible;
+			card.PropertyChanged += (_, e) =>
+			{
+				if (e.PropertyName == nameof(VisualElement.IsVisible))
+				{
+					header.IsVisible = card.IsVisible;
+				}
+			};
+			parentStack.Children.Insert(idx, header);
+		}
 	}
 
 	private static void StylePrimary(Button button)
@@ -2729,12 +2941,7 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			return;
 		}
-		button.Style = DesignV2.CreatePrimaryButtonStyle();
-		button.HeightRequest = DesignV2.HeightButton;
-		button.CornerRadius = (int)DesignV2.RadiusMedium;
-		button.FontSize = DesignV2.FontButton;
-		button.BorderWidth = 0.0;
-		DesignV2.AttachPressFeedback(button);
+		DesignV2.ApplyPrimaryButton(button, DesignV2.HeightButton, DesignV2.FontButton);
 	}
 
 	private static void StyleSecondary(Button button)
@@ -2743,11 +2950,7 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			return;
 		}
-		button.Style = DesignV2.CreateSecondaryButtonStyle();
-		button.HeightRequest = DesignV2.HeightButtonSm;
-		button.CornerRadius = (int)DesignV2.RadiusMedium;
-		button.FontSize = DesignV2.FontButtonSm;
-		DesignV2.AttachPressFeedback(button);
+		DesignV2.ApplySecondaryButton(button, DesignV2.HeightButtonSm, DesignV2.FontButtonSm);
 	}
 
 	private static void StyleDanger(Button button)
@@ -2756,17 +2959,13 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			return;
 		}
-		button.Style = DesignV2.CreateDangerButtonStyle();
-		button.HeightRequest = DesignV2.HeightButtonSm;
-		button.CornerRadius = (int)DesignV2.RadiusMedium;
-		button.FontSize = DesignV2.FontButtonSm;
-		DesignV2.AttachPressFeedback(button);
+		DesignV2.ApplyDangerButton(button, DesignV2.HeightButtonSm, DesignV2.FontButtonSm);
 	}
 
 	/// <summary>选片卡片内的副标题说明（导入过程中会临时替换成进度提示）。</summary>
 	private const string DefaultPickHint = "支持 MP4 / MKV / MOV";
 
-	/// <summary>「选择视频」顶部输入卡：与图片放大页 UpscalePage 1:1 严格同规对齐（隐藏原按钮、保留状态机与点击逻辑）。</summary>
+	/// <summary>「选择视频」顶部输入卡：与图片放大页 UpscalePage 同规对齐（圆角徽章 + 居中图标 + 格式副标题）。</summary>
 	private void StylePickVideoButton()
 	{
 		if (PickVideoBtn == null || _pickCard != null)
@@ -2777,61 +2976,95 @@ public abstract class VideoJobPageBase : ContentPage
 		PickVideoBtn.HeightRequest = 0.0;
 		Microsoft.Maui.Controls.Image uploadIcon = new Microsoft.Maui.Controls.Image
 		{
+			StyleId = "ALHAccentIcon",
 			Source = ImageSource.FromFile("icon_upload.png"),
-			WidthRequest = 26.0,
-			HeightRequest = 26.0,
+			WidthRequest = 22.0,
+			HeightRequest = 22.0,
 			Aspect = Aspect.AspectFit,
+			HorizontalOptions = LayoutOptions.Center,
 			VerticalOptions = LayoutOptions.Center,
 			InputTransparent = true
 		};
+		Border uploadBadge = new Border
+		{
+			WidthRequest = 44.0,
+			HeightRequest = 44.0,
+			Padding = new Thickness(0.0),
+			StrokeThickness = 0.0,
+			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(14.0) },
+			VerticalOptions = LayoutOptions.Center,
+			HorizontalOptions = LayoutOptions.Start,
+			InputTransparent = true,
+			Content = uploadIcon
+		};
+		DesignV2.BindBg(uploadBadge, "IconBadgeBg");
+
 		Label pickTitle = new Label
 		{
-			Text = "选择视频（可多选）",
-			FontSize = 14.5,
-			TextColor = DesignV2.TextPrimary,
+			Text = "选择视频",
+			FontSize = 15.0,
 			FontAttributes = FontAttributes.Bold,
 			LineBreakMode = LineBreakMode.WordWrap
 		};
+		DesignV2.BindText(pickTitle, "TextPrimary");
+
 		Label pickHint = new Label
 		{
 			Text = DefaultPickHint,
 			FontSize = DesignV2.FontCaption,
-			TextColor = DesignV2.TextTertiary,
 			LineBreakMode = LineBreakMode.WordWrap
 		};
+		DesignV2.BindText(pickHint, "TextTertiary");
 		_pickHint = pickHint;
+
 		VerticalStackLayout pickText = new VerticalStackLayout
 		{
-			Spacing = 2.0,
+			Spacing = 3.0,
 			VerticalOptions = LayoutOptions.Center
 		};
 		pickText.Children.Add(pickTitle);
 		pickText.Children.Add(pickHint);
+
+		Label pickArrow = new Label
+		{
+			Text = "›",
+			FontSize = 20.0,
+			VerticalOptions = LayoutOptions.Center,
+			HorizontalOptions = LayoutOptions.End,
+			InputTransparent = true
+		};
+		DesignV2.BindText(pickArrow, "TextQuaternary");
+
 		Grid pickGrid = new Grid
 		{
-			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)),
-			ColumnSpacing = 12.0,
+			ColumnDefinitions = new ColumnDefinitionCollection(
+				new ColumnDefinition(GridLength.Auto),
+				new ColumnDefinition(GridLength.Star),
+				new ColumnDefinition(GridLength.Auto)),
+			ColumnSpacing = 14.0,
 			VerticalOptions = LayoutOptions.Center
 		};
-		pickGrid.Children.Add(uploadIcon);
+		pickGrid.Children.Add(uploadBadge);
 		Grid.SetColumn(pickText, 1);
 		pickGrid.Children.Add(pickText);
+		Grid.SetColumn(pickArrow, 2);
+		pickGrid.Children.Add(pickArrow);
+
 		Border pickCard = new Border
 		{
 			StyleId = "ALHPickVideoCard",
 			MinimumHeightRequest = 80.0,
-			Padding = new Thickness(14.0, 12.0),
+			Padding = new Thickness(CardPadding, DesignV2.Space16),
 			StrokeShape = new RoundRectangle
 			{
-				CornerRadius = new CornerRadius(DesignV2.RadiusLarge)
+				CornerRadius = new CornerRadius(CardRadius)
 			},
 			StrokeThickness = 1.0,
-			Stroke = new SolidColorBrush(DesignV2.Hairline),
-			BackgroundColor = DesignV2.Surface2,
 			Content = pickGrid,
 			Opacity = (PickVideoBtn.IsEnabled ? 1.0 : 0.5)
 		};
-		pickCard.SetValue(SemanticProperties.DescriptionProperty, "选择视频（可多选）");
+		DesignV2.BindCardTheme(pickCard, CardRadius);
+		pickCard.SetValue(SemanticProperties.DescriptionProperty, "选择视频");
 		pickCard.SetValue(SemanticProperties.HintProperty, "打开系统文件选择器选择一个或多个视频");
 		TapGestureRecognizer pickTap = new TapGestureRecognizer();
 		pickTap.Tapped += PickCard_Tapped;
@@ -2852,7 +3085,7 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 	}
 
-	/// <summary>输入卡点击：柔和按压反馈 + 复用原来的选片逻辑（PickVideoBtn_Clicked 一行不改）。</summary>
+	/// <summary>输入卡点击：弹簧按压反馈 + 复用原来的选片逻辑。</summary>
 	private void PickCard_Tapped(object sender, TappedEventArgs e)
 	{
 		if (PickVideoBtn == null || !PickVideoBtn.IsEnabled)
@@ -2867,13 +3100,13 @@ public abstract class VideoJobPageBase : ContentPage
 	{
 		try
 		{
-			if (_pickCard == null)
+			if (_pickCard == null || SpringMotion.IsReducedMotion())
 			{
 				return;
 			}
 			_pickCard.CancelAnimations();
-			await _pickCard.ScaleTo(0.98, 90u, Easing.CubicOut);
-			await _pickCard.ScaleTo(1.0, 110u, Easing.CubicOut);
+			await _pickCard.ScaleTo(0.97, 75u, Easing.CubicOut);
+			await _pickCard.ScaleTo(1.0, 220u, SpringMotion.SpringSnappy);
 		}
 		catch
 		{
@@ -2905,26 +3138,27 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			return;
 		}
-		StyleCard(LogBox, DesignV2.RadiusMedium, DesignV2.Space8);
+		StyleCard(LogBox, CardRadius, CardPadding);
 		if (LogScroll != null)
 		{
-			LogScroll.HeightRequest = 120.0;
+			LogScroll.HeightRequest = 104.0;
 		}
+		StyleHintLabel(LogLabel);
 	}
 
-	/// <summary>弹层统一为 Sheet 质感:60% 遮罩 + Surface1 面板 + r24 + 按钮竖排同规格。</summary>
+	/// <summary>弹层统一为双主题卡片质感：圆角 18、内边距 16、外边距 16。</summary>
 	private void StyleOverlay(Grid overlay)
 	{
 		if (overlay == null)
 		{
 			return;
 		}
-		overlay.BackgroundColor = DesignV2.OverlayMask;
+		DesignV2.BindBg(overlay, "OverlayMask");
 		Border panel = FindDescendantBorder(overlay);
 		if (panel != null)
 		{
-			StyleCard(panel, DesignV2.RadiusSheet, 20.0);
-			panel.Margin = new Thickness(20.0);
+			StyleCard(panel, CardRadius, CardPadding);
+			panel.Margin = new Thickness(PagePadding);
 		}
 		foreach (Button button in FindDescendantButtons(overlay))
 		{
@@ -2983,8 +3217,8 @@ public abstract class VideoJobPageBase : ContentPage
 	}
 
 	/// <summary>
-	/// 原生 Picker 彻底退到幕后:界面上换成 SelectRow + 深色 ActionSheet,
-	/// 但保留 Picker 对象、ItemsSource 与 SelectedIndexChanged 全部事件链,
+	/// 原生 Picker 退到幕后：界面换成共用 SelectRow + 共用选择弹层，
+	/// 同时保留 Picker 对象、ItemsSource 与 SelectedIndexChanged 全部事件链，
 	/// 因此「-1 重置/旧列表回调/缺库拦截/Pro 确认」等原有守卫逻辑一行不改。
 	/// </summary>
 	private void SetupSelectRows()
@@ -3003,7 +3237,8 @@ public abstract class VideoJobPageBase : ContentPage
 			SelectRow row = new SelectRow
 			{
 				Title = "补帧算法",
-				HorizontalOptions = LayoutOptions.Fill
+				HorizontalOptions = LayoutOptions.Fill,
+				MinimumHeightRequest = MinRowHeight
 			};
 			Grid.SetColumn(row, 0);
 			Grid.SetColumnSpan(row, 2);
@@ -3024,7 +3259,8 @@ public abstract class VideoJobPageBase : ContentPage
 			SelectRow row2 = new SelectRow
 			{
 				Title = VInterpCfgLabel?.Text ?? "质量档",
-				HorizontalOptions = LayoutOptions.Fill
+				HorizontalOptions = LayoutOptions.Fill,
+				MinimumHeightRequest = MinRowHeight
 			};
 			Grid.SetColumn(row2, 0);
 			Grid.SetColumnSpan(row2, 2);
@@ -3038,7 +3274,7 @@ public abstract class VideoJobPageBase : ContentPage
 		SyncSelectRows();
 	}
 
-	/// <summary>深色 ActionSheet 选完后写回隐藏的 Picker,由它原有的 handler 校验并持久化设置。</summary>
+	/// <summary>共用选择弹层选完后写回隐藏的 Picker，由它原有的 handler 校验并持久化设置。</summary>
 	private async Task ShowPickerSheetAsync(string title, Picker picker)
 	{
 		try
@@ -3055,7 +3291,8 @@ public abstract class VideoJobPageBase : ContentPage
 			{
 				return;
 			}
-			string choice = await DisplayActionSheet(title, "取消", null, options);
+			string? current = picker.SelectedItem?.ToString();
+			string? choice = await ModalLayer.ChooseAsync(this, title, options, current);
 			if (string.IsNullOrEmpty(choice) || choice == "取消")
 			{
 				return;
@@ -3121,13 +3358,13 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		Border toggle = new Border
 		{
-			BackgroundColor = DesignV2.Surface1,
+			Padding = new Thickness(16.0, 0.0),
+			HeightRequest = 48.0,
+			MinimumHeightRequest = 48.0,
 			StrokeThickness = 0.0,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DesignV2.RadiusMedium) },
-			Padding = new Thickness(14.0, 0.0),
-			HeightRequest = 44.0
+			BackgroundColor = Colors.Transparent
 		};
+		toggle.Shadow = null;
 		Grid grid = new Grid
 		{
 			ColumnSpacing = 8.0
@@ -3137,20 +3374,21 @@ public abstract class VideoJobPageBase : ContentPage
 		Label title = new Label
 		{
 			Text = "运行日志",
-			FontSize = 13.5,
-			TextColor = DesignV2.TextSecondary,
+			FontSize = 13.0,
+			FontAttributes = FontAttributes.Bold,
 			VerticalTextAlignment = TextAlignment.Center,
 			VerticalOptions = LayoutOptions.Center
 		};
+		DesignV2.BindText(title, "TextSecondary");
 		Label arrow = new Label
 		{
 			Text = "›",
-			FontSize = 16.0,
-			TextColor = DesignV2.TextTertiary,
+			FontSize = 17.0,
 			VerticalTextAlignment = TextAlignment.Center,
 			VerticalOptions = LayoutOptions.Center,
 			HorizontalTextAlignment = TextAlignment.End
 		};
+		DesignV2.BindText(arrow, "TextTertiary");
 		grid.Children.Add(title);
 		Grid.SetColumn(title, 0);
 		grid.Children.Add(arrow);
@@ -3202,10 +3440,10 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 	}
 
-	/// <summary>全局文字阶梯:10/11sp 说明文字统一抬到 12sp,旧灰阶换成 V2 语义色(说明 TextTertiary / 标签 TextSecondary)。</summary>
+	/// <summary>全局文字阶梯与双主题动态色绑定：12sp 以下说明文字统一抬到 12sp，旧静态色切为 DynamicResource。</summary>
 	private static void PolishTextTree(IVisualTreeElement node)
 	{
-		if (node == null)
+		if (node == null || node is PillGroup || node is SelectRow || node is SlideRow)
 		{
 			return;
 		}
@@ -3219,17 +3457,25 @@ public abstract class VideoJobPageBase : ContentPage
 					label.FontSize = DesignV2.FontCaption;
 					bumped = true;
 				}
-				Microsoft.Maui.Graphics.Color color = label.TextColor;
-				if (color != null)
+				if (label.GetValue(DesignV2.TextThemeKeyProperty) == null)
 				{
-					if (NearRgb(color, 138, 144, 153) || NearRgb(color, 110, 110, 110) || NearRgb(color, 64, 64, 64)
-						|| (bumped && IsNeutralGrey(color)))
+					Microsoft.Maui.Graphics.Color color = label.TextColor;
+					if (color != null)
 					{
-						label.TextColor = DesignV2.TextTertiary;
-					}
-					else if (NearRgb(color, 149, 155, 163) || NearRgb(color, 148, 148, 148) || NearRgb(color, 172, 172, 172))
-					{
-						label.TextColor = DesignV2.TextSecondary;
+						if (NearRgb(color, 255, 255, 255) || NearRgb(color, 242, 243, 245) || NearRgb(color, 241, 245, 249) || NearRgb(color, 17, 24, 39))
+						{
+							DesignV2.BindText(label, "TextPrimary");
+						}
+						else if (NearRgb(color, 138, 144, 153) || NearRgb(color, 138, 147, 162) || NearRgb(color, 100, 116, 139) || NearRgb(color, 110, 110, 110) || NearRgb(color, 64, 64, 64)
+							|| (bumped && IsNeutralGrey(color)))
+						{
+							DesignV2.BindText(label, "TextTertiary");
+						}
+						else if (NearRgb(color, 168, 173, 181) || NearRgb(color, 164, 174, 188) || NearRgb(color, 71, 85, 105) || NearRgb(color, 149, 155, 163)
+							|| NearRgb(color, 148, 148, 148) || NearRgb(color, 172, 172, 172) || NearRgb(color, 200, 205, 212) || NearRgb(color, 225, 225, 225))
+						{
+							DesignV2.BindText(label, "TextSecondary");
+						}
 					}
 				}
 			}
@@ -3300,10 +3546,10 @@ public abstract class VideoJobPageBase : ContentPage
 		VFmtPills.SetOptions(new string[2] { "MP4 标准", "MP4 高质量" });
 		VfrPills.SetOptions(new string[2] { "关", "自动" });
 		VfrPills.Select(1);
-		VAiMemPipeCheck.IsChecked = AppSettings.AiMemoryPipe;
-		VAiMemPipeCheck.CheckedChanged += delegate
+		VAiMemPipeCheck.IsToggled = AppSettings.AiMemoryPipe;
+		VAiMemPipeCheck.Toggled += delegate
 		{
-			AppSettings.AiMemoryPipe = VAiMemPipeCheck.IsChecked;
+			AppSettings.AiMemoryPipe = VAiMemPipeCheck.IsToggled;
 		};
 		if (IsInterpPage)
 		{
@@ -3366,7 +3612,7 @@ public abstract class VideoJobPageBase : ContentPage
 					return;
 				}
 				// 列表与当前引擎对不上,说明正处在换引擎的瞬时状态(可能晚到一次回调),这种事件不写回设置。
-				if (_cfgListMode != ((AppSettings.InterpEngine == 1) ? 1 : 0))
+				if (_cfgListMode != CurrentConfigList)
 				{
 					return;
 				}
@@ -3376,15 +3622,17 @@ public abstract class VideoJobPageBase : ContentPage
 				}
 				else
 				{
-					AppSettings.InterpQuality = ((selectedIndex == 1) ? 1 : 0);
+					AppSettings.RifeQualityIndex = selectedIndex;
 				}
-				UpdateInterpCfgHint();
+				SyncSelectRows();
 			};
 			VInterpModelPills.SetOptions(new string[2] { "均衡", "高质量" });
 			VInterpModelPills.Select((AppSettings.InterpModel == 1) ? 1 : 0);
 			VInterpModelPills.SelectionChanged += delegate
 			{
+				if (_cfgSyncing) return;
 				AppSettings.InterpModel = VInterpModelPills.SelectedIndex;
+				UpdateInterpCfgUi();
 			};
 			UpdateInterpCfgUi();
 			DedupPills.SetOptions(new string[2] { "关", "开" });
@@ -3400,7 +3648,7 @@ public abstract class VideoJobPageBase : ContentPage
 			DedupSmartPills.SelectionChanged += UpdateDedupRows;
 			IVScalePills.SelectionChanged += ApplyInterpRows;
 			IVScalePills.SelectionChanged += UpdateDedupRows;
-			VSceneCutCheck.CheckedChanged += delegate
+			VSceneCutCheck.Toggled += delegate
 			{
 				ApplyInterpRows();
 			};
@@ -3419,14 +3667,14 @@ public abstract class VideoJobPageBase : ContentPage
 			};
 		}
 		ShowHistoryHint();
-		// 统一做一次 Design V2 视觉精修(卡片/按钮/说明文字/滚动/弹层/原生 Picker 替换)。
+		// 统一做一次 Design V2 视觉精修（卡片/按钮/说明文字/滚动/弹层/原生 Picker 替换）。
 		ApplyDesignV2Polish();
 		ApplyListCardHeight();
 		void ApplyInterpRows()
 		{
 			// 补帧页没有「关」档:进页就是补帧任务,转场判定始终可用。
 			UiState.Set(VSceneCutRow, true);
-			bool on2 = VSceneCutCheck.IsChecked;
+			bool on2 = VSceneCutCheck.IsToggled;
 			UiState.Set(VSceneCutSlider, on2);
 		}
 		void UpdateDedupRows()
@@ -3506,7 +3754,7 @@ public abstract class VideoJobPageBase : ContentPage
 
 		// 动漫模式：相位自动对齐(网格模式)开关（默认开，与手动模式双向同步）
 		(DedupPhaseAlignAnimeRow, DedupPhaseAlignAnimeCheck) = MakeDedupToggleRow("相位自动对齐(网格模式)", true);
-		DedupPhaseAlignAnimeCheck.CheckedChanged += delegate(object? _, CheckedChangedEventArgs e)
+		DedupPhaseAlignAnimeCheck.Toggled += delegate(object? _, ToggledEventArgs e)
 		{
 			SyncPhaseAlignChecks(e.Value);
 		};
@@ -3518,7 +3766,7 @@ public abstract class VideoJobPageBase : ContentPage
 
 		// 手动-内容帧率采样：相位自动对齐(网格模式)开关（默认开，与动漫模式双向同步）
 		(DedupPhaseAlignManualRow, DedupPhaseAlignManualCheck) = MakeDedupToggleRow("相位自动对齐(网格模式)", true);
-		DedupPhaseAlignManualCheck.CheckedChanged += delegate(object? _, CheckedChangedEventArgs e)
+		DedupPhaseAlignManualCheck.Toggled += delegate(object? _, ToggledEventArgs e)
 		{
 			SyncPhaseAlignChecks(e.Value);
 		};
@@ -3573,11 +3821,11 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			Text = "口型、眨眼等细微动作可能被删。",
 			FontSize = DesignV2.FontCaption,
-			TextColor = DesignV2.TextTertiary,
 			LineBreakMode = LineBreakMode.WordWrap,
 			IsVisible = false,
 			Margin = new Thickness(0.0, 2.0, 0.0, 0.0)
 		};
+		DesignV2.BindText(DedupRiskHint, "TextTertiary");
 		stack.Children.Add(DedupRiskHint);
 	}
 
@@ -3590,13 +3838,13 @@ public abstract class VideoJobPageBase : ContentPage
 		_syncingPhaseAlign = true;
 		try
 		{
-			if (DedupPhaseAlignAnimeCheck != null && DedupPhaseAlignAnimeCheck.IsChecked != value)
+			if (DedupPhaseAlignAnimeCheck != null && DedupPhaseAlignAnimeCheck.IsToggled != value)
 			{
-				DedupPhaseAlignAnimeCheck.IsChecked = value;
+				DedupPhaseAlignAnimeCheck.IsToggled = value;
 			}
-			if (DedupPhaseAlignManualCheck != null && DedupPhaseAlignManualCheck.IsChecked != value)
+			if (DedupPhaseAlignManualCheck != null && DedupPhaseAlignManualCheck.IsToggled != value)
 			{
-				DedupPhaseAlignManualCheck.IsChecked = value;
+				DedupPhaseAlignManualCheck.IsToggled = value;
 			}
 		}
 		finally
@@ -3605,35 +3853,41 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 	}
 
-	private static (Grid row, CheckBox check) MakeDedupToggleRow(string title, bool defaultChecked)
+	private static (Grid row, Switch toggle) MakeDedupToggleRow(string title, bool defaultChecked)
 	{
 		Grid row = new Grid
 		{
-			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)),
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
 			ColumnSpacing = 8.0,
-			MinimumHeightRequest = 44.0,
+			MinimumHeightRequest = MinRowHeight,
 			IsVisible = false
 		};
-		CheckBox check = new CheckBox
+		Switch toggle = new Switch
 		{
-			IsChecked = defaultChecked,
-			Color = DesignV2.Primary,
-			VerticalOptions = LayoutOptions.Center
+			IsToggled = defaultChecked,
+			VerticalOptions = LayoutOptions.Center,
+			HorizontalOptions = LayoutOptions.End,
+			MinimumHeightRequest = MinRowHeight,
+			HeightRequest = MinRowHeight
 		};
+		toggle.SetValue(SemanticProperties.DescriptionProperty, title);
 		Label label = new Label
 		{
 			Text = title,
-			FontSize = 13.0,
-			TextColor = DesignV2.TextSecondary,
+			FontSize = DesignV2.FontBody,
+			HorizontalOptions = LayoutOptions.Fill,
 			VerticalOptions = LayoutOptions.Center,
+			VerticalTextAlignment = TextAlignment.Center,
+			MinimumHeightRequest = MinRowHeight,
 			LineBreakMode = LineBreakMode.WordWrap
 		};
-		Grid.SetColumn(check, 0);
-		Grid.SetColumn(label, 1);
-		row.Children.Add(check);
+		DesignV2.BindText(label, "TextPrimary");
+		Grid.SetColumn(label, 0);
+		Grid.SetColumn(toggle, 1);
 		row.Children.Add(label);
-		AttachLabelToggle(row, check);
-		return (row, check);
+		row.Children.Add(toggle);
+		AttachLabelToggle(row, toggle);
+		return (row, toggle);
 	}
 
 	private static Grid MakeSliderWithResetRow(SlideRow slider, double defaultValue, string resetDescription)
@@ -3641,7 +3895,8 @@ public abstract class VideoJobPageBase : ContentPage
 		Grid row = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
-			ColumnSpacing = 8.0
+			ColumnSpacing = 8.0,
+			MinimumHeightRequest = MinRowHeight
 		};
 		Button resetBtn = new Button
 		{
@@ -3650,13 +3905,13 @@ public abstract class VideoJobPageBase : ContentPage
 			HeightRequest = 32.0,
 			WidthRequest = 48.0,
 			Padding = new Thickness(0.0),
-			CornerRadius = 8,
-			BackgroundColor = DesignV2.Surface2,
-			TextColor = DesignV2.TextSecondary,
-			BorderColor = DesignV2.HairlineSoft,
+			CornerRadius = 10,
 			BorderWidth = 1.0,
 			VerticalOptions = LayoutOptions.Center
 		};
+		resetBtn.SetDynamicResource(VisualElement.BackgroundColorProperty, "Surface2");
+		resetBtn.SetDynamicResource(Button.TextColorProperty, "TextSecondary");
+		resetBtn.SetDynamicResource(Button.BorderColorProperty, "HairlineSoft");
 		resetBtn.SetValue(SemanticProperties.DescriptionProperty, resetDescription);
 		DesignV2.AttachPressFeedback(resetBtn);
 		resetBtn.Clicked += delegate
@@ -3840,7 +4095,7 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			IEnumerable<FileResult> enumerable = await FilePicker.Default.PickMultipleAsync(new PickOptions
 			{
-				PickerTitle = "选择视频(可多选)",
+				PickerTitle = "选择视频",
 				FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
 				{
 					[DevicePlatform.Android] = new string[1] { "video/*" },
@@ -3918,9 +4173,9 @@ public abstract class VideoJobPageBase : ContentPage
 								int num = 240;
 								int num2 = Math.Max(1, bitmap.Height * num / bitmap.Width);
 								using Bitmap bitmap2 = Bitmap.CreateScaledBitmap(bitmap, num, num2, true);
-								text = System.IO.Path.Combine(FileSystem.CacheDirectory, $"thumb_{Guid.NewGuid():N}.jpg");
+								text = System.IO.Path.Combine(FileSystem.CacheDirectory, $"thumb_{Guid.NewGuid():N}.png");
 								using MemoryStream memoryStream = new MemoryStream();
-								bitmap2.Compress(Bitmap.CompressFormat.Jpeg, 72, memoryStream);
+								bitmap2.Compress(Bitmap.CompressFormat.Png, 100, memoryStream);
 								File.WriteAllBytes(text, memoryStream.ToArray());
 							}
 						}
@@ -4055,7 +4310,7 @@ public abstract class VideoJobPageBase : ContentPage
 			// Pro 档画质最好但最慢、最吃内存:机型偏弱时先问一句,别让用户把慢当成卡死。
 			if (IsInterpPage && AppSettings.InterpEngine == 1 && Math.Clamp(AppSettings.AlhTier, 0, 2) == 2 && !DeviceCapabilities.CanRunAlhPro)
 			{
-				bool keepPro = await DisplayAlert("Pro 档较占内存", "Pro 档用稠密光流补帧:画质最好,但耗时明显更长,也更吃内存(内存偏小的机型可能被系统回收)。\n\n要继续用 Pro 吗?\n· 继续用 Pro:按当前 Pro 档开始\n· 改用标准档:先切到标准档再开始,并写回设置\n(按返回键关掉本提示,等同选「改用标准档」)", "继续用 Pro", "改用标准档");
+				bool keepPro = await DisplayAlert("Pro 档较占内存", "Pro 会修补遮挡区域，处理时间较长。内存不足时系统可能中止任务。\n\n改用标准档会保存该选择，返回也会改用标准档。", "继续用 Pro", "改用标准档");
 				if (!keepPro)
 				{
 					AppSettings.AlhTier = 1;
@@ -4081,35 +4336,48 @@ public abstract class VideoJobPageBase : ContentPage
 				}
 				specs.Add(spec);
 			}
+			if (!IsInterpPage)
+			{
+				var adjustments = new List<string>();
+				for (int i = 0; i < specs.Count; i++)
+				{
+					var spec = specs[i];
+					try
+					{
+						spec.UpscalePlan = await Task.Run(async () =>
+						{
+							var size = MediaFrameIO.ProbeSize(spec.InputPath);
+							var media = await VideoService.ProbeMediaAsync(spec.InputPath).ConfigureAwait(false);
+							int fps = media.fps > 0 ? Math.Max(1, (int)Math.Round(media.fps)) : 30;
+							int model = spec.UpscaleModel < 0 ? UpscaleService.VideoModelIndex : spec.UpscaleModel;
+							return VideoService.PrepareUpscale(size.w, size.h, spec.UpscaleScale, model, fps);
+						});
+						if (spec.UpscalePlan.NeedsApproval)
+							adjustments.Add(_items[i].Name + "\n" + spec.UpscalePlan.Adjustment);
+					}
+					catch (InvalidOperationException ex)
+					{
+						if (specs.Count > 1) continue; // The queue reports this item independently.
+						await DisplayAlert("无法开始超分", ex.Message, "确定");
+						return;
+					}
+				}
+				if (adjustments.Count > 0 && !await DisplayAlert("确认超分尺寸",
+					string.Join("\n\n", adjustments.Distinct()) + "\n\n保留原片帧数和时长。仅对本次任务生效。",
+					"按以上尺寸处理", "返回调整")) return;
+			}
 			await JobHost.EnsureNotifyPermissionAsync();
 			if (JobHost.Busy || VideoJobQueue.IsBusy || VideoJobQueue.PendingCount > 0) return;
-			_batchScope = JobHost.Begin(JobKindName, VideoJobQueue.CancelAll);
+			await GallerySaver.PrepareAsync();
+			if (JobHost.Busy || VideoJobQueue.IsBusy || VideoJobQueue.PendingCount > 0) return;
+			var inputs = _items.ToArray();
 			_jobItems.Clear();
 			_activeJobIds.Clear();
-			try
+			foreach (var item in inputs)
 			{
-				for (int i = 0; i < _items.Count; i++)
-				{
-					VideoItem item = _items[i];
-					item.Result = null;
-					item.Status = "排队中";
-					item.StatusColor = DesignV2.TextTertiary;
-					VideoJob job = VideoJobQueue.Enqueue(specs[i]);
-					_jobItems[job.Id] = item;
-				}
-			}
-			catch (Exception ex)
-			{
-				// 入队中途失败时把已经进去的作业撤掉,避免后台跑起没有页面对应的任务。
-				foreach (string id in _jobItems.Keys.ToList())
-				{
-					VideoJobQueue.Cancel(id);
-				}
-				_jobItems.Clear();
-				_batchScope?.Dispose();
-				_batchScope = null;
-				await DisplayAlert("无法开始", "加入队列失败: " + ex.Message.Split('\n')[0], "确定");
-				return;
+				item.Result = null;
+				item.Status = "排队中";
+				item.StatusColor = DesignV2.TextTertiary;
 			}
 			AppDebug.Clear();
 			AppDebug.LogSessionHeader("视频处理 · " + JobKindName);
@@ -4138,15 +4406,39 @@ public abstract class VideoJobPageBase : ContentPage
 			_timer.Interval = TimeSpan.FromSeconds(1.0);
 			_timer.Tick += delegate
 			{
-				RefreshStatusText();
+				if (_batchTask?.IsCompleted == true) { ScheduleQueueRefresh(); return; }
+				if (_exporting && !_cancelRequested) Status.Text = JobHost.Msg;
+				else RefreshStatusText();
 			};
 			_timer.Start();
+			var source = _batchSource = new CancellationTokenSource();
+			_batchTask = MediaBatch.Start(JobKindName, true, source, async token =>
+			{
+				var results = await VideoJobQueue.EnqueueBatchAsync(specs, jobs =>
+					MainThread.BeginInvokeOnMainThread(() =>
+					{
+						if (_batchSource != source) return;
+						for (int i = 0; i < jobs.Length; i++) _jobItems[jobs[i].Id] = inputs[i];
+						ScheduleQueueRefresh();
+					}), token).ConfigureAwait(false);
+				return (results.Where(x => x.State == VideoJobState.Completed).Select(x => x.OutputPath).ToList(),
+					results.Count(x => x.State == VideoJobState.Failed), results.Count(x => x.State == VideoJobState.Canceled));
+			});
+			_ = _batchTask.ContinueWith(_ => ScheduleQueueRefresh(), TaskScheduler.Default);
 			ApplyQueueSnapshot();
 		}
 		catch (Exception ex)
 		{
-			_batchScope?.Dispose();
-			_batchScope = null;
+			if (_batchTask != null) { _batchSource?.CancelAsync(); ScheduleQueueRefresh(); }
+			else
+			{
+				_batchRunning = false;
+				_batchSource?.Dispose();
+				_batchSource = null;
+				_timer?.Stop();
+				ScreenKeeper.End();
+				Busy.IsVisible = Busy.IsRunning = false;
+			}
 			AppDebug.LogException($"{JobKindName}页:开始处理失败", ex);
 			try
 			{
@@ -4166,7 +4458,7 @@ public abstract class VideoJobPageBase : ContentPage
 	}
 
 	/// <summary>
-	/// 页面持有整批保活范围直到相册写入完成，单条进度仍由队列报告。
+	/// 后台批次持有保活范围直到相册写入完成，单条进度仍由队列报告。
 	/// 队列在后台线程按约 200ms 一次的节奏上报进度；这里不再每次事件都 BeginInvoke 一个主线程回调，
 	/// 而是写入单槽脏标记，主线程最多排一个 Drain。渲染占满 CPU 时旧进度帧会被自然合并，最终状态不丢。
 	/// </summary>
@@ -4202,8 +4494,8 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			if (Interlocked.Exchange(ref _queueRefreshDirty, 0) != 0 && _batchRunning)
 			{
-				LogTail.Append(LogScroll, LogLabel);
 				ApplyQueueSnapshot();
+				if (_batchRunning) LogTail.Append(LogScroll, LogLabel);
 			}
 		}
 		catch (Exception ex)
@@ -4304,20 +4596,21 @@ public abstract class VideoJobPageBase : ContentPage
 			_lastMsg = "排队中…";
 		}
 		RefreshStatusText();
-		if (active == 0 && total > 0)
+		if (_batchTask?.IsCompleted == true)
 		{
-			FinishBatch(done, failed, stopped);
+			var result = _batchTask.IsCompletedSuccessfully ? _batchTask.Result : new BatchResult("处理失败，请查看日志", 0, 1, 0);
+			FinishBatch(result);
 		}
+		else if (active == 0 && _batchRunning) Status.Text = JobHost.Msg;
 	}
 
-	private async void FinishBatch(int done, int failed, int stopped)
+	private void FinishBatch(BatchResult result)
 	{
-		if (!_batchRunning)
-		{
-			return;
-		}
-		using var batchScope = _batchScope;
-		_batchScope = null;
+		if (!_batchRunning) return;
+		int done = result.Done, failed = result.Failed, stopped = result.Stopped;
+		_batchSource?.Dispose();
+		_batchSource = null;
+		_batchTask = null;
 		_batchRunning = false;
 		_cancelRequested = false;
 		_timer?.Stop();
@@ -4349,11 +4642,8 @@ public abstract class VideoJobPageBase : ContentPage
 		catch
 		{
 		}
-		if (done > 0)
-		{
-			await ShowSavePromptAsync(done, failed);
-		}
-		else StopJobReceiver.NotifyResult($"{JobKindName}失败 {failed} 个，停止 {stopped} 个");
+		Status.Text = result.Message;
+		if (done > 0 || failed > 0) ShowResult(failed > 0 ? "处理结果" : "导出完成", result.Message);
 	}
 
 	/// <summary>
@@ -4371,8 +4661,10 @@ public abstract class VideoJobPageBase : ContentPage
 			spec.InterpEngine = ((AppSettings.InterpEngine == 1) ? 1 : 0);
 			spec.AlhTier = Math.Clamp(AppSettings.AlhTier, 0, 2);
 			spec.RifeModel = AppSettings.InterpModel;
-			spec.RifeQuality = AppSettings.InterpQuality;
-			spec.SceneCutEnabled = VSceneCutCheck.IsChecked;
+			int quality = AppSettings.RifeQualityIndex;
+			spec.RifeQuality = quality == 1 ? 1 : 0;
+			spec.RifeHalfResFlow = quality == 2 ? 1 : 0;
+			spec.SceneCutEnabled = VSceneCutCheck.IsToggled;
 			spec.SceneCut = (int)VSceneCutSlider.Value;
 			spec.Dedup = (DedupPills.SelectedIndex != 0);
 			spec.DedupLevel = DedupModePills.SelectedIndex;
@@ -4380,10 +4672,10 @@ public abstract class VideoJobPageBase : ContentPage
 			spec.DedupAnime = DedupAnimePills.SelectedIndex;
 			spec.DedupFps = dedupFps;
 			spec.DedupAlgo = DedupAlgoPills.SelectedIndex;
-			spec.DedupPhaseAlign = DedupPhaseAlignAnimeCheck?.IsChecked ?? true;
+			spec.DedupPhaseAlign = DedupPhaseAlignAnimeCheck?.IsToggled ?? true;
 			spec.DedupSadThr = DedupSadSlider.Value;
 			spec.DedupSsimThr = DedupSsimSlider.Value;
-			spec.DedupProtectSmallMotion = DedupProtectSmallMotionCheck?.IsChecked ?? true;
+			spec.DedupProtectSmallMotion = DedupProtectSmallMotionCheck?.IsToggled ?? true;
 			spec.DedupHi = (int)Math.Round(DedupHiSlider?.Value ?? 12.0);
 			spec.DedupLo = (int)Math.Round(DedupLoSlider?.Value ?? 5.0);
 			spec.DedupFrac = DedupFracSlider?.Value ?? 0.33;
@@ -4525,16 +4817,6 @@ public abstract class VideoJobPageBase : ContentPage
 			LockHint.IsVisible = true;
 			LockHint.Text = "另一个任务正在运行或排队,完成或停止后可继续";
 		}
-		else if (_exporting)
-		{
-			// 正在写相册：先不让开始/选片，保存完由 ShowSavePromptAsync 的 finally 恢复。
-			RunCtlBar.IsVisible = false;
-			RunBtn.IsVisible = true;
-			RunBtn.IsEnabled = false;
-			PickVideoBtn.IsEnabled = false;
-			LockHint.IsVisible = false;
-			LockHint.Text = "处理中:上方参数已锁定,本次不响应调整;停止后可修改";
-		}
 		else
 		{
 			RunCtlBar.IsVisible = false;
@@ -4586,7 +4868,7 @@ public abstract class VideoJobPageBase : ContentPage
 			return;
 		}
 		AppDebug.LogAction($"{JobKindName}页:点了停止(等确认)");
-		StopOverlay.IsVisible = true;
+		SpringMotion.ShowOverlaySpring(StopOverlay, FindDescendantBorder(StopOverlay));
 	}
 
 	private void StopOverlay_Tapped(object sender, TappedEventArgs e)
@@ -4609,19 +4891,7 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		_cancelRequested = true;
 		AppDebug.LogAction($"{JobKindName}页:确认停止");
-		foreach (string id in _activeJobIds.ToList())
-		{
-			VideoJobQueue.Cancel(id);
-		}
-		if (_activeJobIds.Count == 0)
-		{
-			// _activeJobIds 只在队列快照里刷新;万一还没走到快照(例如入队后立刻点停止),
-			// 按本页作业兜底再扫一遍:已结束的作业 Cancel 直接返回 false,没有副作用。
-			foreach (string id in _jobItems.Keys.ToList())
-			{
-				VideoJobQueue.Cancel(id);
-			}
-		}
+		_ = _batchSource?.CancelAsync();
 		JobPause.Reset();
 		// 取消只发一次:停按钮立刻转成「停止中…」并置灰,避免用户反复点、反复确认。
 		CancelBtn.Text = "停止中…";
@@ -4680,64 +4950,13 @@ public abstract class VideoJobPageBase : ContentPage
 
 	private void ApplyListCardHeight()
 	{
-		// 每行 64dp（已设最小高 64、两行文字各 1 行）+ 列表卡上下 6dp 内边距 = 12 + 64n；
+		// 每行 56dp（42dp 缩略图 / 48dp 删除区 + 上下 4dp 内边距）+ 列表卡上下各 16dp 内边距 = 32 + 56n；
 		// 矮屏按页面高度收紧上限，给下方参数/日志留出可滚动空间（视频运行时底栏还会再占两块）。
 		double pageHeight = Height;
-		double populatedCap = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.26, 132.0, 280.0) : 280.0);
+		double populatedCap = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.28, 148.0, 304.0) : 304.0);
 		double emptyHeight = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.22, 116.0, 156.0) : 156.0);
-		VideoListCard.HeightRequest = ((_items.Count == 0) ? emptyHeight : Math.Min(populatedCap, 12.0 + 64.0 * (double)_items.Count));
-	}
-
-	private async Task ShowSavePromptAsync(int ok = 0, int fail = 0)
-	{
-		if (_exporting)
-		{
-			return;
-		}
-		List<string> results = (from i in _items
-			where i.Result != null
-			select i.Result).ToList();
-		if (results.Count == 0)
-		{
-			return;
-		}
-		_exporting = true;
-		string summary = Status.Text;
-		try
-		{
-			// 导出期间把进度/第几个反馈到状态栏，并锁住开始与选片；避免保存途中被新一轮任务覆盖。
-			StatusBox.IsVisible = true;
-			Status.Text = $"正在导出 {results.Count} 个到相册…";
-			RestoreRunControls(force: true);
-			string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-			int outside = 0;
-			string outsideDir = null;
-			for (int j = 0; j < results.Count; j++)
-			{
-				Status.Text = $"正在保存 {j + 1}/{results.Count} 到相册…";
-				string displayName = "ALHPro_" + ts + ((results.Count > 1) ? $"_{j + 1:00}" : "") + ".mp4";
-				GallerySaver.SaveResult saveResult = await GallerySaver.SaveVideoAsync(results[j], displayName);
-				if (!saveResult.InGallery)
-				{
-					outside++;
-					outsideDir = System.IO.Path.GetDirectoryName(saveResult.Path);
-				}
-			}
-			Status.Text = summary;
-			StopJobReceiver.NotifyResult($"{JobKindName}已保存 {ok} 个，失败 {fail} 个" + (outside > 0 ? $"，其中 {outside} 个在应用目录" : ""));
-			ShowResult("导出完成", $"导出成功 {ok} 个,失败 {fail} 个\n" + ((outside == 0) ? "已保存到手机相册" : $"{outside} 个已保存至应用目录(相册不可写或未授予存储权限):\n{outsideDir}"));
-		}
-		catch (Exception ex)
-		{
-			Status.Text = summary;
-			StopJobReceiver.NotifyResult($"{JobKindName}保存失败");
-			ShowResult("导出完成", $"导出成功 {ok} 个,失败 {fail} 个\n相册保存失败:{ex.Message.Split('\n')[0]}");
-		}
-		finally
-		{
-			_exporting = false;
-			RestoreRunControls(force: true);
-		}
+		VideoListCard.IsVisible = _items.Count > 0;
+		VideoListCard.HeightRequest = ((_items.Count == 0) ? emptyHeight : Math.Min(populatedCap, 32.0 + 56.0 * (double)_items.Count));
 	}
 
 	private void ShowResult(string title, string msg)
@@ -4745,7 +4964,7 @@ public abstract class VideoJobPageBase : ContentPage
 		StopOverlay.IsVisible = false;
 		ResultTitle.Text = title;
 		ResultMsg.Text = msg;
-		ResultOverlay.IsVisible = true;
+		SpringMotion.ShowOverlaySpring(ResultOverlay, FindDescendantBorder(ResultOverlay));
 	}
 
 	private void ResultOkBtn_Clicked(object sender, EventArgs e)
@@ -4882,7 +5101,7 @@ public abstract class VideoJobPageBase : ContentPage
 		Grid grid4 = new Grid();
 		StaticResourceExtension staticResourceExtension24 = new StaticResourceExtension();
 		Label label11 = new Label();
-		CheckBox checkBox = new CheckBox();
+		Switch sceneCutSwitch = new Switch();
 		Grid grid5 = new Grid();
 		SlideRow slideRow = new SlideRow();
 		VerticalStackLayout verticalStackLayout5 = new VerticalStackLayout();
@@ -4941,7 +5160,7 @@ public abstract class VideoJobPageBase : ContentPage
 		Grid grid13 = new Grid();
 		StaticResourceExtension staticResourceExtension42 = new StaticResourceExtension();
 		Label label24 = new Label();
-		CheckBox checkBox2 = new CheckBox();
+		Switch aiMemPipeSwitch = new Switch();
 		Grid grid14 = new Grid();
 		VerticalStackLayout verticalStackLayout9 = new VerticalStackLayout();
 		Border border6 = new Border();
@@ -5133,11 +5352,11 @@ public abstract class VideoJobPageBase : ContentPage
 			grid5.StyleId = "VSceneCutRow";
 		}
 		label11.transientNamescope = nameScope;
-		checkBox.transientNamescope = nameScope;
-		((INameScope)nameScope).RegisterName("VSceneCutCheck", (object)checkBox);
-		if (checkBox.StyleId == null)
+		sceneCutSwitch.transientNamescope = nameScope;
+		((INameScope)nameScope).RegisterName("VSceneCutCheck", (object)sceneCutSwitch);
+		if (sceneCutSwitch.StyleId == null)
 		{
-			checkBox.StyleId = "VSceneCutCheck";
+			sceneCutSwitch.StyleId = "VSceneCutCheck";
 		}
 		slideRow.transientNamescope = nameScope;
 		((INameScope)nameScope).RegisterName("VSceneCutSlider", (object)slideRow);
@@ -5294,11 +5513,11 @@ public abstract class VideoJobPageBase : ContentPage
 		}
 		grid14.transientNamescope = nameScope;
 		label24.transientNamescope = nameScope;
-		checkBox2.transientNamescope = nameScope;
-		((INameScope)nameScope).RegisterName("VAiMemPipeCheck", (object)checkBox2);
-		if (checkBox2.StyleId == null)
+		aiMemPipeSwitch.transientNamescope = nameScope;
+		((INameScope)nameScope).RegisterName("VAiMemPipeCheck", (object)aiMemPipeSwitch);
+		if (aiMemPipeSwitch.StyleId == null)
 		{
-			checkBox2.StyleId = "VAiMemPipeCheck";
+			aiMemPipeSwitch.StyleId = "VAiMemPipeCheck";
 		}
 		border7.transientNamescope = nameScope;
 		((INameScope)nameScope).RegisterName("LogBox", (object)border7);
@@ -5427,7 +5646,7 @@ public abstract class VideoJobPageBase : ContentPage
 		VInterpModelRow = grid4;
 		VInterpModelPills = pillGroup4;
 		VSceneCutRow = grid5;
-		VSceneCutCheck = checkBox;
+		VSceneCutCheck = sceneCutSwitch;
 		VSceneCutSlider = slideRow;
 		DedupCard = border5;
 		DedupPills = pillGroup5;
@@ -5451,7 +5670,7 @@ public abstract class VideoJobPageBase : ContentPage
 		DedupSsimSlider = slideRow3;
 		VfrPills = pillGroup11;
 		VFmtPills = pillGroup12;
-		VAiMemPipeCheck = checkBox2;
+		VAiMemPipeCheck = aiMemPipeSwitch;
 		LogBox = border7;
 		LogScroll = scrollView;
 		LogLabel = label25;
@@ -5526,7 +5745,7 @@ public abstract class VideoJobPageBase : ContentPage
 		// 视频补帧/超分共用统一品牌页头：仅 AP 徽标 + ALH Pro（点按打开官网），不再显示页面名/说明副标题。
 		BrandHeader.Configure(horizontalStackLayout, image, label, videoPage);
 		verticalStackLayout.Children.Add(horizontalStackLayout);
-		button.SetValue(Button.TextProperty, "选择视频(可多选)");
+		button.SetValue(Button.TextProperty, "选择视频");
 		staticResourceExtension3.Key = "CardBtn";
 		XamlServiceProvider xamlServiceProvider3 = new XamlServiceProvider();
 		Type? typeFromHandle5 = typeof(IProvideValueTarget);
@@ -5593,7 +5812,7 @@ public abstract class VideoJobPageBase : ContentPage
 		border.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
 		verticalStackLayout2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout2.SetValue(StackBase.SpacingProperty, 8.0);
@@ -6843,10 +7062,10 @@ public abstract class VideoJobPageBase : ContentPage
 			border10.transientNamescope = nameScope594;
 			tapGestureRecognizer5.transientNamescope = nameScope594;
 			label34.transientNamescope = nameScope594;
-			grid20.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(10.0, 10.0));
-			grid20.SetValue(VisualElement.MinimumHeightRequestProperty, 64.0);
+			grid20.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(0.0, 4.0));
+			grid20.SetValue(VisualElement.MinimumHeightRequestProperty, 56.0);
 			grid20.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
-			grid20.SetValue(Grid.ColumnSpacingProperty, 10.0);
+			grid20.SetValue(Grid.ColumnSpacingProperty, 12.0);
 			tapGestureRecognizer4.Tapped += root.SelectItem_Tapped;
 			bindingExtension.Path = ".";
 			BindingBase binding = ((IMarkupExtension<BindingBase>)bindingExtension).ProvideValue((IServiceProvider)null);
@@ -6862,7 +7081,7 @@ public abstract class VideoJobPageBase : ContentPage
 			Border v2Thumb2 = new Border();
 			v2Thumb2.SetValue(VisualElement.WidthRequestProperty, 60.0);
 			v2Thumb2.SetValue(VisualElement.HeightRequestProperty, 42.0);
-			v2Thumb2.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			DesignV2.BindBg(v2Thumb2, "Surface2");
 			v2Thumb2.SetValue(Border.StrokeThicknessProperty, 0.0);
 			v2Thumb2.SetValue(Border.PaddingProperty, new Thickness(0.0));
 			v2Thumb2.SetValue(Border.StrokeShapeProperty, new RoundRectangle
@@ -6880,7 +7099,7 @@ public abstract class VideoJobPageBase : ContentPage
 			BindingBase binding3 = ((IMarkupExtension<BindingBase>)bindingExtension3).ProvideValue((IServiceProvider)null);
 			label32.SetBinding(Label.TextProperty, binding3);
 			label32.SetValue(Label.FontSizeProperty, 14.0);
-			label32.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+			label32.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
 			label32.SetValue(Label.LineBreakModeProperty, LineBreakMode.TailTruncation);
 			label32.SetValue(Label.MaxLinesProperty, 1);
 			verticalStackLayout15.Children.Add(label32);
@@ -6896,9 +7115,8 @@ public abstract class VideoJobPageBase : ContentPage
 			verticalStackLayout15.Children.Add(label33);
 			grid20.Children.Add(verticalStackLayout15);
 			border10.SetValue(Grid.ColumnProperty, 2);
-			border10.SetValue(VisualElement.WidthRequestProperty, 44.0);
-			border10.SetValue(VisualElement.HeightRequestProperty, 44.0);
-			border10.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface3);
+			border10.SetValue(VisualElement.WidthRequestProperty, 48.0);
+			border10.SetValue(VisualElement.HeightRequestProperty, 48.0);
 			staticResourceExtension64.Key = "CardBorder";
 			XamlServiceProvider xamlServiceProvider7 = new XamlServiceProvider();
 			Type? typeFromHandle13 = typeof(IProvideValueTarget);
@@ -6922,7 +7140,7 @@ public abstract class VideoJobPageBase : ContentPage
 			border10.SetValue(Border.StrokeThicknessProperty, 1.0);
 			border10.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 			{
-				CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+				CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 			});
 			staticResourceExtension65.Key = "CardBg";
 			XamlServiceProvider xamlServiceProvider8 = new XamlServiceProvider();
@@ -6945,7 +7163,8 @@ public abstract class VideoJobPageBase : ContentPage
 			object obj8 = ((IMarkupExtension)staticResourceExtension65).ProvideValue((IServiceProvider)xamlServiceProvider8);
 			border10.SetValue(VisualElement.BackgroundColorProperty, (obj8 == null || !typeof(BindingBase).IsAssignableFrom(obj8.GetType())) ? obj8 : obj8);
 			border10.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-			border10.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			border10.BackgroundColor = Colors.Transparent;
+			border10.Background = Microsoft.Maui.Controls.Brush.Transparent;
 			border10.SetValue(Border.StrokeThicknessProperty, 0.0);
 			border10.SetValue(Border.PaddingProperty, new Thickness(0.0));
 			border10.SetValue(Border.StrokeShapeProperty, new RoundRectangle
@@ -6979,11 +7198,12 @@ public abstract class VideoJobPageBase : ContentPage
 			xamlServiceProvider9.Add(typeof(IXmlLineInfoProvider), new XmlLineInfoProvider(new XmlLineInfo(69, 53)));
 			object obj9 = ((IMarkupExtension)staticResourceExtension66).ProvideValue((IServiceProvider)xamlServiceProvider9);
 			label34.SetValue(Label.TextColorProperty, (obj9 == null || !typeof(BindingBase).IsAssignableFrom(obj9.GetType())) ? obj9 : obj9);
-			label34.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+			DesignV2.BindText(label34, "TextTertiary");
 			label34.SetValue(Label.FontSizeProperty, 15.0);
 			label34.SetValue(View.HorizontalOptionsProperty, LayoutOptions.Center);
 			label34.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 			Microsoft.Maui.Controls.Image v2Trash2 = new Microsoft.Maui.Controls.Image();
+			v2Trash2.StyleId = "ALHDeleteIcon";
 			v2Trash2.SetValue(Microsoft.Maui.Controls.Image.SourceProperty, ImageSource.FromFile("icon_delete.png"));
 			v2Trash2.SetValue(VisualElement.WidthRequestProperty, 20.0);
 			v2Trash2.SetValue(VisualElement.HeightRequestProperty, 20.0);
@@ -7077,9 +7297,9 @@ public abstract class VideoJobPageBase : ContentPage
 		border2.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border2.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border2.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border2.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		border2.SetValue(VisualElement.IsVisibleProperty, new VisibilityConverter().ConvertFromInvariantString("False"));
 		verticalStackLayout3.SetValue(StackBase.SpacingProperty, 4.0);
 		label3.SetValue(Label.TextProperty, "视频信息");
@@ -7182,9 +7402,9 @@ public abstract class VideoJobPageBase : ContentPage
 		border3.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border3.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border3.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border3.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout4.SetValue(StackBase.SpacingProperty, 4.0);
 		label5.SetValue(Label.TextProperty, "超分(输出倍率)");
 		label5.SetValue(Label.FontSizeProperty, 13.0);
@@ -7291,9 +7511,9 @@ public abstract class VideoJobPageBase : ContentPage
 		border4.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border4.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border4.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border4.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout5.SetValue(StackBase.SpacingProperty, 4.0);
 		label7.SetValue(Label.TextProperty, "补帧(倍数)");
 		label7.SetValue(Label.FontSizeProperty, 13.0);
@@ -7353,7 +7573,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid2.Children.Add(label8);
 		picker.SetValue(Grid.ColumnProperty, 1);
 		picker.SetValue(Picker.FontSizeProperty, 13.0);
-		picker.SetValue(Picker.TextColorProperty, new Microsoft.Maui.Graphics.Color(46f / 51f, 46f / 51f, 46f / 51f, 1f));
+		picker.SetDynamicResource(Picker.TextColorProperty, "TextPrimary");
 		staticResourceExtension20.Key = "Gray500";
 		XamlServiceProvider xamlServiceProvider23 = new XamlServiceProvider();
 		Type? typeFromHandle45 = typeof(IProvideValueTarget);
@@ -7412,7 +7632,7 @@ public abstract class VideoJobPageBase : ContentPage
 		grid3.Children.Add(label9);
 		picker2.SetValue(Grid.ColumnProperty, 1);
 		picker2.SetValue(Picker.FontSizeProperty, 13.0);
-		picker2.SetValue(Picker.TextColorProperty, new Microsoft.Maui.Graphics.Color(46f / 51f, 46f / 51f, 46f / 51f, 1f));
+		picker2.SetDynamicResource(Picker.TextColorProperty, "TextPrimary");
 		staticResourceExtension22.Key = "Gray500";
 		XamlServiceProvider xamlServiceProvider25 = new XamlServiceProvider();
 		Type? typeFromHandle49 = typeof(IProvideValueTarget);
@@ -7502,12 +7722,13 @@ public abstract class VideoJobPageBase : ContentPage
 		label11.SetValue(Label.TextColorProperty, (obj27 == null || !typeof(BindingBase).IsAssignableFrom(obj27.GetType())) ? obj27 : obj27);
 		label11.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		grid5.Children.Add(label11);
-		checkBox.SetValue(CheckBox.IsCheckedProperty, true);
-		checkBox.SetValue(Grid.ColumnProperty, 1);
-		checkBox.SetValue(CheckBox.ColorProperty, Colors.White);
-		checkBox.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-		checkBox.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
-		grid5.Children.Add(checkBox);
+		sceneCutSwitch.SetValue(Switch.IsToggledProperty, true);
+		sceneCutSwitch.SetValue(Grid.ColumnProperty, 1);
+		sceneCutSwitch.SetValue(VisualElement.MinimumHeightRequestProperty, MinRowHeight);
+		sceneCutSwitch.SetValue(VisualElement.HeightRequestProperty, MinRowHeight);
+		sceneCutSwitch.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
+		sceneCutSwitch.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
+		grid5.Children.Add(sceneCutSwitch);
 		verticalStackLayout5.Children.Add(grid5);
 		slideRow.Title = "判定阈值";
 		slideRow.Minimum = 20.0;
@@ -7565,9 +7786,9 @@ public abstract class VideoJobPageBase : ContentPage
 		border5.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border5.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border5.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border5.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout8.SetValue(StackBase.SpacingProperty, 4.0);
 		label12.SetValue(Label.TextProperty, "去除重复帧");
 		label12.SetValue(Label.FontSizeProperty, 13.0);
@@ -7853,7 +8074,7 @@ public abstract class VideoJobPageBase : ContentPage
 		entry.SetValue(Grid.ColumnProperty, 1);
 		entry.SetValue(Entry.KeyboardProperty, new KeyboardTypeConverter().ConvertFromInvariantString("Numeric"));
 		entry.SetValue(Entry.TextProperty, "8");
-		entry.SetValue(Entry.TextColorProperty, Colors.White);
+		entry.SetDynamicResource(Entry.TextColorProperty, "TextPrimary");
 		staticResourceExtension36.Key = "CardBorder";
 		XamlServiceProvider xamlServiceProvider39 = new XamlServiceProvider();
 		Type? typeFromHandle77 = typeof(IProvideValueTarget);
@@ -7950,9 +8171,9 @@ public abstract class VideoJobPageBase : ContentPage
 		border6.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border6.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border6.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border6.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout9.SetValue(StackBase.SpacingProperty, 4.0);
 		label21.SetValue(Label.TextProperty, "导出");
 		label21.SetValue(Label.FontSizeProperty, 13.0);
@@ -8046,7 +8267,7 @@ public abstract class VideoJobPageBase : ContentPage
 		verticalStackLayout9.Children.Add(grid13);
 		grid14.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
 		grid14.SetValue(Grid.ColumnSpacingProperty, 8.0);
-		label24.SetValue(Label.TextProperty, "结果直送编码器");
+		label24.SetValue(Label.TextProperty, "并行解码与编码");
 		label24.SetValue(Label.FontSizeProperty, 13.0);
 		staticResourceExtension42.Key = "Gray400";
 		XamlServiceProvider xamlServiceProvider45 = new XamlServiceProvider();
@@ -8074,13 +8295,14 @@ public abstract class VideoJobPageBase : ContentPage
 		label24.SetValue(Label.TextColorProperty, (obj45 == null || !typeof(BindingBase).IsAssignableFrom(obj45.GetType())) ? obj45 : obj45);
 		label24.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		grid14.Children.Add(label24);
-		checkBox2.SetValue(Grid.ColumnProperty, 1);
-		checkBox2.SetValue(CheckBox.ColorProperty, Colors.White);
-		checkBox2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-		checkBox2.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
-		grid14.Children.Add(checkBox2);
+		aiMemPipeSwitch.SetValue(Grid.ColumnProperty, 1);
+		aiMemPipeSwitch.SetValue(VisualElement.MinimumHeightRequestProperty, MinRowHeight);
+		aiMemPipeSwitch.SetValue(VisualElement.HeightRequestProperty, MinRowHeight);
+		aiMemPipeSwitch.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
+		aiMemPipeSwitch.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
+		grid14.Children.Add(aiMemPipeSwitch);
 		verticalStackLayout9.Children.Add(grid14);
-		// 「结果直送编码器」只对 ncnn 超分链路有效,补帧页不显示。
+		// 「并行解码与编码」只对 ncnn 超分链路有效,补帧页不显示。
 		grid14.IsVisible = !IsInterpPage;
 		border6.SetValue(Border.ContentProperty, verticalStackLayout9);
 		verticalStackLayout10.Children.Add(border6);
@@ -8130,10 +8352,10 @@ public abstract class VideoJobPageBase : ContentPage
 		border7.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border7.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(12.0, 12.0, 12.0, 12.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border7.SetValue(Border.PaddingProperty, new Thickness(10.0, 6.0));
-		scrollView.SetValue(VisualElement.HeightRequestProperty, 110.0);
+		border7.SetValue(Border.PaddingProperty, new Thickness(16.0));
+		scrollView.SetValue(VisualElement.HeightRequestProperty, 104.0);
 		scrollView.SetValue(ScrollView.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Never);
 		label25.SetValue(Label.TextProperty, "");
 		label25.SetValue(Label.FontSizeProperty, 10.0);
@@ -8416,15 +8638,15 @@ public abstract class VideoJobPageBase : ContentPage
 		border8.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border8.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(20.0, 20.0, 20.0, 20.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border8.SetValue(Border.PaddingProperty, new Thickness(20.0, 18.0));
-		border8.SetValue(View.MarginProperty, new Thickness(24.0));
+		border8.SetValue(Border.PaddingProperty, new Thickness(16.0, 16.0, 16.0, 16.0));
+		border8.SetValue(View.MarginProperty, new Thickness(16.0, 16.0, 16.0, 16.0));
 		border8.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout13.SetValue(StackBase.SpacingProperty, 12.0);
 		label28.SetValue(Label.TextProperty, "真的要停止吗");
-		label28.SetValue(Label.TextColorProperty, Colors.White);
-		label28.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(label28, "TextPrimary");
+		label28.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
 		label28.SetValue(Label.FontAttributesProperty, FontAttributes.Bold);
 		verticalStackLayout13.Children.Add(label28);
 		label29.SetValue(Label.TextProperty, "将会停止处理,并清理这次产生的临时文件。已经做完的部分不会保留。");
@@ -8450,8 +8672,9 @@ public abstract class VideoJobPageBase : ContentPage
 		xamlServiceProvider59.Add(typeof(IXmlLineInfoProvider), new XmlLineInfoProvider(new XmlLineInfo(296, 28)));
 		object obj59 = ((IMarkupExtension)staticResourceExtension56).ProvideValue((IServiceProvider)xamlServiceProvider59);
 		label29.SetValue(Label.TextColorProperty, (obj59 == null || !typeof(BindingBase).IsAssignableFrom(obj59.GetType())) ? obj59 : obj59);
-		label29.SetValue(Label.FontSizeProperty, 13.0);
+		label29.SetValue(Label.FontSizeProperty, DesignV2.FontBody);
 		label29.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
+		DesignV2.BindText(label29, "TextSecondary");
 		verticalStackLayout13.Children.Add(label29);
 		grid16.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)));
 		grid16.SetValue(Grid.ColumnSpacingProperty, 10.0);
@@ -8582,15 +8805,15 @@ public abstract class VideoJobPageBase : ContentPage
 		border9.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border9.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(20.0, 20.0, 20.0, 20.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border9.SetValue(Border.PaddingProperty, new Thickness(20.0, 18.0));
-		border9.SetValue(View.MarginProperty, new Thickness(24.0));
+		border9.SetValue(Border.PaddingProperty, new Thickness(16.0, 16.0, 16.0, 16.0));
+		border9.SetValue(View.MarginProperty, new Thickness(16.0, 16.0, 16.0, 16.0));
 		border9.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout14.SetValue(StackBase.SpacingProperty, 12.0);
 		label30.SetValue(Label.TextProperty, "");
-		label30.SetValue(Label.TextColorProperty, Colors.White);
-		label30.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(label30, "TextPrimary");
+		label30.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
 		label30.SetValue(Label.FontAttributesProperty, FontAttributes.Bold);
 		verticalStackLayout14.Children.Add(label30);
 		label31.SetValue(Label.TextProperty, "");
@@ -8616,8 +8839,9 @@ public abstract class VideoJobPageBase : ContentPage
 		xamlServiceProvider65.Add(typeof(IXmlLineInfoProvider), new XmlLineInfoProvider(new XmlLineInfo(325, 55)));
 		object obj65 = ((IMarkupExtension)staticResourceExtension62).ProvideValue((IServiceProvider)xamlServiceProvider65);
 		label31.SetValue(Label.TextColorProperty, (obj65 == null || !typeof(BindingBase).IsAssignableFrom(obj65.GetType())) ? obj65 : obj65);
-		label31.SetValue(Label.FontSizeProperty, 13.0);
+		label31.SetValue(Label.FontSizeProperty, DesignV2.FontBody);
 		label31.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
+		DesignV2.BindText(label31, "TextSecondary");
 		verticalStackLayout14.Children.Add(label31);
 		button7.SetValue(Button.TextProperty, "确定");
 		staticResourceExtension63.Key = "DlgBtn";

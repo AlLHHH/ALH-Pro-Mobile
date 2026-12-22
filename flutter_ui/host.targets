@@ -1,0 +1,18 @@
+<Project>
+  <PropertyGroup>
+    <DefineConstants>$(DefineConstants);FLUTTER_UI</DefineConstants>
+    <FlutterHost>$(MSBuildThisFileDirectory)build\host</FlutterHost>
+    <AndroidManifest>$(FlutterHost)\AndroidManifest.xml</AndroidManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <AndroidJavaLibrary Include="$(FlutterHost)\relinker.jar" />
+    <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\FlutterHome.java" />
+    <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\ThumbnailLoader.java" />
+    <AndroidJavaLibrary Include="$(FlutterHost)\embedding.jar" />
+    <AndroidNativeLibrary Condition="'$(FlutterAbi)'!=''" Include="$(FlutterHost)\libs\$(FlutterAbi)\*.so" Abi="$(FlutterAbi)" />
+    <AndroidNativeLibrary Condition="'$(FlutterAbi)'==''" Include="$(FlutterHost)\libs\arm64-v8a\*.so" Abi="arm64-v8a" />
+    <AndroidNativeLibrary Condition="'$(FlutterAbi)'==''" Include="$(FlutterHost)\libs\armeabi-v7a\*.so" Abi="armeabi-v7a" />
+    <AndroidNativeLibrary Condition="'$(FlutterAbi)'==''" Include="$(FlutterHost)\libs\x86_64\*.so" Abi="x86_64" />
+    <AndroidAsset Include="$(FlutterHost)\flutter_assets\**\*" LogicalName="flutter_assets\%(RecursiveDir)%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,21 @@
+name: alh_mobile
+description: ALH Pro Android interface
+publish_to: none
+version: 1.0.0+65
+environment:
+  sdk: '>=3.8.0 <4.0.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+flutter:
+  uses-material-design: true
+  shaders:
+    - shaders/dock_lens.frag
+  assets:
+    - assets/logo.png
+    - assets/zanshang.jpg

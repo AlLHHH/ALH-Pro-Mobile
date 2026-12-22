@@ -7,5 +7,21 @@
   <ItemGroup>
     <Compile Include="../../ALHProMobile/Services/InferenceThread.cs" Link="InferenceThread.cs" />
     <Compile Include="../../ALHProMobile/Services/SceneDetector.cs" Link="SceneDetector.cs" />
+    <Compile Include="../../ALHProMobile/Services/CompactNotification.cs" Link="CompactNotification.cs" />
+    <Compile Include="../../ALHProMobile/Services/RifePolicy.cs" Link="RifePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/InferenceMemoryPolicy.cs" Link="InferenceMemoryPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/ThrottlePolicy.cs" Link="ThrottlePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/ExitReason.cs" Link="ExitReason.cs" />
+    <Compile Include="../../ALHProMobile/Services/BoundedFlow.cs" Link="BoundedFlow.cs" />
+    <Compile Include="../../ALHProMobile/Services/PlaneLayout.cs" Link="PlaneLayout.cs" />
+    <Compile Include="../../ALHProMobile/Services/DedupCore.cs" Link="DedupCore.cs" />
+    <Compile Include="../../ALHProMobile/Services/StreamingDedup.cs" Link="StreamingDedup.cs" />
+    <Compile Include="../../ALHProMobile/Services/CodecDeadline.cs" Link="CodecDeadline.cs" />
+    <Compile Include="../../ALHProMobile/Services/BatchLifetime.cs" Link="BatchLifetime.cs" />
+    <Compile Include="../../ALHProMobile/Services/JobMetrics.cs" Link="JobMetrics.cs" />
+    <Compile Include="../../ALHProMobile/Services/MediaBatch.cs" Link="MediaBatch.cs" />
+    <Compile Include="../../ALHProMobile/Services/VideoUpscalePolicy.cs" Link="VideoUpscalePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/VideoTileReuse.cs" Link="VideoTileReuse.cs" />
+    <Compile Include="../../ALHProMobile/Services/GpuQualify.cs" Link="GpuQualify.cs" />
   </ItemGroup>
 </Project>

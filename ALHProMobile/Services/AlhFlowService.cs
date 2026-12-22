@@ -149,6 +149,9 @@ public static class AlhFlowService
 	[DllImport("alhift", CallingConvention = CallingConvention.Cdecl, EntryPoint = "alh_build_tag")]
 	private static extern nint BuildTagNative();
 
+	[DllImport("alhift", CallingConvention = CallingConvention.Cdecl, EntryPoint = "alh_tier_fingerprint")]
+	private static extern uint TierFingerprintNative(int tier);
+
 	public static string BuildTag()
 	{
 		try
@@ -183,9 +186,9 @@ public static class AlhFlowService
 	{
 		return ClampTier(tier) switch
 		{
-			0 => "速度最快，适合长片与快速预览；光流最粗，快速运动边缘一般",
-			2 => "双向稠密光流 + 真遮挡选边，画质最好；耗时较长且较吃内存，4GB 机型不建议",
-			_ => "速度与画质均衡，日常推荐；块场匹配 + 双向候选 + 亚像素精修",
+			0 => "四分之一分辨率双向光流，适合长片与快速预览",
+			2 => "加强遮挡修补和色彩引导，适合复杂运动。耗时较长，需预留内存",
+			_ => "半分辨率双向光流，细化运动边缘，兼顾速度与画质，日常均衡之选",
 		};
 	}
 
@@ -210,9 +213,10 @@ public static class AlhFlowService
 		{
 			SetFlagsNative(ManagedDecisions);
 			SetThreadsNative(Threads);
-			AppDebug.Log($"ALH Frame {BuildTag()} · {TierName(num)} · 线程 {Threads} · 转场和去重由应用控制");
 			SetTierNative(num);
 			ResetNative();
+			AppDebug.Log($"ALH Frame {BuildTag()} · {TierName(num)} · 线程 {Threads} · 转场和去重由应用控制");
+			AppDebug.LogD($"ALH 档位 {num} 指纹 {TierFingerprintNative(num):X8}");
 		}
 		catch (Exception ex)
 		{
@@ -255,7 +259,7 @@ public static class AlhFlowService
 		return (long)(nk - 1) <= (long)MaxPairFrames(width, height);
 	}
 
-	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null)
+	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0)
 	{
 		NativeProbe.RequireAlh();
 		List<string> list = new List<string>(Math.Max(0, nk - 1));
@@ -263,13 +267,13 @@ public static class AlhFlowService
 		{
 			return list;
 		}
-		int width = left.Width;
-		int height = left.Height;
+		int width = left?.Width ?? rawW;
+		int height = left?.Height ?? rawH;
 		if (width <= 0 || height <= 0)
 		{
 			throw new InvalidOperationException($"光流补帧:源帧尺寸非法({width}×{height})");
 		}
-		if (right.Width != width || right.Height != height)
+		if (rawA == null && (right.Width != width || right.Height != height))
 		{
 			throw new InvalidOperationException($"光流补帧:两端尺寸不一致({width}×{height} 与 {right.Width}×{right.Height})");
 		}
@@ -278,6 +282,8 @@ public static class AlhFlowService
 			throw new InvalidOperationException($"光流补帧:YUV420 要求宽高为偶数({width}×{height})");
 		}
 		int num = checked(width * height * 3 / 2);
+		if (rawA != null && (rawA.Length < num || rawB == null || rawB.Length < num || onPlanar == null))
+			throw new InvalidOperationException("光流输入平面不完整");
 		int num2 = nk - 1;
 		int num3 = Math.Min(num2, Math.Max(1, OutCapBytes / num));
 		if (num2 > num3)
@@ -294,10 +300,10 @@ public static class AlhFlowService
 		int num4;
 		try
 		{
-			byte[] f = MediaFrameIO.SkiaToPlanar420(left, _yuvA);
-			_yuvA = ((f.Length <= YuvScratchMax) ? f : null);
-			byte[] f2 = MediaFrameIO.SkiaToPlanar420(right, _yuvB);
-			_yuvB = ((f2.Length <= YuvScratchMax) ? f2 : null);
+			byte[] f = rawA ?? MediaFrameIO.SkiaToPlanar420(left, _yuvA);
+			if (rawA == null) _yuvA = ((f.Length <= YuvScratchMax) ? f : null);
+			byte[] f2 = rawB ?? MediaFrameIO.SkiaToPlanar420(right, _yuvB);
+			if (rawB == null) _yuvB = ((f2.Length <= YuvScratchMax) ? f2 : null);
 			byte[] outBuf = _outBuf;
 			array = ((outBuf != null && outBuf.Length >= num * num3) ? outBuf : (_outBuf = new byte[num * num3]));
 			// ⚠ 原生 v1 契约(以 ALHProMobile/Native/alhift/alh_api.h 为准):
@@ -307,7 +313,7 @@ public static class AlhFlowService
 			//   再换算成 fsz*n 字节交给 v2 内核,所以这里必须传帧数 num3(≤ num2,由 64 MiB 缓冲额度算出),
 			//   原生写出的字节数恰好 ≤ num*num3 == 本地缓冲长度,缓冲区上限保护始终有效。
 			//   (传字节数的旧写法会被新库当成"巨大帧数",反而绕过原生截断保护 —— 千万别改回去。)
-			num4 = InterpPairTiered(f, f2, width, height, nk, array, num3);
+			num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3));
 		}
 		finally
 		{
@@ -557,6 +563,7 @@ public static class AlhFlowService
 			_v2H = h;
 			_v2Tier = tier;
 			_v2Threads = threads;
+			AppDebug.LogD($"ALH ABI {cfg.abi_version} 配置成功，档位 {tier}，flags=0x{cfg.flags:X2} (ALH_F_DEDUP_OFF | ALH_F_SCENE_OFF)");
 			needReset = true;
 		}
 		if (needReset)

@@ -30,6 +30,11 @@ public class AppShell : Shell
 	public const string RouteSettings = "SettingsPage";
 	public const string RouteDisclaimer = "DisclaimerRoute";
 
+#if ANDROID
+	protected override bool OnBackButtonPressed() =>
+		Controls.ModalLayer.Dismiss(CurrentPage) || base.OnBackButtonPressed();
+#endif
+
 	public AppShell()
 	{
 		FlyoutBehavior = Microsoft.Maui.FlyoutBehavior.Disabled;

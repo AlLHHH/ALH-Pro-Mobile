@@ -31,13 +31,644 @@ XNamespace android = "http://schemas.android.com/apk/res/android";
 var manifest = XDocument.Load(Path.Combine(app, "Platforms/Android/AndroidManifest.xml"));
 Check(manifest.Descendants("uses-permission").Any(e =>
     (string)e.Attribute(android + "name") == "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"), "Battery permission");
-Check(manifest.Descendants("service").Any(service => (string)service.Attribute(android + "foregroundServiceType") == "specialUse"
+Check(manifest.Descendants("service").Any(service => (string)service.Attribute(android + "foregroundServiceType") == "@integer/job_fg_types"
     && service.Elements("property").Any(e => (string)e.Attribute(android + "name") == "android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE")), "Foreground subtype");
 var video = File.ReadAllText(Path.Combine(app, "Views/VideoJobPageBase.cs"));
 foreach (var key in new[] { "IVScalePills", "VScalePills" })
     Check(video.Contains($"Math.Clamp({key}.SelectedIndex, 0, 2)"), key);
-Check(video.Contains("await ShowSavePromptAsync(done, failed)") && video.Contains("using var batchScope = _batchScope"), "Video export scope");
 var photo = File.ReadAllText(Path.Combine(app, "Views/UpscalePage.cs"));
-Check(photo.IndexOf("await ShowSavePromptAsync()", StringComparison.Ordinal) is >= 0 &&
-    photo.IndexOf("await ShowSavePromptAsync()", StringComparison.Ordinal) < photo.IndexOf("job?.Dispose()", StringComparison.Ordinal), "Photo export scope");
+Check(video.Contains("MediaBatch.Start(") && photo.Contains("MediaBatch.Start(") &&
+    File.ReadAllText(Path.Combine(app,"Services/MediaBatch.cs")).Contains("await GallerySaver.SaveBatchAsync("), "Background export ownership");
 Console.WriteLine("PASS scene thresholds, inference thread, exception recovery, manifest, scale wiring and gallery scopes");
+
+Check(CompactNotification.Format("视频补帧", "补帧", 4, 122, 2, false, false) == "补帧 4/122" &&
+      CompactNotification.Format("视频超分", "超分", 124, 122, 99, false, false) == "超分 122/122" &&
+      CompactNotification.Format("视频补帧", "", -1, -1, 0, false, false) == "补帧 准备中" &&
+      CompactNotification.Format("视频补帧", "", 1, 8, 27, true, false) == "补帧 已暂停" &&
+      CompactNotification.Format("视频补帧", "", 1, 8, 27, true, true) == "补帧 正在停止" &&
+      CompactNotification.Format("图片放大", "", -1, -1, 53, false, false) == "图片放大 53%", "Compact service notification");
+var square = RifePolicy.Plan(2160, 2160, 0);
+Check(square.W == 720 && square.H == 720 && square.Budget < 1536L << 20, "2160 square safety");
+Check(RifePolicy.ReleaseAfterJob(square.Budget) && RifePolicy.ReleaseAfterJob(RifePolicy.Plan(1920, 1080, 0).Budget)
+    && !RifePolicy.ReleaseAfterJob(RifePolicy.Plan(320, 180, 0).Budget), "Release large ncnn pools between jobs");
+Check(RifePolicy.Plan(1920, 1080, 0).W == 960, "1080p memory limiter");
+Check(RifePolicy.Plan(320, 180, 0).W == 320, "Small input should stay native");
+// The fast path reduces both frames. Half-resolution flow only reduces the estimator input.
+var fastFrames = RifePolicy.Plan(512, 320, 1, false);
+var halfFlow = RifePolicy.Plan(512, 320, 0, true);
+Check(fastFrames.W == 256 && fastFrames.H == 160 && halfFlow.W == 512 && halfFlow.H == 320,
+      "RIFE fast and half-resolution flow must keep distinct working dimensions");
+Check(RifePolicy.Plan(512, 320, 1, true) == halfFlow, "Legacy combined flags should preserve half-flow priority");
+var random = new Random(57);
+for (int i = 0; i < 100000; i++)
+{
+    int w = random.Next(32, 16385), h = random.Next(32, 16385);
+    var plan = RifePolicy.Plan(w, h, i % 2);
+    long area = ((plan.W + 63L) & ~63L) * ((plan.H + 63L) & ~63L);
+    Check(area <= (i % 2 == 1 ? 320000 : 600000) && plan.Budget > area * 2048, "Peak budget");
+    Check(plan.W <= w && plan.H <= h, "Unexpected upsampling");
+}
+Check(RifePolicy.Next(RifeBackend.Half) == RifeBackend.Full &&
+      RifePolicy.Next(RifeBackend.Full) == RifeBackend.Cpu, "Vulkan precision retry");
+Check(ThrottlePolicy.Remaining(.75) == .25 && ThrottlePolicy.Remaining(double.NaN) == -1, "Thermal direction");
+foreach (bool visible in new[] {true, false})
+{
+    foreach (double remaining in new[] {-1, 0, .01, .15, .23, .3, 1, double.NaN})
+        Check(ThrottlePolicy.Delay(visible, 3, remaining, 1000) == 0, "Full speed must never throttle");
+    foreach (int gear in new[] {1,2})
+    {
+        int warm = ThrottlePolicy.Delay(visible, gear, .22, 200);
+        int severe = ThrottlePolicy.Delay(visible, gear, .15, 200);
+        int critical = ThrottlePolicy.Delay(visible, gear, 0, 200);
+        Check(0 < warm && warm < severe && severe < critical, "Progressive thermal pacing");
+        Check(ThrottlePolicy.Delay(true, gear, .5, 100) == 0, "No foreground delay while cool");
+        Check(ThrottlePolicy.Delay(visible, gear, 0, double.NaN) == 0, "Invalid timing");
+        Check(ThrottlePolicy.Delay(visible, gear, 0, 60000) == 500, "Bounded thermal delay");
+    }
+}
+Check(ThrottlePolicy.Delay(false, 1, -1, 30) == 3 && ThrottlePolicy.Delay(false, 2, -1, 500) == 0,
+    "Missing sensors retain background behavior");
+Check(ThrottlePolicy.Delay(false, 2, .3, 500) == 0 && ThrottlePolicy.Delay(false, 1, .8, 100) == 10, "Cool background");
+{
+    const long m = InferenceMemoryPolicy.MiB;
+    Check(InferenceMemoryPolicy.Usable(2048*m, 256*m, false, 4096*m) == 1664*m, "4GB reserve");
+    Check(InferenceMemoryPolicy.Usable(2048*m, 256*m, false, 8192*m) == 1536*m, "8GB reserve");
+    Check(InferenceMemoryPolicy.Usable(100*m, 256*m, false, 4096*m) == 0 &&
+          InferenceMemoryPolicy.Usable(4096*m, 256*m, true, 8192*m) == 0, "Never spend system reserve");
+    Check(!InferenceMemoryPolicy.TrimRequested(20) && InferenceMemoryPolicy.TrimRequested(15) &&
+          InferenceMemoryPolicy.TrimRequested(80), "Hiding UI alone is not a low-memory event");
+    Check(!InferenceMemoryPolicy.CanPipeline(null, false, 256*m) &&
+          !InferenceMemoryPolicy.CanPipeline(720*m, false, 650*m) &&
+          !InferenceMemoryPolicy.CanPipeline(4096*m, true, 256*m) &&
+          InferenceMemoryPolicy.CanPipeline(900*m, false, 650*m), "Avoid parallel allocation near budget");
+    foreach (int cap in new[] {384,512,640,768})
+    {
+        int last=0;
+        for (int mb = 0; mb <= 4096; mb++)
+        {
+            int tile = InferenceMemoryPolicy.Tile(cap, mb*m, 128*m, cap==384, false);
+            Check(tile>=128 && tile<=cap && tile>=last && tile%64==0, "Tile cap/monotonicity");
+            last=tile;
+        }
+        Check(last==cap, "Retain device speed with adequate memory");
+    }
+    Check(InferenceMemoryPolicy.Tile(768, 4000*m, 0, false, true)==256 &&
+          InferenceMemoryPolicy.Tile(640, null, 0, false, false)==320, "Trim and unknown memory");
+    var t = new TileWindow();
+    Check(t.Select(768,0)==768 && t.Select(192,1)==192 && t.Select(768,2)==192 &&
+          t.Select(768,8001)==192 && t.Select(768,8002)==768, "Shrink immediately, grow after stability");
+    Check(t.Select(256,9000)==256 && t.Select(640,9500)==256 && t.Select(256,11000)==256 &&
+          t.Select(640,18000)==256, "A pressure dip cancels recovery");
+    var work = new VideoTileBuffer();
+    var input = work.AcquireInput(48);
+    var output = work.Acquire(192);
+    Check(input==work.AcquireInput(24) && output==work.Acquire(48), "Reuse within a job");
+    work.Trim();
+    Check(input!=work.AcquireInput(48) && output!=work.Acquire(192), "Drop both cached arrays");
+    Console.WriteLine("PASS dynamic memory, tile caps, hysteresis, buffer release, thermal response and full speed");
+}
+Check(ExitReason.Label(13, "MemoryLimiter:AnonSwap").Contains("MemoryLimiter") &&
+      ExitReason.Label(17, "") == "REASON_MEMORY_LIMITER" &&
+      ExitReason.Label(3, "") == "REASON_LOW_MEMORY" &&
+      ExitReason.Label(5, "") == "REASON_CRASH_NATIVE", "Exit history");
+string Service(string file) => File.ReadAllText(Path.Combine(app, "Services", file + ".cs"));
+{
+    const long mb = 1L << 20;
+    const long peak = 960*mb;
+    Check(InferenceMemoryPolicy.UseCpuTilePool(1800*mb,peak,true,false,false) &&
+          !InferenceMemoryPolicy.UseCpuTilePool(1400*mb,peak,true,false,false) &&
+          InferenceMemoryPolicy.UseCpuTilePool(1400*mb,peak,true,false,true) &&
+          !InferenceMemoryPolicy.UseCpuTilePool(980*mb,peak,true,false,true) &&
+          !InferenceMemoryPolicy.UseCpuTilePool(6L<<30,peak,false,false,false) &&
+          !InferenceMemoryPolicy.UseCpuTilePool(6L<<30,peak,true,true,true) &&
+          !InferenceMemoryPolicy.UseCpuTilePool(null,peak,true,false,true), "CPU workspace release/hysteresis");
+    Check(InferenceMemoryPolicy.OverlapSoftware(5L<<30,peak,true,false) &&
+          !InferenceMemoryPolicy.OverlapSoftware(5L<<30,peak,false,false) &&
+          !InferenceMemoryPolicy.OverlapSoftware(5L<<30,peak,true,true) &&
+          !InferenceMemoryPolicy.OverlapSoftware(3100*mb,2400*mb,true,false) &&
+          !InferenceMemoryPolicy.OverlapSoftware(2000*mb,peak,true,false) &&
+          !InferenceMemoryPolicy.OverlapSoftware(null,peak,true,false), "Software overlap is based on current headroom");
+    Check(InferenceMemoryPolicy.CpuPoolCap(5000*mb,peak)==416 && InferenceMemoryPolicy.CpuPoolCap(2000*mb,peak)==384 &&
+          InferenceMemoryPolicy.DrainEncoder(1200*mb,false,4320L*4320,true) &&
+          !InferenceMemoryPolicy.DrainEncoder(1200*mb,false,4320L*4320,false) &&
+          InferenceMemoryPolicy.DrainEncoder(5000*mb,true,4320L*4320,false) &&
+          InferenceMemoryPolicy.DrainEncoder(null,false,4320L*4320,false),"React to pressure during a run");
+    Check(InferenceMemoryPolicy.CpuPoolCap(3971*mb,peak,true)==528 &&
+          InferenceMemoryPolicy.CpuPoolCap(2200*mb,peak,true)==384 &&
+          InferenceMemoryPolicy.CpuPoolCap(3971*mb,2000*mb,true)==416 &&
+          InferenceMemoryPolicy.CpuPoolCap(null,peak,true)<528 &&
+          InferenceMemoryPolicy.BalancedExtent(1440,528,32)==524 &&
+          InferenceMemoryPolicy.BalancedExtent(1440,416,32)==408,
+          "Only raise the 2x video tile budget with sufficient headroom");
+    Check(InferenceMemoryPolicy.ReuseLimit(120*mb,2560*mb,false)==96*mb &&
+          InferenceMemoryPolicy.ReuseLimit(72*mb,1024*mb,false)==64*mb &&
+          InferenceMemoryPolicy.ReuseLimit(20*mb,2048*mb,false)==20*mb &&
+          InferenceMemoryPolicy.ReuseLimit(20*mb,2048*mb,true)==0 &&
+          InferenceMemoryPolicy.ReuseLimit(20*mb,null,false)==0, "Reject unsafe tile retention");
+    foreach (int border in new[]{24,32})
+    foreach (int limit in new[]{128,192,256,320,384,416})
+    for (int length=2;length<=4096;length++)
+    {
+        int size = InferenceMemoryPolicy.BalancedExtent(length,limit,border);
+        int count = length<=limit ? 1 : 1+(length-limit+limit-2*border-1)/(limit-2*border);
+        int step = size-2*border;
+        Check(size<=limit && size<=length && (count==1 ? length==size : step>0 &&
+              (count-1)*step+size>=length && (count-2)*step+size<length), "Tile coverage, exact count and context");
+        if (count>1)
+            Check(length-(count-1)*step>2*border,"Narrow last block lost its interior");
+    }
+    Check(InferenceMemoryPolicy.BalancedExtent(1080,384,24)==306 &&
+          InferenceMemoryPolicy.BalancedExtent(1080,320,24)==306, "Preserve 4x4 layout between nearby memory tiers");
+    byte[] a = new byte[4*44], b = new byte[4*52];
+    b[50]=200; b[3*52]=60;
+    Check(VideoTileReuse.SameRegion(a,44,b,52,1,1,8,3),"Ignore stride padding and unrelated pixels");
+    b[3*52+35]=1;
+    Check(!VideoTileReuse.SameRegion(a,44,b,52,1,1,8,3),"Detect one changed byte in the last context pixel");
+    b[3*52+35]=0; b[52+4]=1;
+    Check(!VideoTileReuse.SameRegion(a,44,b,52,1,1,8,3),"Detect first context pixel");
+    var cache = new VideoTileBuffer();
+    var r = cache.Reuse;
+    r.Begin(100,4,48);
+    for(int i=0;i<a.Length;i++)a[i]=(byte)i;
+    r.Transfer(0,a,44,2,1,3,3,true);
+    r.Transfer(1,a,44,0,1,3,3,true);
+    Check(r.Has(0) && !r.Has(1) && r.Bytes==36 && r.PeakBytes==36, "Bound cache by exact bytes");
+    var orig = (byte[])a.Clone();
+    Array.Fill(a,(byte)255);
+    r.Begin(100,4,48);
+    r.Transfer(0,a,44,2,1,3,3,true);
+    Check(r.Hits==1 && r.Bytes==36 && r.Has(0) && a[51]==255 && a[64]==255 &&
+          VideoTileReuse.SameRegion(a,44,orig,44,2,1,3,3),"Restore pre-feather pixels without touching adjacent pixels");
+    r.Transfer(0,a,44,2,1,3,3,false);
+    Check(!r.Has(0) && r.Hits==2 && r.Bytes==0, "Motion invalidates a static sequence");
+    r.Transfer(2,a,44,2,1,3,3,true);
+    r.Begin(101,4,48);
+    Check(!r.Has(2),"Same count, different geometry must not reuse pixels");
+    r.Transfer(3,a,44,2,1,3,3,true);
+    cache.Trim();
+    Check(r.Bytes==0 && !r.Has(3),"Trim releases all cached tiles");
+    var srSource = Service("VideoService");
+    var upscale = Service("UpscaleService");
+    Check(srSource.Contains("target != null && !interpolate") && srSource.Contains("following != null && source.SamePixels(following)") &&
+          srSource.Contains("allowReuse && !sameNext ? following?.Bitmap : null") &&
+          srSource.Contains("pairedUpscale ? sameNext : allowReuse") &&
+          upscale.IndexOf("reuse.Transfer(slot") < upscale.IndexOf("BlendFeather(sKBitmap3") &&
+          upscale.Contains("_cpuPoolShape == (w, h)") && upscale.Contains("!warm && (_compactCache || runner.Model.ResidualAdd)"),
+          "One-frame lookahead, software repeat, preblend restore and bounded CPU pool");
+    Console.WriteLine("PASS 49140 tile layouts, CPU memory guards, exact lookahead, padded borders, byte cap and trim");
+}
+// Freeze the same ABI and decision ownership across all packaged targets.
+foreach (var (abi, expectedHash) in new[] {
+    ("arm64-v8a", "A86002780E10C54BD6B660071E00B25E91E20DFEA50B170C9A82688CC8C1C7A0"),
+    ("armeabi-v7a", "CDF70EF540F62D6FD12D6BE8AFC8620F0021BD6DD58A101373FEE67A6A370463"),
+    ("x86_64", "E9B4DF6F95FBE47BF27207260DCB956E7760DFA3DE88C57B4181514C48DBA40C")
+})
+{
+    var lib = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhift.so"));
+    Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5 library " + abi);
+    Check(lib.AsSpan().IndexOf("alhift-5.0+g41cbb9a2+abi2"u8) >= 0, "ALH v5 build tag " + abi);
+}
+string flow = Service("AlhFlowService");
+Check(flow.Contains("AlhV2FlagDedupOff = 1 << 1") &&
+      flow.Contains("ManagedDecisions = AlhV2FlagDedupOff | (1 << 3)") &&
+      flow.Contains("SetFlagsNative(ManagedDecisions)") && flow.Contains("flags = ManagedDecisions,"),
+      "ALH automatic dedup and scene detection must stay disabled in both ABIs");
+Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
+{
+    const long free = (4626L - 216L) << 20;
+    var large = VideoUpscalePolicy.Plan(3840, 2160, 3, 30, 6L << 30, true, false, (_,_)=>true);
+    Check(!large.NeedsApproval && large.W==11520 && large.H==6480, "Canvas uses actual memory budget");
+    var srSquare = VideoUpscalePolicy.Plan(2160, 2160, 2, 60, free, true, true, (_, _) => true);
+    Check(!srSquare.NeedsApproval && srSquare.W == 4320 && srSquare.H == 4320 && srSquare.Pixels * 4 == 74649600 &&
+          srSquare.UseX2 && srSquare.EncoderFps == 60, "The reported 71.2 MiB canvas must work on capable devices");
+    foreach (int factor in new[] {2, 4})
+    {
+        int input = 4320/factor;
+        var fallback = VideoUpscalePolicy.Plan(input,input,factor,60,free,true,true,
+            (w,h) => w <= 1440 && h <= 1440, (_,_)=>false, softwareAvailable:true);
+        Check(fallback.SoftwareHevc && !fallback.NeedsApproval && fallback.W==4320 && fallback.H==4320 &&
+              fallback.EncoderFps==60 && fallback.UseX2==(factor==2) &&
+              fallback.RequiredBytes==VideoUpscalePolicy.Peak((long)input*input,4320L*4320,false,false,factor==2)
+                  + VideoUpscalePolicy.HevcReserve(fallback.Pixels), "Use full software target with encoder memory accounted");
+        var limited = VideoUpscalePolicy.Plan(input,input,factor,60,fallback.RequiredBytes-1,true,true,
+            (_,_)=>false, softwareAvailable:true);
+        Check(limited.MemoryLimited && limited.NeedsApproval && limited.W<4320 && limited.RequiredBytes<fallback.RequiredBytes,
+              "Real memory pressure must still protect the process");
+        var hardware = VideoUpscalePolicy.Plan(input,input,factor,60,free,true,true,(_,_)=>true, softwareAvailable:true);
+        Check(!hardware.SoftwareHevc && !hardware.NeedsApproval, "Prefer working system encoder");
+    }
+    Check(VideoUpscalePolicy.FitsSoftwareHevc(7680,4320,60) && VideoUpscalePolicy.FitsSoftwareHevc(386,226,24)
+          && !VideoUpscalePolicy.FitsSoftwareHevc(721,720,30) && !VideoUpscalePolicy.FitsSoftwareHevc(8192,8192,24)
+          && !VideoUpscalePolicy.FitsSoftwareHevc(8192,4320,180), "HEVC even dimensions, levels and sample rate");
+    Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && upscale && SoftwareHevc.Available") &&
+          Service("MediaFrameIO").Contains("StartMuxer(format, rotationDegrees, audioSource, ct)") &&
+          Service("MediaFrameIO").Contains("_software.Write(toYuv(), _timebase.PeekNextPtsUs()") &&
+          Service("MediaFrameIO").Contains("_software?.Dispose()"), "HEVC fallback must reuse timebase, audio, orientation and cleanup");
+    Console.WriteLine("PASS 4320x4320 exact 2x/4x HEVC fallback, hardware priority and memory guard");
+    Check(InferenceMemoryPolicy.VideoTileCap(768,4,2600L << 20,4320L*4320,true) <= 384
+          && InferenceMemoryPolicy.VideoTileCap(768,4,800L << 20,4320L*4320,true) <= 256
+          && InferenceMemoryPolicy.VideoTileCap(192,2,free,4320L*4320,false) <= 192
+          && Service("UpscaleService").Contains("bool compact = videoTarget != null")
+          && Service("UpscaleService").Contains("_cpuPoolShape.W > 0 ? 2 : 1")
+          && Service("VideoService").Contains("reuseBudget = Budget(parallel, true)") && Service("VideoService").Contains("MemoryGuard.Require(reuseBudget")
+          && Service("VideoService").Contains("if (pairedUpscale && !sameNext)")
+          && Service("VideoService").Contains("pairedUpscale ? sameNext : allowReuse")
+          && Service("VideoService").Contains("if (!pairedUpscale) previousInput = source.Retain()"),
+          "Bounded software path with a single pooled shape, serial lookahead and no stale retained input");
+    var fit = VideoUpscalePolicy.Plan(2160, 2160, 2, 60, free, true, true, (w,h) => (long)w*h <= 3072*3072);
+    Check(fit.NeedsApproval && fit.UseX2 && fit.W == 3072 && fit.H == 3072 && fit.EncoderLimited &&
+          !fit.MemoryLimited && fit.Adjustment.Contains("4320×4320") && fit.Adjustment.Contains("3072×3072"),
+          "AVC fallback must disclose requested and actual output");
+    var slow = VideoUpscalePolicy.Plan(2160, 2160, 2, 60, free, true, true, (_,_) => false, (_,_) => true);
+    Check(!slow.NeedsApproval && slow.W == 4320 && slow.EncoderFps == 24, "Keep exact dimensions with lower codec key");
+    var one = VideoUpscalePolicy.Plan(2160, 2160, 2, 60, free, true, true, (w,h) => w == 2160 && h == 2160);
+    Check(one.NeedsApproval && one.W == 2160 && one.UseX2 && one.Adjustment.Contains("不放大"), "1x requires explicit approval");
+    var unknown = VideoUpscalePolicy.Plan(1920, 1080, 2, 30, null, true, false, null);
+    Check(!unknown.NeedsApproval && unknown.W == 3840 && unknown.H == 2160, "Unknown capability is not rejection");
+    foreach (var (available, is64) in new (long?,bool)[]{(null,true), (free,false), (510L << 20,true)})
+    {
+        var reduced = VideoUpscalePolicy.Plan(2160,2160,2,60,available,is64,true,null);
+        Check(reduced.NeedsApproval && reduced.MemoryLimited && reduced.W >= 2160 && reduced.W < 4320 &&
+              reduced.RequiredBytes <= (available ?? long.MaxValue), "Conservative admission for constrained memory");
+    }
+    void Reject(int w, int h, double scale, long mem, Func<int,int,bool> canEncode)
+    {
+        try { VideoUpscalePolicy.Plan(w,h,scale,60,mem,true,true,canEncode); }
+        catch (Exception ex) when (ex is InvalidOperationException or ArgumentOutOfRangeException) { return; }
+        throw new Exception($"Unexpectedly accepted {w}x{h} at {scale}");
+    }
+    Reject(0,1080,2,free,null);
+    Reject(int.MaxValue,1,2,free,null);
+    Reject(4097,2160,2,free,null);
+    Reject(1080,1080,double.NaN,free,null);
+    Reject(2160,2160,2,0,null);
+    Reject(2160,2160,2,free,(w,h) => w < 2160 || h < 2160);
+    var rnd = new Random(1221);
+    for (int i = 0; i < 5000; i++)
+    {
+        int w = rnd.Next(32,2049), h = rnd.Next(32,2049), cap = rnd.Next(2049,4097);
+        var plan = VideoUpscalePolicy.Plan(w,h,rnd.Next(2,5),30,free,true,true,(x,y)=>x<=cap && y<=cap);
+        Check(((plan.W | plan.H) & 1) == 0 && plan.W >= w && plan.H >= h && plan.W <= cap && plan.H <= cap &&
+              plan.W <= plan.RequestedW && plan.H <= plan.RequestedH &&
+              Math.Abs((long)plan.W*h - (long)plan.H*w) <= w+h, "Invalid output geometry");
+    }
+    var serial = VideoUpscalePolicy.Peak(4665600,18662400,false,false,true);
+    var parallelPeak = VideoUpscalePolicy.Peak(4665600,18662400,true,false,true);
+    Check(serial < parallelPeak && parallelPeak < VideoUpscalePolicy.Peak(4665600,18662400,true,true,true) &&
+          serial < VideoUpscalePolicy.Peak(4665600,18662400,false,false,false), "Reserve the queue, cache and native 4x workspace");
+    Check(video.Contains("spec.UpscalePlan.NeedsApproval") && video.IndexOf("spec.UpscalePlan.NeedsApproval", StringComparison.Ordinal) < video.IndexOf("await JobHost.EnsureNotifyPermissionAsync()", StringComparison.Ordinal) &&
+          video.Contains("确认超分尺寸") && Service("VideoUpscalePlanning").Contains("if (plan.NeedsApproval)") &&
+          Service("VideoJobModels").Contains("videoOptions.UpscalePlan = UpscalePlan") &&
+          Service("UpscaleService").Contains("(videoTarget.W, videoTarget.H)") &&
+          Service("VideoService").Contains("target?.EncoderFps ??") &&
+          Service("MediaFrameIO").Contains("CreateVideoSizeCheck") &&
+          Service("MediaFrameIO").Contains("video/hevc") && Service("VideoUpscalePlanning").Contains("TryRequestedSize") &&
+          Service("VideoService").Contains("duration * fpsTimeline") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
+    for (int length = 128; length < 162; length++)
+    {
+        float[] values = Enumerable.Repeat(.5f,length).ToArray();
+        Check(!GpuQualify.NormalTile(values) && GpuQualify.Inspect(values)!=null, "Constant tile");
+        values[^1] = 1;
+        Check(GpuQualify.NormalTile(values) && GpuQualify.Inspect(values)==null, "Tile last pixel");
+        foreach(float bad in new[]{ float.NaN, float.NegativeInfinity, float.PositiveInfinity, 2.01f, -2.01f })
+            foreach(int i in new[]{0, 61, length-1})
+            {
+                var copy = (float[])values.Clone();
+                copy[i] = bad;
+                Check(!GpuQualify.NormalTile(copy) && GpuQualify.Inspect(copy)!=null, "Invalid output across SIMD and scalar tails");
+            }
+    }
+    var buffer = new VideoTileBuffer();
+    float[] full = buffer.Acquire(1024);
+    full[0] = 0.4f;
+    full[1023] = float.NaN;
+    var edge = buffer.Acquire(16);
+    Check(ReferenceEquals(full, edge) && GpuQualify.InspectTile(edge.AsSpan(0,16)) == null &&
+          GpuQualify.Inspect(full) != null && buffer.Acquire(2048).Length == 2048,
+          "Edge tiles must reuse storage without validating stale cells");
+    Check(Service("NcnnNet").Contains("Marshal.Copy(num4, array, 0, length)") &&
+          Service("VideoService").Contains("previousOutput.Retain(), duration, last, RepeatOutput: opt.Upscale") &&
+          Service("MediaFrameIO").Contains("FeedFrame(() => previous, _duration, 0, ct)") &&
+          Service("MediaFrameIO").Contains("if (num4 < 0) prepFailure") &&
+          Service("MediaFrameIO").Contains("ReleaseEncoder();") &&
+          Service("MediaFrameIO").Contains("_skipFirst = skipFirst;") &&
+          Service("MediaFrameIO").Contains("Math.Max(_fps, (int)Math.Round(_timebase.TimelineFps))"), "Ordered YUV reuse, independent PTS and codec retries");
+    var terms = File.ReadAllText(Path.Combine(app, "Views/DisclaimerPage.cs"));
+    var settings = File.ReadAllText(Path.Combine(app, "Views/SettingsPage.cs"));
+    Check(terms.Contains("导出不代表获得素材授权") && !terms.Contains("商用都可以") &&
+          settings.Contains("DisclaimerPage.AgreementText") && settings.Contains("继续分享") &&
+          !video.Contains("DisclaimerPage.ExportMessage") && !photo.Contains("DisclaimerPage.ExportMessage"),
+          "Consistent agreement, export and log privacy notices");
+    Console.WriteLine("PASS 5000 adaptive video geometries, 2160-square @60, memory, AVC, approval and disclosure");
+}
+string rife = Service("RifeService"), pipeline = Service("VideoService"), native = Service("NcnnNet");
+Check(pipeline.Contains("leftIndex = totalSrc") && pipeline.Contains("last ? totalSrc : leftIndex") &&
+    pipeline.Contains("if (current != reportedIndex)"), "Report active source frame instead of the decoded look-ahead");
+Check(rife.Contains("GetNcnn(fullOnly: true)") && rife.Contains("net.VulkanActive") &&
+    rife.Contains("RifePolicy.Next(_backend)") && rife.Contains("net.Dispose()"), "Full precision path");
+int gpuTiming = rife.IndexOf("gpuMs = MeasureProbeMs(cand", StringComparison.Ordinal);
+Check(gpuTiming > rife.IndexOf("if (!QualifyGpu(cand", StringComparison.Ordinal)
+    && gpuTiming < rife.IndexOf("gpuNet = cand", StringComparison.Ordinal)
+    && rife.IndexOf("catch (Exception exProc)", gpuTiming, StringComparison.Ordinal) > gpuTiming
+    && !rife.Contains("MeasureProbeMs(gpuNet,"), "GPU timing must participate in precision retry");
+Check(rife.Contains("rowBytes = bmp.RowBytes;") && !rife.Contains("bmp.Info.RowBytes") &&
+    rife.Contains("pixels == IntPtr.Zero"), "RIFE must respect the actual source stride");
+var endpoint = File.ReadAllText(Path.Combine(app, "Platforms", "Android", "FlutterEndpoint.cs"));
+Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
+    endpoint.Contains("AppDebug.Recent(5, logStart)") && endpoint.Contains("ApplyPending()") &&
+    endpoint.Contains("if (Busy || !Preferences.Default.ContainsKey(PendingKey)) return;"),
+    "Separate live per-tool log cursors and apply deferred session changes only when idle");
+{
+    var upx = Path.Combine(app, "Assets", "models", "upx");
+    var full = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3.ncnn.param"));
+    var scaled = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3_video_x2.ncnn.param"));
+    Check(scaled[0] == full[0] && scaled[1].Trim() == "75 76" &&
+        scaled.Length == full.Length+2 &&
+        scaled.Skip(2).Take(full.Length-2).SequenceEqual(full.Skip(2).Select(l=>l.Replace("72 out0 ", "72 73 "))) &&
+        scaled[^2].StartsWith("Interp") && scaled[^2].Contains("1 1 73 74 0=3 1=0.5 2=0.5") &&
+        scaled[^1].Contains("1 1 74 out0 0=0.0 1=1.0") &&
+        Service("UpscaleService").Contains("GpuQualify.Compare(array, array3, flag && !mixed") &&
+        Service("UpscaleService").Contains("gpuMixed: runner.GpuMixed"),
+        "Keep full-resolution model layers, downsample only the output, and qualify mixed precision");
+}
+Console.WriteLine("PASS 2x video model, tile headroom, mixed precision, active task settings and logs");
+Check(endpoint.Contains("approvalId++") && endpoint.Contains("GetInt64()==approvalId")
+    && endpoint.Contains("approval.TrySetResult") && endpoint.Contains("approval?.Task.IsCompleted==false"),
+    "Reject replies after cancellation or when a different resize request is active");
+Check(Service("JobPause").Contains("JobHost.NotifyControlChange()")
+    && endpoint.Contains("JobHost.NotifyControlChange(stopping:true)") && Service("JobHost").Contains("ScheduleLocked(_session)"),
+    "Pause, resume and stop refresh the notification without waiting for a frame");
+Console.WriteLine("PASS native resize dialog identity, control notifications, GPU timing retry, RIFE stride");
+foreach (var flag in new[] { "arithmetic", "storage", "packed" })
+    Check(native.Contains("ncnn_option_set_use_fp16_" + flag + "(opt, 0)"), flag);
+Check(Service("VideoStream").Contains("decoder.MemoryMode = true") && pipeline.Contains("BoundedFlow.Run") &&
+      !pipeline.Contains(".jpg") && !pipeline.Contains("FrameTools.Decode(") && !pipeline.Contains("FeedBatch(") &&
+      pipeline.Contains("source.SamePixels(previousInput)") && pipeline.Contains("RenderVideoFrameAsync(source.Bitmap"),
+      "Direct source and exact upscale reuse");
+Check(pipeline.Contains("enc.PreserveFrameCount = !opt.Interpolate;") &&
+      Service("MediaFrameIO").Contains("_bufferInfo.Set(0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream)") &&
+      Service("MediaFrameIO").Contains("_muxer.WriteSampleData(_trackIndex, end, _bufferInfo)"),
+      "VFR video track ends without duplicating the last upscale frame");
+Check(Service("AlhFlowService").Contains("rawA ?? MediaFrameIO.SkiaToPlanar420") &&
+      Service("MediaFrameIO").Contains("PackImage(image") && pipeline.Contains("a.Planes, b.Planes, a.W, a.H"),
+      "Raw ALH wiring");
+Check(Service("AppDebug").Contains("GetHistoricalProcessExitReasons") &&
+    Service("JobHost").Contains("if (owner != _session") &&
+    Service("VideoJobQueue").Contains("BeginQueueItem"), "Exit and service integration");
+Console.WriteLine("PASS 100000 dimension plans, Vulkan fallback, thermal waits, exit reasons, streaming and service wiring");
+
+Check(manifest.Descendants("uses-permission").Any(e =>
+    (string)e.Attribute(android + "name") == "android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING"), "Media permission");
+var typeFlags = XDocument.Load(Path.Combine(app, "Platforms/Android/Resources/values/job_fg_types.xml"));
+Check(typeFlags.Descendants("integer").Single(e => (string)e.Attribute("name") == "job_fg_types").Value == "0x40002000",
+    "Manifest must declare both specialUse and mediaProcessing");
+var foreground = File.ReadAllText(Path.Combine(app, "JobForegroundService.cs"));
+Check(foreground.Contains("IsAndroidVersionAtLeast(35)") && foreground.Contains("(ForegroundService)0x2000") &&
+    foreground.Contains("JobHost.StopOnTimeout(session)") && Service("JobHost").Contains("_session == _timedOutSession"),
+    "Media processing timeout guard");
+Console.WriteLine("PASS API 35+ media processing permission, type mask and timeout guard");
+var batteryPage = File.ReadAllText(Path.Combine(app, "Views/SettingsPage.cs"));
+Check(batteryPage.Contains("Activated += BatteryWindowActivated") && batteryPage.Contains("Activated -= BatteryWindowActivated") &&
+      batteryPage.Contains("_batteryRequest.IsVisible = !flag") && batteryPage.Contains("ActionApplicationDetailsSettings"),
+      "Battery exemption dialog refresh and application settings");
+Console.WriteLine("PASS power prompt activation and application settings");
+
+// Compare the whole sequence, including last-frame forcing and batch boundaries.
+var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
+var modes = Enumerable.Range(0,3).Select(i => cfg with { SmartMode=i })
+    .Concat(Enumerable.Range(0,5).Select(i => cfg with { Level=1, AnimeIndex=i }))
+    .Concat(Enumerable.Range(0,4).Select(i => cfg with { Level=2, ManualAlgo=i })).ToArray();
+int cases = 0;
+foreach (var mode in modes)
+foreach (bool align in new[] { false, true })
+foreach (int length in new[] { 2, 17, 21, 24, 41, 43, 111 })
+foreach (int batch in new[] { 17, 43, 2000 })
+foreach (int period in new[] { 1, 2, 3, 1000 })
+{
+    var config = mode with { PhaseAlign = align };
+    var gray = Enumerable.Range(0, length).Select(i => new DedupGrayFrame(
+        Enumerable.Range(0, 16*16).Select(x => (byte)((i/period*47+x) % 256)).ToArray(),16,16)).ToArray();
+    var engine = new DedupEngineSession(config, 24);
+    var gold = new List<int>();
+    for (int i = 0; i < length; i += batch)
+    {
+        int n = Math.Min(batch,length-i);
+        gold.AddRange(engine.FilterBatch(n, i, i+n==length, k=>gray[i+k]).Select(k=>i+k));
+    }
+    var stream = new StreamingDedup(config,24,batch);
+    int count = Math.Min(length, stream.ProbeCount);
+    if (count != 0) stream.Prime(gray.Take(count).ToArray(), count==length, default);
+    var result = Enumerable.Range(0,length).Where(i=>stream.Keep(i, i==length-1, ()=>gray[i])).ToArray();
+    Check(gold.SequenceEqual(result) && stream.Seen == length && stream.Kept==gold.Count, $"Mismatch {config} {length} {batch}");
+    cases++;
+}
+Console.WriteLine($"PASS {cases} streaming dedup comparisons");
+byte[] plane = new byte[8];
+PlaneLayout.Pack(new byte[]{1,0,2,0,3,0,4,0,0,5,0,6,0,7,0,8},9,2,4,2,plane);
+Check(plane.SequenceEqual(new byte[]{1,2,3,4,5,6,7,8}), "Padded stride");
+try { PlaneLayout.Pack(plane,4,2,4,2,plane); throw new Exception("Invalid stride accepted"); }
+catch (InvalidOperationException) { }
+var i420 = Enumerable.Range(0,12).Select(i=>(byte)i).ToArray();
+byte[] nv12 = new byte[12];
+PlaneLayout.ForEncoder(i420,nv12,8,true);
+Check(nv12.SequenceEqual(new byte[]{0,1,2,3,4,5,6,7,8,10,9,11}), "NV12 layout");
+PlaneLayout.ForEncoder(i420,nv12,8,false);
+Check(i420.SequenceEqual(nv12), "I420 passthrough");
+Console.WriteLine("PASS exact I420, stride, bounds and NV12");
+
+foreach (var parallel in new[]{true,false})
+foreach (var fault in new[]{"none","decode","transform","encode","cancel"})
+{
+    using var stop = new CancellationTokenSource();
+    int alive=0, bad=0, seen=0, peak=0;
+    var threads = new System.Collections.Concurrent.ConcurrentDictionary<int,bool>();
+    Lease Make(int i)
+    {
+        int n=Interlocked.Increment(ref alive);
+        lock(threads) peak=Math.Max(peak,n);
+        return new Lease(i, () => Interlocked.Decrement(ref alive), () => Interlocked.Increment(ref bad));
+    }
+    IEnumerable<Lease> Read(CancellationToken token)
+    {
+        threads[Environment.CurrentManagedThreadId]=true;
+        for(int i=0;i<250;i++)
+        {
+            token.ThrowIfCancellationRequested();
+            if (fault=="decode" && i==12) throw new IOException("decode");
+            yield return Make(i);
+        }
+    }
+    try
+    {
+        await Task.Run(() => BoundedFlow.Run<Lease,Lease>(Read, (items, send, ct) =>
+        {
+            threads[Environment.CurrentManagedThreadId]=true;
+            foreach(var frame in items)
+            {
+                if(fault=="transform" && frame.Number==12) throw new IOException("transform");
+                send(Make(frame.Number));
+            }
+        },(frame,ct) =>
+        {
+            threads[Environment.CurrentManagedThreadId]=true;
+            Check(frame.Number==seen++, "out of order");
+            if (fault=="encode" && frame.Number==12) throw new IOException("encode");
+            if (fault=="cancel" && frame.Number==12) stop.Cancel();
+        },parallel,stop.Token)).WaitAsync(TimeSpan.FromSeconds(10));
+        Check(fault=="none" && seen==250,"fault lost");
+    }
+    catch (IOException e) when(e.Message==fault) { }
+    catch (OperationCanceledException) when (fault=="cancel") { }
+    Check(alive==0 && bad==0 && peak<=6, $"Buffer leak {fault}: {alive}/{bad}/{peak}");
+    Check(threads.Count==(parallel?3:1), "stage topology");
+}
+Console.WriteLine("PASS bounded three-stage and serial flow, faults, cancellation and exactly-once disposal");
+
+var watch = new CodecDeadline(1000, true, false);
+Check(!watch.Expired(40000 - 10000) && watch.Expired(31000), "pause and first frame");
+watch.Output(31000);
+Check(!watch.Expired(50999) && watch.Expired(51000), "mid-stream stall");
+watch.EndInput(32000);
+watch.Output(45000);
+Check(!watch.Expired(46999) && watch.Expired(47000), "EOS hard limit");
+try { CodecDeadline.Check(default, 5000, 5000, "drain"); throw new Exception("drain deadline ignored"); }
+catch (TimeoutException) {}
+for(int mask = 0; mask < 8; mask++)
+{
+    try { CodecDeadline.RequireComplete((mask&1)!=0,(mask&2)!=0,(mask&4)!=0); Check(mask==7, "partial published"); }
+    catch(InvalidOperationException) when(mask != 7) {}
+}
+int released=0;
+var lifetime = new BatchLifetime(new Lease(0,()=>released++,()=>throw new Exception("double release")));
+using (var cancel = new CancellationTokenSource())
+{
+    try
+    {
+        await lifetime.RunAsync(async () => {
+            using var src = new MemoryStream(new byte[300000]);
+            using var dst = new MemoryStream();
+            await BatchLifetime.CopyAsync(src,dst,cancel.Token,n=>cancel.Cancel());
+            return 0;
+        });
+        throw new Exception("copy did not cancel");
+    }
+    catch(OperationCanceledException) {}
+    Check(released == 1, "UI-independent cancellation cleanup");
+}
+try { await lifetime.RunAsync(()=>Task.FromResult(0)); throw new Exception("duplicate batch"); }
+catch (InvalidOperationException) {}
+Check(ExitReason.Label(14,"")=="REASON_FREEZER" && ExitReason.Matches(321,100,321,101) &&
+    !ExitReason.Matches(321,100,321,99) && !ExitReason.Matches(321,100,322,101), "exit association");
+Check(RifePolicy.Plan(1920,1080,1,true).Budget - RifePolicy.Plan(1920,1080,1,false).Budget == (540L<<20)
+    && pipeline.Contains("RifeService.PlanForRun(srcW, srcH)") && pipeline.Contains("RifeService.PlanForRun(a.W, a.H)")
+    && rife.Contains("RifePolicy.Plan(w, h, QualityWanted, CurrentSpec.HalfResFlow)"), "frozen budget");
+Check(Service("GallerySaver").Contains("Delete(uri2") && Service("GallerySaver").Contains("!ct.IsCancellationRequested"),"no cancellation fallback");
+JobMetrics.Reset("test");
+JobMetrics.Infer("CPU", 32, 32, ()=>1);
+Check(JobMetrics.Snapshot(true).Contains("inferred=1"), "inference count");
+Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit matching, frozen flow budget");
+{
+    long hd = 1920L * 1080;
+    Check(VideoExportQuality.Default == VideoExportQuality.High && VideoExportQuality.Clamp(-3) == 0 && VideoExportQuality.Clamp(9) == 3,
+        "Export quality defaults to high and clamps to four tiers");
+    Check(VideoExportQuality.Name(0) == "低" && VideoExportQuality.Name(1) == "中" &&
+          VideoExportQuality.Name(2) == "高" && VideoExportQuality.Name(3) == "极高", "Export quality names");
+    Check(VideoExportQuality.FromLegacy(true) == 2 && VideoExportQuality.FromLegacy(false) == 1 &&
+          !VideoExportQuality.IsHigh(1) && VideoExportQuality.IsHigh(2) && VideoExportQuality.IsHigh(3),
+        "Legacy high quality maps to new tiers");
+    for (int i=1;i<=3;++i)
+        Check(VideoExportQuality.TargetBitrate(768 * 432, 10, i) > VideoExportQuality.TargetBitrate(768 * 432, 10, i - 1),
+            "Small clips must also have four distinct bitrate targets");
+    double f0 = VideoExportQuality.BitrateFactor(0), f1 = VideoExportQuality.BitrateFactor(1),
+        f2 = VideoExportQuality.BitrateFactor(2), f3 = VideoExportQuality.BitrateFactor(3);
+    Check(f0 > 0 && f0 < f1 && f1 == 0.07 && f2 == 0.14 && f3 >= f2 * 1.5,
+        "Export quality bitrate ramp preserves old high and lifts ultra");
+    Check(VideoExportQuality.InterpolationFloor(18000000,2,2) == 21600000 &&
+          VideoExportQuality.InterpolationFloor(18000000,4,2) == 28800000 &&
+          VideoExportQuality.InterpolationFloor(18000000,4,3) == 36900000 &&
+          VideoExportQuality.InterpolationFloor(0,4,3) == 0 &&
+          VideoExportQuality.InterpolationFloor(int.MaxValue,4,3) == int.MaxValue &&
+          VideoExportQuality.InterpolationFloor(18000000,4,1) == 0, "Source-aware high quality target, no padding at low quality");
+    Check(VideoExportQuality.SoftwareQp(0)>VideoExportQuality.SoftwareQp(1) &&
+          VideoExportQuality.SoftwareQp(1)>VideoExportQuality.SoftwareQp(2) &&
+          VideoExportQuality.SoftwareQp(2)>VideoExportQuality.SoftwareQp(3), "Software quality tiers");
+    int b0 = VideoExportQuality.TargetBitrate(hd, 30, 0), b1 = VideoExportQuality.TargetBitrate(hd, 30, 1),
+        b2 = VideoExportQuality.TargetBitrate(hd, 30, 2), b3 = VideoExportQuality.TargetBitrate(hd, 30, 3);
+    Check(b0 < b1 && b1 < b2 && b2 == 8709120 && b3 >= b2 * 3 / 2,
+        "Export quality bitrates at 1080p30");
+    Check(VideoExportQuality.TargetBitrate(hd, 30, VideoExportQuality.FromLegacy(false)) == 4354560 &&
+          VideoExportQuality.TargetBitrate(hd, 30, VideoExportQuality.FromLegacy(true)) == 8709120,
+          "Old standard and high bitrate formulas stay intact");
+    Check(VideoExportQuality.Resolve(0, true, false, true) == 0 && VideoExportQuality.Resolve(1, true, false, true) == 1 &&
+          VideoExportQuality.Resolve(2, true, true, true) == 2 && VideoExportQuality.Resolve(3, true, true, true) == 3 &&
+          VideoExportQuality.Resolve(2, false, false, true) == 1 && VideoExportQuality.Resolve(2, false, true, true) == 2 &&
+          VideoExportQuality.Resolve(2, false, false, false) == 2 && VideoExportQuality.Resolve(2, true, false, true) == 1,
+        "Export quality resolves new JSON, legacy archives and old callers");
+    string model = Service("VideoJobModels");
+    Check(model.Contains("public int ExportQuality") && model.Contains("public bool HighQuality") &&
+          model.Contains("VideoExportQuality.Resolve(") && model.Contains("videoOptions.ExportQuality = ExportQuality") &&
+          model.Contains("导出质量 {VideoExportQuality.Name(ExportQuality)}") &&
+          model.Contains("原片混合 {SourceMix}%") && !model.Contains("原片占比") && !model.Contains("\"高质量\" : \"标准\""),
+          "VideoJobSpec carries export quality and source-mix wording");
+    string videoSvc = Service("VideoService");
+    Check(videoSvc.Contains("public int ExportQuality") && videoSvc.Contains("public bool HighQuality") &&
+          videoSvc.Contains("VideoExportQuality.FromLegacy(value)") &&
+          videoSvc.Contains("TargetBitrate(outPx, (int)Math.Max(1.0, Math.Round(a)), opt.ExportQuality)") &&
+          videoSvc.Contains("FrameEncodeSession.Open(null, output, encKeyFps, opt.ExportQuality, input,") &&
+          videoSvc.Contains("VideoExportQuality.Name(o.ExportQuality)") && !videoSvc.Contains("MP4 高质量"),
+          "VideoOptions, estimate, encoder call and log share export quality");
+    string media = Service("MediaFrameIO");
+    Check(media.Contains("public static int TargetBitrate(int w, int h, int fps, bool high)") &&
+          media.Contains("public static int TargetBitrate(long px, int fps, bool high)") &&
+          media.Contains("public static int TargetBitrate(int w, int h, int fps, int quality)") &&
+          media.Contains("public static int TargetBitrate(long px, int fps, int quality)") &&
+          media.Contains("VideoExportQuality.FromLegacy(high)") &&
+          media.Contains("int exportQuality") && media.Contains("VideoExportQuality.Clamp(exportQuality)") &&
+          media.Contains("TargetBitrate(_w, _h, bitrateFps, quality)") &&
+          media.Contains("VideoExportQuality.Name(quality)") && media.Contains("BitrateRange") &&
+          media.Contains("编码器码率范围调整") && media.Contains("导出质量 {VideoExportQuality.Name(quality)}"),
+          "Encoder honors four export quality tiers and encoder bitrate range");
+    Console.WriteLine("PASS four export quality tiers, legacy mapping, bitrate ramp, logs and encoder wiring");
+}
+foreach (string mode in new[] { "success", "timeout", "promotion failed", "gallery error" })
+{
+    using var stop = new CancellationTokenSource();
+    JobHost.Fail = mode == "promotion failed";
+    GallerySaver.Fail = mode == "gallery error";
+    GallerySaver.Entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    GallerySaver.Release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var ui = SynchronizationContext.Current;
+    Task<BatchResult> run;
+    try
+    {
+        SynchronizationContext.SetSynchronizationContext(new LostUi());
+        run = MediaBatch.Start("test", true, stop, ct =>
+            Task.FromResult((new List<string> { "frame" }, 0, 0)));
+    }
+    finally { SynchronizationContext.SetSynchronizationContext(ui); }
+    if (!JobHost.Fail)
+    {
+        await GallerySaver.Entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Check(JobHost.Live == 1, "released before gallery");
+        if (mode == "timeout") JobHost.Stop();
+        else GallerySaver.Release.SetResult();
+    }
+    var result = await run.WaitAsync(TimeSpan.FromSeconds(3));
+    Check(JobHost.Live == 0 && !AppDebug.Active, "background scope leaked");
+    Check(mode switch {
+        "success" => result.Done == 1,
+        "timeout" => result.Stopped == 1,
+        "promotion failed" => !GallerySaver.Entered.Task.IsCompleted && result.Failed == 1,
+        _ => result.Failed == 1
+    }, mode);
+}
+Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gallery, failed promotion and failed publish");
+sealed class Lease(int number,Action release,Action duplicate): IDisposable
+{
+    public int Number {get;} = number;
+    private int disposed;
+    public void Dispose()
+    {
+        if(Interlocked.Exchange(ref disposed,1)==0) release(); else duplicate();
+    }
+}

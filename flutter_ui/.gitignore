@@ -1,0 +1,7 @@
+/build/
+/.dart_tool/
+/assets/
+/.flutter-plugins*
+/.build/
+/*.log
+/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.java

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 保留 26dp 绘制高度，圆点只占 20dp，防止 SwitchCompat 重复扣除光学边距。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="20dp" android:height="26dp"
+    android:viewportWidth="20" android:viewportHeight="26">
+    <path android:fillColor="#FFFFFF" android:pathData="M10,3 A10,10 0,1 1,10 23 A10,10 0,1 1,10 3 Z" />
+</vector>

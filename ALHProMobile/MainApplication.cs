@@ -34,6 +34,18 @@ public class MainApplication : MauiApplication
 		return MauiProgram.CreateMauiApp();
 	}
 
+	public override void OnTrimMemory(Android.Content.TrimMemory level)
+	{
+		base.OnTrimMemory(level);
+		MemoryGuard.NotifyTrim((int)level);
+	}
+
+	public override void OnLowMemory()
+	{
+		base.OnLowMemory();
+		MemoryGuard.NotifyTrim(80);
+	}
+
 	public override void OnCreate()
 	{
 		try

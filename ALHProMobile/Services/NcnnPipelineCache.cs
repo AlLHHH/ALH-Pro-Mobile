@@ -132,6 +132,27 @@ internal static class NcnnPipelineCache
 		}
 	}
 
+	private static string LibFingerprint(string fileName)
+	{
+		try
+		{
+			Android.Content.Context context = Android.App.Application.Context;
+			string dir = context?.ApplicationInfo?.NativeLibraryDir;
+			if (!string.IsNullOrEmpty(dir))
+			{
+				FileInfo fileInfo = new FileInfo(Path.Combine(dir, fileName));
+				if (fileInfo.Exists)
+				{
+					return fileInfo.Length + ":" + fileInfo.LastWriteTimeUtc.Ticks;
+				}
+			}
+		}
+		catch
+		{
+		}
+		return "missing";
+	}
+
 	private static string BuildPath()
 	{
 		string dir;
@@ -155,7 +176,20 @@ internal static class NcnnPipelineCache
 			catch
 			{
 			}
-			fingerprint = Android.OS.Build.Hardware + "|" + Android.OS.Build.Model + "|" + (int)Android.OS.Build.VERSION.SdkInt + "|" + appVersion;
+			// 原生库/自定义 warp 层升级后旧 PipelineCache 不能复用；纳入 libncnn.so 与
+			// librifewarp.so 的大小/修改时间以及 WarpBuildTag（先确保库已加载以便指纹稳定）。
+			string ncnnFingerprint = LibFingerprint("libncnn.so");
+			string warpLibFingerprint = LibFingerprint("librifewarp.so");
+			string warpTag = "";
+			try
+			{
+				NcnnNet.EnsureWarpLoadedForCache();
+				warpTag = NcnnNet.WarpBuildTag() ?? "";
+			}
+			catch
+			{
+			}
+			fingerprint = Android.OS.Build.Hardware + "|" + Android.OS.Build.Model + "|" + (int)Android.OS.Build.VERSION.SdkInt + "|" + appVersion + "|ncnn=" + ncnnFingerprint + "|warplib=" + warpLibFingerprint + "|warptag=" + warpTag;
 		}
 		catch
 		{

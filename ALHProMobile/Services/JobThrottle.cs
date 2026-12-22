@@ -1,5 +1,4 @@
 using System;
-using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.App;
@@ -23,14 +22,13 @@ public static class JobThrottle
 
 	private static int _winN;
 
-	private static bool _latched;
-
-	private static bool _useCoarse;
-
 	private static double _head = -1.0;
 
 	private static long _headAt;
 
+	private static volatile int _gear = 2;
+	internal static void SetGear(int value) => _gear = Math.Clamp(value, 1, 3);
+	internal static int ActiveGear => _gear;
 	private static string _loggedGear = "";
 
 	public static string GearText
@@ -67,7 +65,7 @@ public static class JobThrottle
 
 	public static void ReportFrameMs(double ms)
 	{
-		if (!(ms <= 0.0) && !double.IsNaN(ms) && !(ms > 30000.0))
+		if (!(ms <= 0.0) && !double.IsNaN(ms) && !(ms > 300000.0))
 		{
 			double num = ms - _sleptMs;
 			_sleptMs = 0.0;
@@ -92,106 +90,81 @@ public static class JobThrottle
 
 	public static async Task WaitAsync(CancellationToken ct)
 	{
-		double head = Headroom();
-		LogGearIfChanged(head);
-		double ms = BackoffMs(head);
-		if (ms <= 0.0)
+		ct.ThrowIfCancellationRequested();
+		_sleptMs = 0;
+		bool visible = Resumed;
+		int gear = ActiveGear;
+		int delay = DelayForWork(gear, visible, _lastFrameMs);
+		while (delay > 0 && visible == Resumed && gear == ActiveGear)
 		{
-			_sleptMs = 0.0;
-			return;
-		}
-		try
-		{
-			await Task.Delay((int)ms, ct).ConfigureAwait(continueOnCapturedContext: false);
-			_sleptMs = ms;
-		}
-		catch (System.OperationCanceledException)
-		{
-			throw;
-		}
-		catch
-		{
+			int slice = Math.Min(100, delay);
+			await Task.Delay(slice, ct).ConfigureAwait(false);
+			_sleptMs += slice;
+			delay -= slice;
 		}
 	}
 
-	private static double BackoffMs(double head)
+	// Called outside the ncnn lock on the image/video worker, never on the UI thread.
+	internal static void AfterTile(int gear, double elapsedMs, CancellationToken ct)
 	{
-		int perfGear = AppSettings.PerfGear;
-		double num = BackoffRatio(perfGear, head);
-		if (num <= 0.0)
+		ct.ThrowIfCancellationRequested();
+		bool visible = Resumed;
+		int atStart = ActiveGear;
+		int delay = DelayForWork(gear, visible, elapsedMs);
+		while (delay > 0 && visible == Resumed && atStart == ActiveGear)
 		{
-			return 0.0;
+			int slice = Math.Min(100, delay);
+			if (ct.WaitHandle.WaitOne(slice)) ct.ThrowIfCancellationRequested();
+			delay -= slice;
 		}
-		if (_lastFrameMs <= 0.0)
-		{
-			return 0.0;
-		}
-		double num2 = _lastFrameMs * num;
-		if (num2 < 120.0)
-		{
-			return 0.0;
-		}
-		return Math.Min(num2, (perfGear <= 1) ? 2000 : 1200);
 	}
 
-	private static double BackoffRatio(int gear, double head)
+	private static int DelayForWork(int gear, bool visible, double ms)
 	{
-		if (Resumed)
+		// Full speed bypasses both thermal sensors and application throttling.
+		double head = gear >= 3 ? -1 : Headroom();
+		double ratio = ThrottlePolicy.Ratio(visible, gear, head);
+		string state = visible ? "前台" : "后台";
+		string text = ratio > 0
+			? $"{state}{(head is >= 0 and < .30 ? "温控" : "让速")} · 等待 {ratio:P0}"
+			: state + "全速";
+		_gearText = text;
+		if (_loggedGear != text)
 		{
-			return 0.0;
+			_loggedGear = text;
+			AppDebug.LogD($"[速率] {text} · {AppSettings.PerfGearName(gear)}");
 		}
-		if (gear >= 3)
-		{
-			return 0.0;
-		}
-		if (gear <= 1)
-		{
-			return 1.0;
-		}
-		return Ratio(head);
+		return ThrottlePolicy.Delay(visible, gear, head, ms);
 	}
 
-	private static double Ratio(double head)
+	internal static void ResetSamples()
 	{
-		if (!(head < 0.0))
-		{
-			if (!(head >= 0.6))
-			{
-				if (head >= 0.3)
-				{
-					return 0.15;
-				}
-				return 0.4;
-			}
-			return 0.0;
-		}
-		return 0.0;
+		_gear = AppSettings.PerfGear;
+		_lastFrameMs = _sleptMs = 0;
+		_winI = _winN = 0;
+		_loggedGear = "";
+		_gearText = null;
 	}
+
+	private static readonly object ThermalLock = new();
+	private static double _precise = -1;
+	private static long _preciseAt;
 
 	private static double Headroom()
 	{
-		long tickCount = System.Environment.TickCount64;
-		if (_head >= 0.0 && tickCount - _headAt < 5000)
+		lock (ThermalLock)
 		{
-			return _head;
+			long now = System.Environment.TickCount64;
+			if (_headAt != 0 && now - _headAt < 2000) return _head;
+			_headAt = now;
+			if (_preciseAt == 0 || now - _preciseAt >= 10000)
+			{
+				_preciseAt = now;
+				_precise = ReadPrecise();
+			}
+			double coarse = ReadCoarse();
+			return _head = _precise < 0 ? coarse : coarse < 0 ? _precise : Math.Min(coarse, _precise);
 		}
-		double num = (_useCoarse ? ReadCoarse() : ReadPrecise());
-		if (num < 0.0 && !_latched)
-		{
-			_useCoarse = true;
-			num = ReadCoarse();
-		}
-		if (num >= 0.0)
-		{
-			_latched = true;
-			_head = num;
-			_headAt = tickCount;
-		}
-		else if (tickCount - _headAt > 60000)
-		{
-			_head = -1.0;
-		}
-		return _head;
 	}
 
 	private static PowerManager? Pm()
@@ -213,7 +186,7 @@ public static class JobThrottle
 				return -1.0;
 			}
 			double num = powerManager.GetThermalHeadroom(0);
-			return (double.IsNaN(num) || num < 0.0) ? (-1.0) : Math.Min(1.0, num);
+			return ThrottlePolicy.Remaining(num);
 		}
 		catch
 		{
@@ -259,19 +232,6 @@ public static class JobThrottle
 			return 0.0;
 		default:
 			return -1.0;
-		}
-	}
-
-	private static void LogGearIfChanged(double head)
-	{
-		int perfGear = AppSettings.PerfGear;
-		double num = BackoffRatio(perfGear, head);
-		double num2 = BackoffMs(head);
-		string text2 = (GearText = ((num2 > 0.0) ? ((perfGear <= 1) ? "后台降速(保守档)" : $"后台降速 {(int)Math.Round(num * 100.0)}%({((head >= 0.3) ? "接近降频点" : "机身已热")})") : ((!Resumed && num > 0.0) ? ((_lastFrameMs <= 0.0) ? "全速(还没测到帧耗时)" : "全速(单帧耗时太短,无需让路)") : ((!Resumed && perfGear >= 3) ? "全速(已选全速档)" : ((!Resumed && head < 0.0) ? "全速(无法读取散热余量)" : (Resumed ? ((head >= 0.0 && head < 0.3) ? "全速(机身已热,系统正在降频)" : "全速") : "全速(后台·散热余量充足)"))))));
-		if (!(text2 == _loggedGear))
-		{
-			_loggedGear = text2;
-			AppDebug.LogD($"[速率] {text2} · 性能调整 {AppSettings.PerfGearName(perfGear)}({perfGear})档 · " + ((num <= 0.0) ? "不等待" : ((num2 > 0.0) ? ("每帧等待 " + num2.ToString("0", CultureInfo.InvariantCulture) + " 毫秒") : ((_lastFrameMs <= 0.0) ? "还没有可参照的帧耗时" : "帧耗时过短,未插入等待"))) + ((head >= 0.0) ? (" · 热余量 " + head.ToString("0.00", CultureInfo.InvariantCulture)) : " · 未读取散热余量"));
 		}
 	}
 }

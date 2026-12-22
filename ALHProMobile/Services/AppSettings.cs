@@ -5,15 +5,36 @@ using Microsoft.Maui.Storage;
 
 namespace ALHProMobile.Services;
 
+/// <summary>
+/// 推理后端三态（默认自动）。0..2 已实现；3+ 预留未来后端（例如 NPU），
+/// 遇到未知持久化值时按「自动」安全处理，便于平滑扩展。
+/// </summary>
+public enum InferenceBackendMode
+{
+	Auto = 0,
+	Gpu = 1,
+	Cpu = 2
+}
+
+/// <summary>主题偏好：跟随系统（默认）/ 浅色 / 深色；未知持久化值按跟随系统处理。</summary>
+public enum AppThemeMode
+{
+	System = 0,
+	Light = 1,
+	Dark = 2
+}
+
 public static class AppSettings
 {
 	private const string KeyKeepScreen = "keep_screen_on";
 
 	private const string KeyShowLog = "show_log_panel";
 
+	private const string KeyThemeMode = "theme_mode";
+
 	private const string KeyDisclaimer = "disclaimer_accepted";
 
-	private const int DisclaimerRev = 2;
+	private const int DisclaimerRev = 5;
 
 	private const string KeyKeepFullSpeed = "keep_full_speed";
 
@@ -21,7 +42,13 @@ public static class AppSettings
 
 	private const string KeyGpuAccelerate = "gpu_accelerate";
 
+	private const string KeyInferenceBackend = "inference_backend";
+
+	private const string KeyRifeHalfResFlow = "rife_halfres_flow";
+
 	private const string KeyUpscaleModel = "upscale_model";
+
+	private const string KeyBlurRepairMode = "blur_repair_mode";
 
 	private const string KeyVideoModel = "video_model";
 
@@ -90,6 +117,58 @@ public static class AppSettings
 		}
 	}
 
+	/// <summary>主题模式（默认跟随系统）。切换时持久化并通知运行期即时换肤。</summary>
+	public static AppThemeMode ThemeMode
+	{
+		get
+		{
+			try
+			{
+				int stored = Preferences.Default.Get(KeyThemeMode, 0);
+				if (stored >= 0 && stored <= 2)
+				{
+					return (AppThemeMode)stored;
+				}
+			}
+			catch
+			{
+			}
+			return AppThemeMode.System;
+		}
+		set
+		{
+			AppThemeMode normalized = (value == AppThemeMode.Light || value == AppThemeMode.Dark) ? value : AppThemeMode.System;
+			try
+			{
+				if (ThemeMode == normalized)
+				{
+					return;
+				}
+				Preferences.Default.Set(KeyThemeMode, (int)normalized);
+			}
+			catch
+			{
+			}
+			try
+			{
+				ThemeChanged?.Invoke(normalized);
+			}
+			catch
+			{
+			}
+		}
+	}
+
+	public static string ThemeModeName(AppThemeMode mode)
+	{
+		return mode switch
+		{
+			AppThemeMode.Light => "浅色",
+			AppThemeMode.Dark => "深色",
+			_ => "跟随系统",
+		};
+	}
+
 	public static int PerfGear
 	{
 		get
@@ -128,31 +207,130 @@ public static class AppSettings
 		}
 	}
 
-	public static bool GpuAccelerate
+	/// <summary>旧 gpu_accelerate 升级迁移规则：true → 自动，false → CPU。</summary>
+	public static InferenceBackendMode MigrateLegacyGpuAccelerate(bool legacyGpuEnabled)
+	{
+		return legacyGpuEnabled ? InferenceBackendMode.Auto : InferenceBackendMode.Cpu;
+	}
+
+	public static string InferenceBackendName(InferenceBackendMode mode)
+	{
+		return mode switch
+		{
+			InferenceBackendMode.Gpu => "GPU",
+			InferenceBackendMode.Cpu => "CPU",
+			_ => "自动",
+		};
+	}
+
+	/// <summary>
+	/// 推理后端（超分与 RIFE 补帧共用）：自动 / GPU(Vulkan) / CPU。
+	/// 旧版本只保存 gpu_accelerate（bool）；首次读取时平滑迁移并写入新键。
+	/// </summary>
+	public static InferenceBackendMode InferenceBackend
 	{
 		get
 		{
 			try
 			{
-				if (Preferences.Default.ContainsKey("gpu_accelerate"))
+				if (Preferences.Default.ContainsKey(KeyInferenceBackend))
 				{
-					return Preferences.Default.Get("gpu_accelerate", true);
+					int stored = Preferences.Default.Get(KeyInferenceBackend, 0);
+					if (stored >= 0 && stored <= 2)
+					{
+						return (InferenceBackendMode)stored;
+					}
+					// 预留扩展位：未知/未来值先按自动处理（读取不崩、不误走 Vulkan 探针）。
+					return InferenceBackendMode.Auto;
 				}
-				return Preferences.Default.Get("ai_runtime", 2) == 2;
+				bool legacyGpu;
+				if (Preferences.Default.ContainsKey(KeyGpuAccelerate))
+				{
+					legacyGpu = Preferences.Default.Get(KeyGpuAccelerate, true);
+				}
+				else
+				{
+					legacyGpu = Preferences.Default.Get("ai_runtime", 2) == 2;
+				}
+				InferenceBackendMode migrated = MigrateLegacyGpuAccelerate(legacyGpu);
+				try
+				{
+					Preferences.Default.Set(KeyInferenceBackend, (int)migrated);
+				}
+				catch
+				{
+				}
+				return migrated;
 			}
 			catch
 			{
-				return true;
+				return InferenceBackendMode.Auto;
 			}
 		}
 		set
 		{
-			if (Preferences.Default.Get("gpu_accelerate", true) != value)
+			InferenceBackendMode normalized = (value == InferenceBackendMode.Gpu || value == InferenceBackendMode.Cpu) ? value : InferenceBackendMode.Auto;
+			if (InferenceBackend == normalized)
 			{
-				Preferences.Default.Set("gpu_accelerate", value);
-				UpscaleService.ResetSession();
-				RifeService.ResetSession();
+				return;
 			}
+			try
+			{
+				Preferences.Default.Set(KeyInferenceBackend, (int)normalized);
+			}
+			catch
+			{
+			}
+			UpscaleService.ResetSession();
+			RifeService.ResetSession();
+		}
+	}
+
+	/// <summary>兼容旧接口（只作为“是否允许 GPU”的布尔投影），新代码请使用 InferenceBackendMode。</summary>
+	public static bool GpuAccelerate
+	{
+		get
+		{
+			return InferenceBackend != InferenceBackendMode.Cpu;
+		}
+		set
+		{
+			InferenceBackendMode wanted = value ? InferenceBackendMode.Auto : InferenceBackendMode.Cpu;
+			if (InferenceBackend != wanted)
+			{
+				InferenceBackend = wanted;
+			}
+		}
+	}
+
+	/// <summary>RIFE 半分辨率算光流 + 全分辨率原图 Warp 开关（默认关闭，仅均衡档 4.13-lite 生效）。</summary>
+	public static bool RifeHalfResFlow
+	{
+		get
+		{
+			try
+			{
+				return Preferences.Default.Get(KeyRifeHalfResFlow, false);
+			}
+			catch
+			{
+				return false;
+			}
+		}
+		set
+		{
+			try
+			{
+				if (Preferences.Default.Get(KeyRifeHalfResFlow, false) == value)
+				{
+					return;
+				}
+				Preferences.Default.Set(KeyRifeHalfResFlow, value);
+			}
+			catch
+			{
+			}
+			RifeService.ResetSession();
 		}
 	}
 
@@ -160,25 +338,56 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("upscale_model", 1);
+			// build 54: 图片页默认模型改为 0=通用（不再默认 1=动漫）；已主动保存过偏好的旧用户保留原值。
+			return Math.Clamp(Preferences.Default.Get("upscale_model", 0), 0, 3);
 		}
 		set
 		{
-			if (Preferences.Default.Get("upscale_model", 1) != value)
+			int num = Math.Clamp(value, 0, 3);
+			if (Preferences.Default.Get("upscale_model", 0) != num)
 			{
-				Preferences.Default.Set("upscale_model", value);
+				Preferences.Default.Set("upscale_model", num);
 				UpscaleService.ResetSession();
 			}
 		}
+	}
+
+	/// <summary>糊图修复模式：0=自动（默认）、1=旧值转自动、2=关、3/4/5=固定 50%/25%/75%。</summary>
+	public static int BlurRepairModeValue
+	{
+		get
+		{
+			int stored = Preferences.Default.Get(KeyBlurRepairMode, 0);
+			int mode = (int)BlurPreScalePolicy.FromPreference(stored);
+			if (stored != mode) Preferences.Default.Set(KeyBlurRepairMode, mode);
+			return mode;
+		}
+		set
+		{
+			Preferences.Default.Set(KeyBlurRepairMode, (int)BlurPreScalePolicy.FromPreference(value));
+		}
+	}
+
+	public static string BlurRepairModeName(int value)
+	{
+		return value switch
+		{
+			3 => "固定缩放 50%",
+			4 => "固定缩放 25%",
+			5 => "固定缩放 75%",
+			2 => "关",
+			_ => "自动",
+		};
 	}
 
 	public static int VideoModel
 	{
 		get
 		{
+			// 视频页保持默认 1=动漫/视频（除非用户单独在视频页改过 video_model）；不再跟随图片页默认/偏好。
 			if (!Preferences.Default.ContainsKey("video_model"))
 			{
-				return Math.Clamp(Preferences.Default.Get("upscale_model", 1), 0, 1);
+				return 1;
 			}
 			return Math.Clamp(Preferences.Default.Get("video_model", 1), 0, 1);
 		}
@@ -193,11 +402,23 @@ public static class AppSettings
 		}
 	}
 
+	// 原有两个键分别被旧任务和高质量模型使用。只在均衡模型中把光流模式投影为第三档。
+	public static int RifeQualityIndex
+	{
+		get => InterpModel == 0 && RifeHalfResFlow ? 2 : (InterpQuality == 1 ? 1 : 0);
+		set
+		{
+			if (value < 0 || value > 2 || (value == 2 && InterpModel != 0)) return;
+			if (InterpModel == 0) RifeHalfResFlow = value == 2;
+			if (value != 2) InterpQuality = value;
+		}
+	}
+
 	public static int InterpQuality
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_quality", 0);
+			return Preferences.Default.Get("interp_quality", 0) == 1 ? 1 : 0;
 		}
 		set
 		{
@@ -213,7 +434,7 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_model", 0);
+			return Preferences.Default.Get("interp_model", 0) == 1 ? 1 : 0;
 		}
 		set
 		{
@@ -229,7 +450,7 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_engine", 0);
+			return Preferences.Default.Get("interp_engine", 0) == 1 ? 1 : 0;
 		}
 		set
 		{
@@ -254,7 +475,12 @@ public static class AppSettings
 	{
 		get
 		{
+#if FLUTTER_UI
+			// MemoryGuard decides whether this job has room for the parallel pipeline.
+			return true;
+#else
 			return Preferences.Default.Get("ai_memory_pipe", true);
+#endif
 		}
 		set
 		{
@@ -314,6 +540,8 @@ public static class AppSettings
 
 	public static event Action<bool>? ShowLogChanged;
 
+	public static event Action<AppThemeMode>? ThemeChanged;
+
 	public static bool NeedsDisclaimer()
 	{
 		try
@@ -356,9 +584,9 @@ public static class AppSettings
 
 	public static void ResetToDefaults()
 	{
-		string[] array = new string[17]
+		string[] array = new string[21]
 		{
-			"keep_screen_on", "show_log_panel", "perf_gear", "keep_full_speed", "gpu_accelerate", "upscale_model", "video_model", "interp_quality", "interp_model",
+			"keep_screen_on", "show_log_panel", "theme_mode", "perf_gear", "keep_full_speed", "gpu_accelerate", "inference_backend", "rife_halfres_flow", "upscale_model", "blur_repair_mode", "video_model", "interp_quality", "interp_model",
 			"ai_memory_pipe", "interp_engine", "alh_tier", "rife_ms_per_mpix", "rife_ms_note", "alh_ms_per_mpix", "alh_ms_note", "gpu_accel"
 		};
 		foreach (string text in array)
@@ -392,6 +620,13 @@ public static class AppSettings
 		catch
 		{
 		}
+		try
+		{
+			AppSettings.ThemeChanged?.Invoke(ThemeMode);
+		}
+		catch
+		{
+		}
 	}
 
 	public static string SnapshotText()
@@ -407,6 +642,14 @@ public static class AppSettings
 		}
 		try
 		{
+			L("糊图修复(图片页): " + BlurRepairModeName(BlurRepairModeValue));
+		}
+		catch
+		{
+			L("糊图修复(图片页): 未知");
+		}
+		try
+		{
 			L("超分模型(视频页): " + ((VideoModel == 0) ? "通用 general-x4v3" : "动漫/视频 animevideov3"));
 		}
 		catch
@@ -415,15 +658,16 @@ public static class AppSettings
 		}
 		try
 		{
-			L("GPU 加速: " + (GpuAccelerate ? "开(ncnn Vulkan;超分与补帧吃这一档)" : "关(ncnn CPU)"));
+			InferenceBackendMode backend = InferenceBackend;
+			L("推理后端: " + InferenceBackendName(backend) + "（超分与补帧共用；自动=实测择快并缓存；ALH Frame 始终 CPU）");
 		}
 		catch
 		{
-			L("GPU 加速: 未知");
+			L("推理后端: 未知");
 		}
 		try
 		{
-			L("视频 AI 中间帧: " + (AiMemoryPipe ? "内存直通(超分/增强/补帧产物都不落 JPEG,逐帧喂编码器)" : "落中间 JPEG(手动关闭)"));
+			L("视频超分处理: " + (AiMemoryPipe ? "并行内存滑窗" : "串行内存滑窗"));
 		}
 		catch
 		{
@@ -466,7 +710,14 @@ public static class AppSettings
 		}
 		try
 		{
-			L($"性能调整: {PerfGearName(PerfGear)}({PerfGear} 档) —— 只决定退到后台后的降速幅度,前台不受影响");
+			L("主题: " + ThemeModeName(ThemeMode));
+		}
+		catch
+		{
+		}
+		try
+		{
+			L($"性能调整: {PerfGearName(PerfGear)}({PerfGear} 档) —— 保守与均衡按热状态调整，所有档位保留内存保护");
 		}
 		catch
 		{
@@ -491,7 +742,8 @@ public static class AppSettings
 			}
 			else
 			{
-				L("补帧质量档: " + ((InterpQuality == 1) ? "快速(半分辨率)" : "标准(全分辨率)"));
+				L("补帧质量: " + (RifeQualityIndex switch { 2 => "半分辨率光流", 1 => "快速（整帧缩小）", _ => "标准" }));
+				L("补帧模型: " + ((InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13-lite 均衡"));
 				L($"补帧线程: {DeviceCapabilities.RifeThreads}(= {DeviceCapabilities.RifeThreadsNote},无手动档) · 补帧为串行(无并行档)");
 			}
 		}

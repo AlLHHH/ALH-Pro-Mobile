@@ -1,18 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Design V2：深色主题底色统一为 AppBg #0E0F11。
-         状态栏 / 导航栏与页面底色同色，滚动内容不会在系统栏下方出现一条生硬的分界线。
-         注意：这里刻意**不**开 edge-to-edge（WindowCompat.SetDecorFitsSystemWindows(false)）——
-         页面侧还没有状态栏安全区内边距，先开会让内容顶进状态栏；等 Wave 2 页面加了 12dp 顶距再开。
-         重建版没有 XAML，App.UserAppTheme 仍在 App 构造函数里设成 Dark。
-         冷启动预览窗：windowBackground 用 Resizetizer 生成的 maui_splash（#0E0F11 底 + 居中 AP 字标），
-         OnCreate 里再换回纯 #0E0F11；不设 maui_splash 属性，避免 MauiAppCompatActivity 切走本主题。 -->
+    <!-- ALH Pro 启动主题 · 浅色（API 24-26）：
+         · 底色与 DesignV2 浅色 AppBg #F7F7F7 对齐，冷启动预览与首帧同色；
+         · 状态栏透明并由 MainActivity 开启 edge-to-edge；API 24-25 不支持浅色导航栏图标，
+           导航栏冷启动保持深色底，进入 Activity 后由 MainActivity 按版本处理；
+         · 不声明 maui_splash 属性，避免 MauiAppCompatActivity 切换主题。 -->
     <style name="ALH.MainActivity" parent="Maui.MainTheme.NoActionBar">
-        <item name="android:windowBackground">@drawable/maui_splash</item>
-        <item name="android:statusBarColor">#0E0F11</item>
-        <item name="android:navigationBarColor">#0E0F11</item>
-        <item name="android:windowLightStatusBar">false</item>
-        <item name="android:colorPrimary">#4C8DFF</item>
-        <item name="android:colorAccent">#4C8DFF</item>
+        <item name="android:windowBackground">@drawable/alh_splash_background</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">#000000</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:colorPrimary">@color/alh_color_primary</item>
+        <item name="android:colorAccent">@color/alh_color_accent</item>
     </style>
 </resources>

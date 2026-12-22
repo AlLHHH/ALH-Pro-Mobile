@@ -58,12 +58,25 @@ public sealed class NcnnNet : IDisposable
 		TimestepPlane = timestepPlane;
 	}
 
-	public static NcnnNet Create(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false)
-		=> InferenceThread.Invoke(() => CreateCore(paramPath, binPath, threads, wantVulkan, registerRifeWarp, gpuFp16, timestepPlane, useSharedPipelineCache));
+	public static NcnnNet Create(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false, bool disableLocalPool = false, bool gpuMixed = false)
+		=> InferenceThread.Invoke(() => CreateCore(paramPath, binPath, threads, wantVulkan, registerRifeWarp, gpuFp16, timestepPlane, useSharedPipelineCache, disableLocalPool, gpuMixed));
 
-	private static NcnnNet CreateCore(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false)
+	private static NcnnNet CreateCore(string paramPath, string binPath, int threads, bool wantVulkan, bool registerRifeWarp = false, bool gpuFp16 = true, bool timestepPlane = false, bool useSharedPipelineCache = false, bool disableLocalPool = false, bool gpuMixed = false)
 	{
 		NcnnCpu.EnsureProbed();
+		bool emulatorBlocked = wantVulkan && NcnnCpu.IsEmulatorVulkanBlocked;
+		if (emulatorBlocked)
+		{
+			// Never touch ncnn's Vulkan driver path on the Android emulator: known to hang/crash qemu.
+			try
+			{
+				AppDebug.LogD("ncnn Vulkan 在 Android 模拟器上不稳定(已知会挂起/崩溃)，本次按 CPU 建网");
+			}
+			catch
+			{
+			}
+			wantVulkan = false;
+		}
 		nint num = NcnnNative.ncnn_net_create();
 		if (num == IntPtr.Zero)
 		{
@@ -83,11 +96,22 @@ public sealed class NcnnNet : IDisposable
 				throw new InvalidOperationException("ncnn_net_get_option 返回空");
 			}
 			NcnnNative.ncnn_option_set_num_threads(opt, Math.Max(1, threads));
+			if (disableLocalPool)
+			{
+				// Real-CUGAN 等大激活模型在 CPU 上若启用 ncnn 本地池分配器，各种尺寸的中间 blob 不会被复用，
+				// 实测 352×352 峰值 1.75GB；关闭后峰值降到 ~0.66GB（推理结束后归还给系统）。
+				NcnnNative.ncnn_option_set_use_local_pool_allocator(opt, 0);
+			}
 			int num2 = -1;
 			if (wantVulkan)
 			{
 				NcnnNative.ncnn_option_set_use_vulkan_compute(opt, 1);
-				if (!gpuFp16)
+				if (gpuMixed)
+				{
+					NcnnNative.ncnn_option_set_use_fp16_storage(opt, 1);
+					NcnnNative.ncnn_option_set_use_fp16_arithmetic(opt, 0);
+				}
+				else if (!gpuFp16)
 				{
 					NcnnNative.ncnn_option_set_use_fp16_packed(opt, 0);
 					NcnnNative.ncnn_option_set_use_fp16_storage(opt, 0);
@@ -145,7 +169,7 @@ public sealed class NcnnNet : IDisposable
 			}
 			string text = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_input_name(num, 0)) ?? "";
 			string text2 = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_output_name(num, 0)) ?? "";
-			string value = (flag ? $"Vulkan/GPU,设备{num2}{(gpuFp16 ? "" : " fp16关")}" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU"));
+			string value = (flag ? $"Vulkan/GPU,设备{num2}{(gpuMixed ? " fp16存储/fp32计算" : gpuFp16 ? "" : " fp16关")}" : (emulatorBlocked ? "CPU(模拟器禁用Vulkan)" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU")));
 			string note = $"ncnn({value}) 线程{threads} 输入[{text}] 输出[{text2}]/{num6}个";
 			return new NcnnNet(num, opt, text, text2, flag, note, timestepPlane);
 		}
@@ -157,19 +181,23 @@ public sealed class NcnnNet : IDisposable
 	}
 
 	public float[] Run(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC)
+		=> Run(nchw, w, h, c, out outW, out outH, out outC, null);
+
+	internal float[] Run(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC, VideoTileBuffer? tileBuffer)
 	{
 		// 同一张 net 可能被两个用户同时用(视频作业 + 图片放大页):ncnn 的 Extractor/convert_packing
 		// 都挂在同一张 net 的 option 上,并发跑会踩原生数据。这里按 net 串行,锁很轻(只包住一次推理)。
 		lock (_runLock)
 		{
 			int width = 0, height = 0, channels = 0;
-			var output = InferenceThread.Invoke(() => RunCore(nchw, w, h, c, out width, out height, out channels));
+			var output = JobMetrics.Infer(VulkanActive ? "超分 Vulkan" : "超分 CPU", w, h,
+				() => InferenceThread.Invoke(() => RunCore(nchw, w, h, c, out width, out height, out channels, tileBuffer)));
 			(outW, outH, outC) = (width, height, channels);
 			return output;
 		}
 	}
 
-	private float[] RunCore(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC)
+	private float[] RunCore(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC, VideoTileBuffer? tileBuffer = null)
 	{
 		outW = (outH = (outC = 0));
 		nint net = _net;
@@ -203,7 +231,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				throw new InvalidOperationException($"ncnn_extractor_extract 失败({num4})");
 			}
-			return ReadMat(mat, out outW, out outH, out outC);
+			return ReadMat(mat, out outW, out outH, out outC, tileBuffer: tileBuffer);
 		}
 		finally
 		{
@@ -222,16 +250,44 @@ public sealed class NcnnNet : IDisposable
 		}
 	}
 
+	internal static void EnsureWarpLoadedForCache()
+	{
+		try
+		{
+			EnsureWarpLoaded();
+		}
+		catch
+		{
+		}
+	}
+
+	private static void EnsureWarpLoaded()
+	{
+		if (_warpRegister != IntPtr.Zero)
+		{
+			return;
+		}
+		nint handle = NativeLibrary.Load("librifewarp.so");
+		_warpRegister = NativeLibrary.GetExport(handle, "rife_warp_register");
+		NativeLibrary.TryGetExport(handle, "rife_warp_set_threads", out _warpSetThreads);
+		NativeLibrary.TryGetExport(handle, "rife_warp_get_stats", out _warpGetStats);
+		NativeLibrary.TryGetExport(handle, "rife_warp_build_tag", out _warpBuildTag);
+		NativeLibrary.TryGetExport(handle, "rife_warp_reset_stats", out _warpReset);
+	}
+
 	private static void RegisterRifeWarp(nint net, int threads)
 	{
+		try
+		{
+			EnsureWarpLoaded();
+		}
+		catch (Exception ex)
+		{
+			throw new InvalidOperationException("librifewarp.so 加载失败: " + ex.Message, ex);
+		}
 		if (_warpRegister == IntPtr.Zero)
 		{
-			nint handle = NativeLibrary.Load("librifewarp.so");
-			_warpRegister = NativeLibrary.GetExport(handle, "rife_warp_register");
-			NativeLibrary.TryGetExport(handle, "rife_warp_set_threads", out _warpSetThreads);
-			NativeLibrary.TryGetExport(handle, "rife_warp_get_stats", out _warpGetStats);
-			NativeLibrary.TryGetExport(handle, "rife_warp_build_tag", out _warpBuildTag);
-			NativeLibrary.TryGetExport(handle, "rife_warp_reset_stats", out _warpReset);
+			throw new InvalidOperationException("librifewarp.so 缺 rife_warp_register:补帧模型加载不了");
 		}
 		try
 		{
@@ -340,7 +396,7 @@ public sealed class NcnnNet : IDisposable
 		}
 	}
 
-	private float[] ReadMat(nint mat, out int ow, out int oh, out int oc)
+	private float[] ReadMat(nint mat, out int ow, out int oh, out int oc, float[]? reuse = null, VideoTileBuffer? tileBuffer = null)
 	{
 		ow = (oh = (oc = 0));
 		nint dst = IntPtr.Zero;
@@ -374,10 +430,11 @@ public sealed class NcnnNet : IDisposable
 			int num5 = checked(ow * oh);
 			if (ow <= 0 || oh <= 0 || oc <= 0 || num3 < (ulong)num5)
 				throw new InvalidOperationException("ncnn 输出尺寸或通道步长异常");
-			float[] array = new float[checked(num5 * oc)];
+			int length = checked(num5 * oc);
+			float[] array = tileBuffer?.Acquire(length) ?? (reuse?.Length == length ? reuse : new float[length]);
 			if (num3 == (ulong)num5)
 			{
-				Marshal.Copy(num4, array, 0, array.Length);
+				Marshal.Copy(num4, array, 0, length);
 			}
 			else
 			{
@@ -397,18 +454,19 @@ public sealed class NcnnNet : IDisposable
 		}
 	}
 
-	public float[] RunMulti(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC)
+	public float[] RunMulti(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC, float[]? reuse = null)
 	{
 		lock (_runLock)
 		{
 			int width = 0, height = 0, channels = 0;
-			var output = InferenceThread.Invoke(() => RunMultiCore(names, data, w, h, c, out width, out height, out channels));
+			var output = JobMetrics.Infer(VulkanActive ? "RIFE Vulkan" : "RIFE CPU", w[0], h[0],
+				() => InferenceThread.Invoke(() => RunMultiCore(names, data, w, h, c, out width, out height, out channels, reuse)));
 			(outW, outH, outC) = (width, height, channels);
 			return output;
 		}
 	}
 
-	private float[] RunMultiCore(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC)
+	private float[] RunMultiCore(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC, float[]? reuse = null)
 	{
 		outW = (outH = (outC = 0));
 		nint net = _net;
@@ -448,7 +506,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				throw new InvalidOperationException($"ncnn_extractor_extract 失败({num3})");
 			}
-			return ReadMat(mat, out outW, out outH, out outC);
+			return ReadMat(mat, out outW, out outH, out outC, reuse);
 		}
 		finally
 		{

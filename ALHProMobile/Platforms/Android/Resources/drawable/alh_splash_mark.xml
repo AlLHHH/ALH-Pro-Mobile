@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- AP 字标围绕画布中心缩放，固定黑底白字，外部窗口底色跟随主题。 -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="288dp" android:height="288dp"
+    android:viewportWidth="384" android:viewportHeight="384">
+    <!-- Match the centered 76dp Flutter mark on the system's 288dp canvas. -->
+    <group android:translateX="128" android:translateY="128"
+        android:pivotX="64" android:pivotY="64"
+        android:scaleX="0.79166667" android:scaleY="0.79166667">
+        <path android:fillColor="#000000"
+            android:pathData="M30,0 H98 Q128,0 128,30 V98 Q128,128 98,128 H30 Q0,128 0,98 V30 Q0,0 30,0 Z" />
+        <group android:translateY="2">
+            <path android:fillColor="#FFFFFF" android:fillType="evenOdd"
+            android:pathData="M24 87 L40.5 41 H50.5 L67 87 H56.5 L53.5 78 H37.5 L34.5 87 Z M40.4 69.5 H50.6 L45.5 54 Z M72 87 V41 H88 C98 41 104 47 104 56 C104 65 98 71 88 71 H82 V87 Z M82 62 H88 C92 62 94 60 94 56 C94 52 92 50 88 50 H82 Z" />
+        </group>
+    </group>
+</vector>

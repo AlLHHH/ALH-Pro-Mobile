@@ -22,6 +22,9 @@ internal static class NcnnNative
 	internal static extern void ncnn_option_set_num_threads(nint opt, int num_threads);
 
 	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
+	internal static extern void ncnn_option_set_use_local_pool_allocator(nint opt, int enable);
+
+	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]
 	internal static extern void ncnn_option_set_use_fp16_packed(nint opt, int enable);
 
 	[DllImport("ncnn", CallingConvention = CallingConvention.Cdecl)]

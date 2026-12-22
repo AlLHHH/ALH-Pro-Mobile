@@ -15,25 +15,47 @@ public static class GallerySaver
 {
 	public readonly record struct SaveResult(string Path, bool InGallery);
 
-	public static Task<SaveResult> SaveImageAsync(string srcPath, string displayName)
+	public static async Task<SaveResult> SaveImageAsync(string path, string name)
 	{
-		return SaveAsync(srcPath, displayName, video: false);
+		await PrepareAsync();
+		return await Task.Run(() => SaveAndroidAsync(path, name, false, CancellationToken.None));
 	}
 
-	public static Task<SaveResult> SaveVideoAsync(string srcPath, string displayName)
+	public static async Task PrepareAsync()
 	{
-		return SaveAsync(srcPath, displayName, video: true);
+		if (!OperatingSystem.IsAndroidVersionAtLeast(29)) await TryRequestStoragePermission();
 	}
 
-	private static async Task<SaveResult> SaveAsync(string srcPath, string displayName, bool video)
+	internal static async Task<string> SaveBatchAsync(List<string> results, bool video, CancellationToken ct)
 	{
-		if (OperatingSystem.IsAndroidVersionAtLeast(29))
-			return await Task.Run(() => SaveAndroidAsync(srcPath, displayName, video));
-		return await SaveAndroidAsync(srcPath, displayName, video);
+		int outside = 0;
+		string dir = "";
+		string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
+		for (int j = 0; j < results.Count; j++)
+		{
+			ct.ThrowIfCancellationRequested();
+			string status = $"正在保存 {j + 1}/{results.Count} 到相册";
+			JobMetrics.Stage(status);
+			JobHost.Report(99, status);
+			string name = $"ALHPro_{ts}_{j+1:00}" + Path.GetExtension(results[j]);
+			var result = await SaveAndroidAsync(results[j], name, video, ct).ConfigureAwait(false);
+			if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
+		}
+		return outside == 0 ? "已保存到手机相册" : $"其中 {outside} 个已保存至应用目录\n{dir}";
 	}
 
-	private static async Task<SaveResult> SaveAndroidAsync(string srcPath, string displayName, bool video)
+	private static async Task CopyFileAsync(string src, string path, CancellationToken ct)
 	{
+		ct.ThrowIfCancellationRequested();
+		using var input = System.IO.File.OpenRead(src);
+		var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
+		try { using (output) await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved).ConfigureAwait(false); }
+		catch { try { System.IO.File.Delete(path); } catch { } throw; }
+	}
+
+	private static async Task<SaveResult> SaveAndroidAsync(string srcPath, string displayName, bool video, CancellationToken ct)
+	{
+		ct.ThrowIfCancellationRequested();
 		Context context = Android.App.Application.Context;
 		if (OperatingSystem.IsAndroidVersionAtLeast(29))
 		{
@@ -54,7 +76,7 @@ public static class GallerySaver
 				{
 					using FileStream input = System.IO.File.OpenRead(srcPath);
 					using Stream output = context.ContentResolver.OpenOutputStream(uri2) ?? throw new InvalidOperationException("无法打开输出流");
-					await input.CopyToAsync(output);
+					await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved).ConfigureAwait(false);
 				}
 				catch
 				{
@@ -69,6 +91,7 @@ public static class GallerySaver
 				}
 				try
 				{
+					ct.ThrowIfCancellationRequested();
 					using ContentValues contentValues2 = new ContentValues();
 					contentValues2.Put("is_pending", 0);
 					if (context.ContentResolver.Update(uri2, contentValues2, null, null) != 1)
@@ -81,7 +104,7 @@ public static class GallerySaver
 				}
 				return new SaveResult(uri2.ToString(), InGallery: true);
 			}
-			catch (Exception ex2)
+			catch (Exception ex2) when (ex2 is not System.OperationCanceledException && !ct.IsCancellationRequested)
 			{
 				AppDebug.Log("⚠ MediaStore 保存失败,退回应用私有目录: " + ex2.GetType().Name + ": " + ex2.Message.Split('\n')[0]);
 			}
@@ -90,19 +113,19 @@ public static class GallerySaver
 		{
 			Java.IO.File externalStoragePublicDirectory = Android.OS.Environment.GetExternalStoragePublicDirectory(video ? Android.OS.Environment.DirectoryMovies : Android.OS.Environment.DirectoryPictures);
 			Java.IO.File sub = new Java.IO.File(externalStoragePublicDirectory, "ALH Pro");
-			bool flag = await TryRequestStoragePermission();
+			bool flag = await Permissions.CheckStatusAsync<Permissions.StorageWrite>() == PermissionStatus.Granted;
 			if (flag && (sub.Exists() || sub.Mkdirs()))
 			{
 				Java.IO.File file = new Java.IO.File(sub, UniqueName(sub, displayName));
 				try
 				{
-					await Task.Run(() => System.IO.File.Copy(srcPath, file.AbsolutePath, overwrite: false));
+					await CopyFileAsync(srcPath, file.AbsolutePath, ct).ConfigureAwait(false);
 					Intent intent = new Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");
 					intent.SetData(Android.Net.Uri.FromFile(file));
 					context.SendBroadcast(intent);
 					return new SaveResult(file.AbsolutePath, InGallery: true);
 				}
-				catch (Exception ex3)
+				catch (Exception ex3) when (ex3 is not System.OperationCanceledException && !ct.IsCancellationRequested)
 				{
 					AppDebug.Log("⚠ 写公共相册目录失败,退回应用私有目录: " + ex3.GetType().Name + ": " + ex3.Message.Split('\n')[0]);
 				}
@@ -118,7 +141,7 @@ public static class GallerySaver
 			file2.Mkdirs();
 		}
 		Java.IO.File file3 = new Java.IO.File(file2, UniqueName(file2, displayName));
-		await Task.Run(() => System.IO.File.Copy(srcPath, file3.AbsolutePath, overwrite: false));
+		await CopyFileAsync(srcPath, file3.AbsolutePath, ct).ConfigureAwait(false);
 		return new SaveResult(file3.AbsolutePath, InGallery: false);
 	}
 

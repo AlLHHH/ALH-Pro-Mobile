@@ -42,7 +42,32 @@ public sealed class VideoJobSpec
 	/// <summary>留空时由队列在缓存目录生成 vidout_ 前缀的临时输出。</summary>
 	public string OutputPath { get; set; } = "";
 
-	public bool HighQuality { get; set; }
+	private int _exportQuality = VideoExportQuality.Default;
+	private bool _exportQualitySet;
+	private bool _highQuality;
+	private bool _highQualitySet;
+
+	/// <summary>导出质量:0 低 / 1 中 / 2 高 / 3 极高;默认高。旧存档只有 HighQuality 时自动换算。</summary>
+	public int ExportQuality
+	{
+		get => VideoExportQuality.Resolve(_exportQuality, _exportQualitySet, _highQuality, _highQualitySet);
+		set
+		{
+			_exportQuality = value;
+			_exportQualitySet = true;
+		}
+	}
+
+	/// <summary>旧版两档开关(仅兼容旧存档/非 Flutter 调用):true = 高,false = 中(旧标准)。</summary>
+	public bool HighQuality
+	{
+		get => VideoExportQuality.IsHigh(ExportQuality);
+		set
+		{
+			_highQuality = value;
+			_highQualitySet = true;
+		}
+	}
 
 	/// <summary>0=关 1=自动 2=始终按真实时间轴。</summary>
 	public int VfrMode { get; set; } = 1;
@@ -93,6 +118,8 @@ public sealed class VideoJobSpec
 	public int AlhTier { get; set; } = -1;
 	public int RifeModel { get; set; } = -1;
 	public int RifeQuality { get; set; } = -1;
+	/// <summary>-1=沿用设置里的「半分辨率光流加速」;0=关;1=开(仅 RIFE 4.13-lite 均衡生效)。</summary>
+	public int RifeHalfResFlow { get; set; } = -1;
 
 	public bool SceneCutEnabled { get; set; } = true;
 
@@ -101,6 +128,11 @@ public sealed class VideoJobSpec
 	// ---- 超分作业参数(补帧作业忽略) ----
 
 	public double UpscaleScale { get; set; } = 2.0;
+
+	// Existing jobs without this field retain pure model output.
+	public int SourceMix { get; set; }
+
+	internal VideoUpscalePlan? UpscalePlan { get; set; }
 
 	/// <summary>-1=沿用设置里的「视频模型」;0/1 对应 UpscaleService.ModelList 前两项。</summary>
 	public int UpscaleModel { get; set; } = -1;
@@ -153,6 +185,10 @@ public sealed class VideoJobSpec
 		SchemaVersion = CurrentSchemaVersion;
 		InputPath ??= "";
 		OutputPath ??= "";
+		_exportQuality = ExportQuality;
+		_exportQualitySet = true;
+		_highQuality = VideoExportQuality.IsHigh(_exportQuality);
+		_highQualitySet = true;
 		InterpFactor = Math.Clamp(InterpFactor, 2, 4);
 		VfrMode = Math.Clamp(VfrMode, 0, 2);
 		DedupLevel = Math.Clamp(DedupLevel, 0, 2);
@@ -168,9 +204,11 @@ public sealed class VideoJobSpec
 		DedupSceneThr = ClampDouble(DedupSceneThr, 0.001, 0.5, 0.01);
 		InterpEngine = Math.Clamp(InterpEngine, -1, 1);
 		AlhTier = Math.Clamp(AlhTier, -1, 2);
+		RifeHalfResFlow = Math.Clamp(RifeHalfResFlow, -1, 1);
 		SceneCut = Math.Clamp(SceneCut, 0, 100);
 		UpscaleScale = ClampDouble(UpscaleScale, 1.0, 4.0, 2.0);
 		UpscaleModel = Math.Clamp(UpscaleModel, -1, 1);
+		SourceMix = Math.Clamp(SourceMix, 0, 75);
 		Denoise = Math.Clamp(Denoise, 0, 3);
 		Sharpen = Math.Clamp(Sharpen, 0, 100);
 		Clarity = Math.Clamp(Clarity, 0, 100);
@@ -224,7 +262,7 @@ public sealed class VideoJobSpec
 	public VideoService.VideoOptions ToVideoOptions()
 	{
 		VideoService.VideoOptions videoOptions = new VideoService.VideoOptions();
-		videoOptions.HighQuality = HighQuality;
+		videoOptions.ExportQuality = ExportQuality;
 		videoOptions.VfrMode = VfrMode;
 		if (Kind == VideoJobKind.Interpolate)
 		{
@@ -237,6 +275,7 @@ public sealed class VideoJobSpec
 			videoOptions.AlhTier = AlhTier;
 			videoOptions.RifeModel = Math.Clamp(RifeModel, -1, 1);
 			videoOptions.RifeQuality = Math.Clamp(RifeQuality, -1, 1);
+			videoOptions.RifeHalfResFlow = Math.Clamp(RifeHalfResFlow, -1, 1);
 			videoOptions.SceneCutEnabled = SceneCutEnabled;
 			videoOptions.SceneCut = SceneCut;
 			videoOptions.Dedup = Dedup;
@@ -264,6 +303,8 @@ public sealed class VideoJobSpec
 		}
 		videoOptions.Upscale = true;
 		videoOptions.UpscaleScale = UpscaleScale;
+		videoOptions.SourceMix = SourceMix;
+		videoOptions.UpscalePlan = UpscalePlan;
 		videoOptions.UpscaleModel = UpscaleModel;
 		videoOptions.Interpolate = false;
 		videoOptions.InterpFactor = 2;
@@ -308,11 +349,11 @@ public sealed class VideoJobSpec
 			{
 				engine = "引擎参数未知";
 			}
-			return $"输入 {Path.GetFileName(InputPath)} · {InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · {(HighQuality ? "高质量" : "标准")} · {engine} · 输出保持源分辨率与源时间轴";
+			return $"输入 {Path.GetFileName(InputPath)} · {InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · {engine} · 输出保持源分辨率与源时间轴";
 		}
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.ModelList[Math.Clamp(modelIndex, 0, UpscaleService.ModelList.Length - 1)].Label;
-		return $"输入 {Path.GetFileName(InputPath)} · {UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · {(HighQuality ? "高质量" : "标准")} · 输出保持源帧率与源时间轴";
+		return $"输入 {Path.GetFileName(InputPath)} · {UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 原片混合 {SourceMix}% · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
 	}
 
 	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>

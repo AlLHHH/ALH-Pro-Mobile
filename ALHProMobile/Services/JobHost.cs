@@ -15,7 +15,7 @@ public static class JobHost
 	{
 		private readonly string _name;
 
-		private bool _done;
+		private int _done;
 
 		public Scope(string name)
 		{
@@ -24,11 +24,10 @@ public static class JobHost
 
 		public void Dispose()
 		{
-			if (_done)
+			if (Interlocked.Exchange(ref _done, 1) != 0)
 			{
 				return;
 			}
-			_done = true;
 			bool flag;
 			long session = 0L;
 			lock (_gate)
@@ -45,7 +44,15 @@ public static class JobHost
 					session = _session;
 					_session = 0L;
 					_stop = null;
+					_ready?.TrySetResult("已结束");
+					_ready = null;
+					_pending?.Dispose();
+					_pending = null;
+					Interlocked.Exchange(ref _stopping, 0);
 					_title = "";
+					StopHeartbeat();
+					Pct = 0;
+					Msg = "";
 					try
 					{
 						JobForegroundService.StopForSession(session);
@@ -54,16 +61,13 @@ public static class JobHost
 					{
 						AppDebug.Log("前台服务停止失败: " + ex.Message);
 					}
+					JobPause.Reset();
 				}
 			}
 			AppDebug.LogD($"[前台服务] 任务「{_name}」结束登记(剩余 {_depth} 个)");
 			if (flag)
 			{
 				AppDebug.LogD("[保活·收尾] " + KeepAliveText);
-				JobPause.Reset();
-				StopHeartbeat();
-				Pct = 0;
-				Msg = "";
 			}
 			RaiseChanged();
 		}
@@ -80,13 +84,11 @@ public static class JobHost
 
 	public static string EtaText = "";
 
+	private static string _unitStage = "";
+
 	private static int _unitCur = -1;
 
 	private static int _unitMax = -1;
-
-	private static long _barMille = -1L;
-
-	private static int _lastPct = -1;
 
 	private static DateTime _etaAt = DateTime.MinValue;
 
@@ -94,7 +96,69 @@ public static class JobHost
 
 	private static long _beatSeen;
 
-	private static DateTime _lastNotify = DateTime.MinValue;
+	private static long _lastNotify;
+	private static bool _dirty;
+	private static Timer? _pending;
+	private static TaskCompletionSource<string?>? _ready;
+	private static long _sleepBase;
+	private static long _stopping;
+
+	internal static bool Stopping => Interlocked.Read(ref _stopping) != 0;
+	internal static async Task RequireForegroundAsync(CancellationToken ct)
+	{
+		Task<string?> ready;
+		lock (_gate) ready = _ready?.Task ?? throw new InvalidOperationException("任务已结束");
+		string? error;
+		try { error = await ready.WaitAsync(TimeSpan.FromSeconds(8), ct).ConfigureAwait(false); }
+		catch (TimeoutException) { error = "未收到前台服务回执"; }
+		if (error != null || !JobForegroundService.InForegroundState)
+			throw new InvalidOperationException("无法启用后台保护，请回前台重试 " + error);
+	}
+
+	internal static void Acknowledge(long session, string? error)
+	{
+		lock (_gate)
+		{
+			if (_session != session || session == 0) return;
+			LastStartError = error;
+			_ready?.TrySetResult(error);
+			if (error == null && Reports > 0) ScheduleLocked(session);
+		}
+	}
+
+	private static void ScheduleLocked(long owner)
+	{
+		if (owner == 0 || owner != _session || !JobForegroundService.InForegroundState) return;
+		_dirty = true;
+		long due = Math.Max(0, _lastNotify + 1000 - Environment.TickCount64);
+		_pending ??= new Timer(_ => Flush(owner), null, Timeout.Infinite, Timeout.Infinite);
+		_pending.Change(due, Timeout.Infinite);
+	}
+
+	internal static void NotifyControlChange(bool stopping = false)
+	{
+		lock (_gate)
+		{
+			if (_session == 0 || _depth == 0) return;
+			if (stopping) Interlocked.Exchange(ref _stopping, _session);
+			ScheduleLocked(_session);
+		}
+	}
+
+	private static void Flush(long owner)
+	{
+		string text;
+		lock (_gate)
+		{
+			if (owner != _session || _depth == 0 || !_dirty || !JobForegroundService.InForegroundState) return;
+			long now = Environment.TickCount64;
+			if (now - _lastNotify < 1000) { ScheduleLocked(owner); return; }
+			_dirty = false;
+			_lastNotify = now;
+			text = CompactNotification.Format(_title, _unitStage, _unitCur, _unitMax, Pct, JobPause.Paused, Stopping);
+		}
+		JobForegroundService.Update(text, owner);
+	}
 
 	private static long _rearmAt;
 
@@ -156,12 +220,14 @@ public static class JobHost
 		_etaAt = DateTime.Now;
 	}
 
-	public static void PushUnit(long cur, long max)
+	public static void PushUnit(long cur, long max, string stage = "")
 	{
-		if (max > 0)
+		lock (_gate)
 		{
-			_unitCur = (int)((cur >= 0) ? Math.Min(cur, 2147483647L) : 0);
-			_unitMax = (int)Math.Min(max, 2147483647L);
+			_unitStage = stage;
+			_unitMax = max > 0 ? (int)Math.Min(max, int.MaxValue) : -1;
+			_unitCur = max > 0 ? (int)Math.Clamp(cur, 0L, _unitMax) : -1;
+			ScheduleLocked(_session);
 		}
 	}
 
@@ -178,13 +244,43 @@ public static class JobHost
 	}
 
 	private static Action? _stop;
+	private static long _timedOutSession;
+
+	internal static void StopOnTimeout(long session)
+	{
+		lock (_gate)
+		{
+			if (session == 0 || session != _session || session == _timedOutSession) return;
+			_timedOutSession = session;
+		}
+		AppDebug.Log("⚠ 系统前台服务时限已到，正在停止处理");
+		StopFromNotification(session);
+	}
 
 	internal static void StopFromNotification(long session)
 	{
 		Action? stop;
-		lock (_gate) stop = session != 0 && session == _session ? _stop : null;
+		lock (_gate)
+		{
+			if (session == 0 || session != _session || _stopping == session) return;
+			Interlocked.Exchange(ref _stopping, session);
+			stop = _stop;
+			ScheduleLocked(session);
+		}
+		// The callback only signals cancellation. History writes and CTS callbacks run off the service thread.
 		try { stop?.Invoke(); }
 		catch (Exception ex) { AppDebug.LogD("停止请求已过期 " + ex.Message); }
+	}
+
+	// MediaBatch owns the service until its final gallery write. A standalone
+	// queue operation still gets its own cancellable scope.
+	internal static IDisposable? BeginQueueItem(string title, Action stop)
+	{
+		lock (_gate)
+		{
+			if (_depth != 0) return null;
+			return Begin(title, stop);
+		}
 	}
 
 	public static IDisposable Begin(string title, Action? stop = null)
@@ -197,6 +293,12 @@ public static class JobHost
 			{
 				_session = JobForegroundService.NextSessionId();
 				_stop = stop;
+				_ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
+				_dirty = false;
+				_lastNotify = Environment.TickCount64 - 1000;
+				JobMetrics.Reset(title);
+				JobMetrics.StageChanged = () => { lock (_gate) ScheduleLocked(_session); };
+				_sleepBase = SystemClock.ElapsedRealtime() - SystemClock.UptimeMillis();
 				// 新会话给重拉冷却一个起点，避免服务尚在 onStartCommand 履约的毫秒窗口内被 Report 重复重拉。
 				_rearmAt = Environment.TickCount64;
 			}
@@ -206,10 +308,9 @@ public static class JobHost
 			Pct = 0;
 			EtaText = "";
 			_etaAt = DateTime.MinValue;
+			_unitStage = "";
 			_unitCur = -1;
 			_unitMax = -1;
-			_barMille = -1L;
-			_lastPct = -1;
 			if (flag)
 			{
 				Reports = 0;
@@ -235,20 +336,42 @@ public static class JobHost
 			{
 				return;
 			}
+			long owner = _session;
 			_beat = new Timer(delegate
 			{
 				try
 				{
+					lock (_gate)
+					{
+						if (owner != _session || _depth == 0) return;
+						if (!JobForegroundService.InForegroundState) RearmService();
+						else ScheduleLocked(owner);
+						if (JobForegroundService.InForegroundState && !JobPause.Paused && !JobForegroundService.WakeLockHeld)
+							JobForegroundService.ResumeWakeLock();
+
+					}
 					long num = Reports;
 					long value = num - _beatSeen;
 					_beatSeen = num;
-					AppDebug.LogD($"[保活] {KeepAliveText} · 本段 +{value} 次");
+					long elapsed = SystemClock.ElapsedRealtime(), uptime = SystemClock.UptimeMillis();
+					AppDebug.LogD($"[保活] {KeepAliveText} · 本段 +{value} 次 · {MemorySample()} session={owner} elapsedRealtime={elapsed} uptimeMillis={uptime} sleepMs={elapsed-uptime-_sleepBase} {JobMetrics.Snapshot(true)}");
 				}
 				catch
 				{
 				}
 			}, null, TimeSpan.FromSeconds(15.0), TimeSpan.FromSeconds(15.0));
 		}
+	}
+
+	private static string MemorySample()
+	{
+		try
+		{
+			foreach (string line in System.IO.File.ReadLines("/proc/self/status"))
+				if (line.StartsWith("VmRSS:", StringComparison.Ordinal)) return line.Trim();
+		}
+		catch { }
+		return "RSS 未知";
 	}
 
 	private static void StopHeartbeat()
@@ -262,62 +385,24 @@ public static class JobHost
 
 	public static void Report(int pct, string msg)
 	{
-		if (_depth <= 0)
+		lock (_gate)
 		{
-			return;
-		}
-		Pct = Math.Clamp(pct, 0, 100);
-		if (!string.IsNullOrEmpty(msg))
-		{
-			Msg = msg;
+			if (_depth <= 0) return;
+			Pct = Math.Clamp(pct, 0, 100);
+			if (!string.IsNullOrEmpty(msg)) Msg = msg;
+			Reports++;
+			LastReportAt = DateTime.Now;
+			if (!JobForegroundService.InForegroundState) RearmService();
+			ScheduleLocked(_session);
 		}
 		RaiseChanged();
-		Reports++;
-		LastReportAt = DateTime.Now;
-		if (!JobForegroundService.InForegroundState)
-		{
-			RearmService();
-		}
-		int num = Volatile.Read(in _unitCur);
-		int num2 = Volatile.Read(in _unitMax);
-		long num3 = (long)Pct * 1000L + ((num2 > 0) ? Math.Clamp((long)num * 1000L / num2, 0L, 999L) : 0);
-		if (Pct >= 100)
-		{
-			num3 = 100000L;
-		}
-		if (_lastPct >= 0 && Pct < _lastPct - 50)
-		{
-			_barMille = -1L;
-		}
-		_lastPct = Pct;
-		if (num3 < _barMille)
-		{
-			num3 = _barMille;
-		}
-		else
-		{
-			_barMille = num3;
-		}
-		DateTime utcNow = DateTime.UtcNow;
-		if (Pct < 100 && (utcNow - _lastNotify).TotalMilliseconds < 1000.0)
-		{
-			return;
-		}
-		_lastNotify = utcNow;
-		try
-		{
-			JobForegroundService.Update(StateText, Pct, num3, 100000L);
-		}
-		catch
-		{
-		}
 	}
 
 	private static void RearmService()
 	{
 		lock (_gate)
 		{
-			if (_depth <= 0 || _session == 0L)
+			if (_depth <= 0 || _session == 0L || _session == _timedOutSession || Stopping)
 			{
 				return;
 			}
@@ -358,7 +443,7 @@ public static class JobHost
 			bool num = permissionStatus == PermissionStatus.Granted;
 			if (!num)
 			{
-				AppDebug.Log("⚠ 通知权限未授予:前台服务通知不会显示,退到后台更容易被系统冻结");
+				AppDebug.Log("⚠ 通知权限未授予，通知栏可能看不到处理进度和停止操作");
 			}
 			return num;
 		}
@@ -417,6 +502,7 @@ public static class JobHost
 		catch (Exception ex)
 		{
 			LastStartError = ex.GetType().Name + ": " + ex.Message.Split('\n')[0];
+			_ready?.TrySetResult(LastStartError);
 			AppDebug.Log("⚠ 前台服务启动失败(后台可能被系统限速/挂起,建议保持应用在前台): " + ex.GetType().Name + ": " + ex.Message.Split('\n')[0]);
 		}
 	}

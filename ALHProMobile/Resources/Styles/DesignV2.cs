@@ -1,6 +1,7 @@
 using System;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using ALHProMobile.Controls;
 using Microsoft.Maui;
 using Microsoft.Maui.Controls;
 using Microsoft.Maui.Controls.Shapes;
@@ -8,64 +9,67 @@ using Microsoft.Maui.Graphics;
 
 namespace ALHProMobile.Resources.Styles;
 
-/// <summary>
-/// Design Tokens V2 —— 全站唯一真源（暗色单主题）。
-///
-/// 落地方式：
-///   App.InitializeComponent() 里按 Colors → Styles → DesignV2 的顺序合并字典，
-///   DesignV2 最后合并，语义色以本文件为准（同名 key 后加优先）。
-///
-/// 公开内容分三类，Wave 2 页面可直接引用：
-///   1. 颜色：静态只读 <see cref="Color"/> 字段（C# 用）+ 同名 ResourceDictionary key（XAML/StaticResource 用）；
-///   2. 尺寸常量：字阶、圆角、间距、控件高度（const，编译期内联，零开销）；
-///   3. 样式工厂 + 动效辅助：CreateXxxStyle() / AttachPressFeedback() / AnimatePageEnter() / MakeHairline()。
-///
-/// 约束：本文件不依赖任何其它 ResourceDictionary 在构造期提供 key，
-///       因此可以被 App 在任意顺序合并（但保持“最后合并”才能覆盖旧色值）。
-/// </summary>
+/// <summary>页面尺寸、交互动效与浅深主题共用的样式资源。</summary>
 public class DesignV2 : ResourceDictionary
 {
-	// ───────────────────────── 颜色 Token（hex） ─────────────────────────
-	public const string AppBgHex = "#0E0F11";
-	public const string Surface1Hex = "#17181B";
-	public const string Surface2Hex = "#202226";
-	public const string Surface3Hex = "#2A2D32";
-	public const string HairlineHex = "#26292E";
+	// ───────────────────────── 暗色基线常量（兼容测试与默认底栏回退） ─────────────────────────
+	public const string AppBgHex = "#000000";
+	public const string Surface1Hex = "#161616";
+	public const string Surface2Hex = "#232323";
+	public const string Surface3Hex = "#303030";
+	public const string HairlineHex = "#303030";
 	/// <summary>胶囊/输入框的柔和描边：与 Hairline 同色，供 PillGroup/SelectRow 复用。</summary>
-	public const string HairlineSoftHex = "#26292E";
-	public const string PrimaryHex = "#4C8DFF";
-	public const string PrimaryPressedHex = "#3A73DA";
-	public const string PrimarySoftHex = "#244C8DFF";
-	public const string TextPrimaryHex = "#F2F3F5";
-	public const string TextSecondaryHex = "#A8ADB5";
-	public const string TextTertiaryHex = "#8A9099";
-	/// <summary>禁用态文字：比旧兜底 #606670 提亮，Surface1/2 上均 ≥ 3.5:1。</summary>
-	public const string TextDisabledHex = "#6E7783";
-	/// <summary>方向箭头等四阶弱提示：比旧兜底 #68707A 提亮，Surface2 上 ≥ 4:1。</summary>
-	public const string TextQuaternaryHex = "#7A838F";
-	/// <summary>危险色：比旧 #E5484D 提亮，保证 DangerSoft 底上的 14.5sp 按钮文字达到 4.5:1。</summary>
-	public const string DangerHex = "#F25A5E";
-	public const string DangerSoftHex = "#29E5484D";
-	public const string SuccessHex = "#3FB950";
-	public const string WarningHex = "#D29922";
+	public const string HairlineSoftHex = "#303030";
+	public const string PrimaryHex = "#FFFFFF";
+	public const string PrimaryPressedHex = "#DDDDDD";
+	public const string PrimarySoftHex = "#24FFFFFF";
+	public const string TextPrimaryHex = "#FFFFFF";
+	public const string TextSecondaryHex = "#BDBDBD";
+	public const string TextTertiaryHex = "#A0A0A0";
+	/// <summary>禁用态文字：保持高辨识度对比度 ≥ 3.5:1。</summary>
+	public const string TextDisabledHex = "#858585";
+	/// <summary>方向箭头等四阶弱提示。</summary>
+	public const string TextQuaternaryHex = "#999999";
+	/// <summary>危险色：保证 DangerSoft 底上的 14.5sp 按钮文字达到 4.5:1。</summary>
+	public const string DangerHex = "#F5F5F5";
+	public const string DangerSoftHex = "#29FFFFFF";
+	public const string SuccessHex = "#EEEEEE";
+	public const string WarningHex = "#DDDDDD";
+	public const string WarningSoftHex = "#22FFFFFF";
 	public const string OverlayMaskHex = "#99000000";
 
-	// ───────────────────────── 颜色 Token（Color 实例） ─────────────────────────
-	/// <summary>页面底：#0E0F11，比旧 #121212 更中性、更沉。</summary>
+	// ───────────────────────── 浅色 色系（Light Theme · 极简克制高级感） ─────────────────────────
+	public const string LightAppBgHex = "#F7F7F7";
+	public const string LightSurface1Hex = "#FFFFFF";
+	public const string LightSurface2Hex = "#F1F1F1";
+	public const string LightSurface3Hex = "#E5E5E5";
+	public const string LightCardStrokeHex = "#EAEAEA";
+	public const string LightHairlineHex = "#EFEFEF";
+	public const string LightHairlineSoftHex = "#E6E6E6";
+	public const string LightPrimaryHex = "#000000";
+	public const string LightPrimaryPressedHex = "#262626";
+	public const string LightPrimarySoftHex = "#17000000";
+	public const string LightTextPrimaryHex = "#000000";
+	public const string LightTextSecondaryHex = "#484848";
+	public const string LightTextTertiaryHex = "#676767";
+	public const string LightTextDisabledHex = "#858585";
+	public const string LightTextQuaternaryHex = "#858585";
+	public const string LightDangerHex = "#111111";
+	public const string LightDangerSoftHex = "#16000000";
+	public const string LightSuccessHex = "#222222";
+	public const string LightWarningHex = "#303030";
+	public const string LightWarningSoftHex = "#16000000";
+	public const string LightOverlayMaskHex = "#66000000";
+
+	// ───────────────────────── 静态只读暗色 Color 实例（保持向后兼容） ─────────────────────────
 	public static readonly Color AppBg = Color.FromArgb(AppBgHex);
-	/// <summary>卡片 / 区块底（取代旧 CardBg）。</summary>
 	public static readonly Color Surface1 = Color.FromArgb(Surface1Hex);
-	/// <summary>卡内二级块、输入框、未选中胶囊。</summary>
 	public static readonly Color Surface2 = Color.FromArgb(Surface2Hex);
-	/// <summary>按压态、滑轨、分隔。</summary>
 	public static readonly Color Surface3 = Color.FromArgb(Surface3Hex);
-	/// <summary>只在必须分层时用的 1px 描边。</summary>
 	public static readonly Color Hairline = Color.FromArgb(HairlineHex);
 	public static readonly Color HairlineSoft = Color.FromArgb(HairlineSoftHex);
-	/// <summary>品牌蓝，仅用于主操作 / 选中 / 进度。</summary>
 	public static readonly Color Primary = Color.FromArgb(PrimaryHex);
 	public static readonly Color PrimaryPressed = Color.FromArgb(PrimaryPressedHex);
-	/// <summary>Primary @ 14%：选中胶囊底、焦点环。</summary>
 	public static readonly Color PrimarySoft = Color.FromArgb(PrimarySoftHex);
 	public static readonly Color TextPrimary = Color.FromArgb(TextPrimaryHex);
 	public static readonly Color TextSecondary = Color.FromArgb(TextSecondaryHex);
@@ -73,39 +77,85 @@ public class DesignV2 : ResourceDictionary
 	public static readonly Color TextDisabled = Color.FromArgb(TextDisabledHex);
 	public static readonly Color TextQuaternary = Color.FromArgb(TextQuaternaryHex);
 	public static readonly Color Danger = Color.FromArgb(DangerHex);
-	/// <summary>Danger @ 16%：危险按钮软底（不再整块纯红）。</summary>
 	public static readonly Color DangerSoft = Color.FromArgb(DangerSoftHex);
 	public static readonly Color Success = Color.FromArgb(SuccessHex);
 	public static readonly Color Warning = Color.FromArgb(WarningHex);
-	/// <summary>弹层遮罩 #000 @ 60%（旧 84.7% 死黑）。</summary>
+	public static readonly Color WarningSoft = Color.FromArgb(WarningSoftHex);
 	public static readonly Color OverlayMask = Color.FromArgb(OverlayMaskHex);
 
+	// ───────────────────────── 浅色静态 Color 实例 ─────────────────────────
+	public static readonly Color LightAppBg = Color.FromArgb(LightAppBgHex);
+	public static readonly Color LightSurface1 = Color.FromArgb(LightSurface1Hex);
+	public static readonly Color LightSurface2 = Color.FromArgb(LightSurface2Hex);
+	public static readonly Color LightSurface3 = Color.FromArgb(LightSurface3Hex);
+	public static readonly Color LightCardStroke = Color.FromArgb(LightCardStrokeHex);
+	public static readonly Color LightHairline = Color.FromArgb(LightHairlineHex);
+	public static readonly Color LightHairlineSoft = Color.FromArgb(LightHairlineSoftHex);
+	public static readonly Color LightPrimary = Color.FromArgb(LightPrimaryHex);
+	public static readonly Color LightPrimaryPressed = Color.FromArgb(LightPrimaryPressedHex);
+	public static readonly Color LightPrimarySoft = Color.FromArgb(LightPrimarySoftHex);
+	public static readonly Color LightTextPrimary = Color.FromArgb(LightTextPrimaryHex);
+	public static readonly Color LightTextSecondary = Color.FromArgb(LightTextSecondaryHex);
+	public static readonly Color LightTextTertiary = Color.FromArgb(LightTextTertiaryHex);
+	public static readonly Color LightTextDisabled = Color.FromArgb(LightTextDisabledHex);
+	public static readonly Color LightTextQuaternary = Color.FromArgb(LightTextQuaternaryHex);
+	public static readonly Color LightDanger = Color.FromArgb(LightDangerHex);
+	public static readonly Color LightDangerSoft = Color.FromArgb(LightDangerSoftHex);
+	public static readonly Color LightSuccess = Color.FromArgb(LightSuccessHex);
+	public static readonly Color LightWarning = Color.FromArgb(LightWarningHex);
+	public static readonly Color LightWarningSoft = Color.FromArgb(LightWarningSoftHex);
+	public static readonly Color LightOverlayMask = Color.FromArgb(LightOverlayMaskHex);
+
+	// ───────────────────────── 当前活跃双主题状态与便捷属性 ─────────────────────────
+	private static bool _isDark = true;
+
+	/// <summary>当前生效是否为深色主题（与系统深浅色实时同步）。</summary>
+	public static bool IsDarkTheme => _isDark;
+
+	/// <summary>主题切换广播（UI 线程触发），供自定义控件、液态玻璃底栏、状态栏刷新。</summary>
+	public static event Action<bool>? ThemeChanged;
+
+	public static Color CurAppBg => _isDark ? AppBg : LightAppBg;
+	public static Color CurSurface1 => _isDark ? Surface1 : LightSurface1;
+	public static Color CurSurface2 => _isDark ? Surface2 : LightSurface2;
+	public static Color CurSurface3 => _isDark ? Surface3 : LightSurface3;
+	public static Color CurCardStroke => _isDark ? Hairline : LightCardStroke;
+	public static Color CurHairline => _isDark ? Color.FromArgb("#292929") : LightHairline;
+	public static Color CurHairlineSoft => _isDark ? HairlineSoft : LightHairlineSoft;
+	public static Color CurPrimary => _isDark ? Primary : LightPrimary;
+	public static Color CurPrimaryPressed => _isDark ? PrimaryPressed : LightPrimaryPressed;
+	public static Color CurPrimarySoft => _isDark ? PrimarySoft : LightPrimarySoft;
+	public static Color CurTextPrimary => _isDark ? TextPrimary : LightTextPrimary;
+	public static Color CurTextSecondary => _isDark ? TextSecondary : LightTextSecondary;
+	public static Color CurTextTertiary => _isDark ? TextTertiary : LightTextTertiary;
+	public static Color CurTextDisabled => _isDark ? TextDisabled : LightTextDisabled;
+	public static Color CurTextQuaternary => _isDark ? TextQuaternary : LightTextQuaternary;
+	public static Color CurDanger => _isDark ? Danger : LightDanger;
+	public static Color CurDangerSoft => _isDark ? DangerSoft : LightDangerSoft;
+	public static Color CurSuccess => _isDark ? Success : LightSuccess;
+	public static Color CurWarning => _isDark ? Warning : LightWarning;
+	public static Color CurWarningSoft => _isDark ? WarningSoft : LightWarningSoft;
+	public static Color CurOverlayMask => _isDark ? OverlayMask : LightOverlayMask;
+	public static Color CurOnPrimary => _isDark ? Colors.Black : Colors.White;
+	public static Color CurPillActiveBg => _isDark ? Color.FromArgb("#434347") : LightSurface1;
+	public static Color CurPillActiveStroke => _isDark ? Color.FromArgb("#56565B") : LightHairlineSoft;
+	public static Color CurBrandIconBorder => _isDark ? Color.FromArgb("#343434") : Color.FromArgb("#DDDDDD");
+	public static Color CurIconBadgeBg => _isDark ? Color.FromArgb("#2B2B2B") : Color.FromArgb("#EFEFEF");
+
 	// ───────────────────────── 字阶（6 级，禁用 10/11sp） ─────────────────────────
-	/// <summary>说明文字 12sp。</summary>
 	public const double FontCaption = 12.0;
-	/// <summary>控件标签 / 滑杆名 13sp。</summary>
 	public const double FontLabel = 13.0;
-	/// <summary>正文、列表主行 14sp。</summary>
 	public const double FontBody = 14.0;
-	/// <summary>次级按钮文字 14.5sp。</summary>
 	public const double FontButtonSm = 14.5;
-	/// <summary>主按钮文字 15.5sp。</summary>
 	public const double FontButton = 15.5;
-	/// <summary>卡片标题、弹层标题 17sp。</summary>
 	public const double FontTitle = 17.0;
-	/// <summary>页面标题 20sp。</summary>
 	public const double FontNav = 20.0;
-	/// <summary>协议页大标题 24sp。</summary>
 	public const double FontDisplay = 24.0;
 
-	// ───────────────────────── 圆角（4 档） ─────────────────────────
-	/// <summary>缩略图、小控件。</summary>
-	public const double RadiusSmall = 8.0;
-	/// <summary>按钮、胶囊容器。</summary>
-	public const double RadiusMedium = 12.0;
-	/// <summary>卡片。</summary>
-	public const double RadiusLarge = 16.0;
-	/// <summary>弹层、底部面板。</summary>
+	// ───────────────────────── 圆角（大圆角体系） ─────────────────────────
+	public const double RadiusSmall = 10.0;
+	public const double RadiusMedium = 14.0;
+	public const double RadiusLarge = 18.0;
 	public const double RadiusSheet = 24.0;
 
 	// ───────────────────────── 间距（4pt 网格） ─────────────────────────
@@ -116,54 +166,407 @@ public class DesignV2 : ResourceDictionary
 	public const double Space24 = 24.0;
 	public const double Space32 = 32.0;
 
-	// ───────────────────────── 控件高度（4 档） ─────────────────────────
-	/// <summary>胶囊 / 分段条 36。</summary>
-	public const double HeightChip = 36.0;
-	/// <summary>次级按钮、弹层按钮 44。</summary>
-	public const double HeightButtonSm = 44.0;
-	/// <summary>主按钮 48。</summary>
-	public const double HeightButton = 48.0;
-	/// <summary>列表行 56。</summary>
-	public const double HeightRow = 56.0;
-	/// <summary>悬浮主操作 52。</summary>
+	/// <summary>底部液态玻璃悬空条下方防遮挡滚动安全余量（56dp 条 + 8dp 底距 + 16dp 内容间距）。</summary>
+	public const double NavHeight = 56;
+	public const double NavBottomGap = 8;
+	public const double FloatingBarBottomPadding = NavHeight + NavBottomGap + Space16;
+	public const double CardInset = 14;
+
+	// ───────────────────────── 控件高度 ─────────────────────────
+	public const double HeightChip = 48.0;
+	public const double HeightButtonSm = 48.0;
+	public const double HeightButton = 52.0;
+	public const double HeightRow = 48.0;
 	public const double HeightFab = 52.0;
+
+	private static DesignV2? _activeInstance;
 
 	public DesignV2()
 	{
-		// 与 __XamlGeneratedCode__/__TypeAE4E2B8286A23EE8.cs（Colors 字典）同名同值。
-		// 本字典最后合并，Wave 3 以后若只改这里，全站立即生效。
-		Add("AppBg", AppBg);
-		Add("Surface1", Surface1);
-		Add("Surface2", Surface2);
-		Add("Surface3", Surface3);
-		Add("Hairline", Hairline);
-		Add("HairlineSoft", HairlineSoft);
-		Add("Primary", Primary);
-		Add("PrimaryPressed", PrimaryPressed);
-		Add("PrimarySoft", PrimarySoft);
-		Add("TextPrimary", TextPrimary);
-		Add("TextSecondary", TextSecondary);
-		Add("TextTertiary", TextTertiary);
-		Add("TextDisabled", TextDisabled);
-		Add("TextQuaternary", TextQuaternary);
-		Add("Danger", Danger);
-		Add("DangerSoft", DangerSoft);
-		Add("Success", Success);
-		Add("Warning", Warning);
-		Add("OverlayMask", OverlayMask);
+		PopulateDictionary(this, isDark: true);
+		_activeInstance = this;
 	}
 
-	// ───────────────────────── 按钮 / 卡片样式工厂 ─────────────────────────
-	// 说明：__XamlGeneratedCode__/__Type99F7817A903C8A76.cs 里的 BtnPrimary / BtnSecondary /
-	//       BtnGhost / BtnDanger / Card / CardInteractive 六个 key 就是调用这些工厂注册的，
-	//       页面也可以直接 new Button { Style = DesignV2.CreatePrimaryButtonStyle() }。
+	private static void PopulateDictionary(ResourceDictionary dict, bool isDark)
+	{
+		Color appBg = isDark ? AppBg : LightAppBg;
+		Color s1 = isDark ? Surface1 : LightSurface1;
+		Color s2 = isDark ? Surface2 : LightSurface2;
+		Color s3 = isDark ? Surface3 : LightSurface3;
+		Color cardStroke = isDark ? Hairline : LightCardStroke;
+		Color hairline = isDark ? Color.FromArgb("#292929") : LightHairline;
+		Color hairlineSoft = isDark ? HairlineSoft : LightHairlineSoft;
+		Color primary = isDark ? Primary : LightPrimary;
+		Color primaryPressed = isDark ? PrimaryPressed : LightPrimaryPressed;
+		Color primarySoft = isDark ? PrimarySoft : LightPrimarySoft;
+		Color tp = isDark ? TextPrimary : LightTextPrimary;
+		Color ts = isDark ? TextSecondary : LightTextSecondary;
+		Color tt = isDark ? TextTertiary : LightTextTertiary;
+		Color td = isDark ? TextDisabled : LightTextDisabled;
+		Color tq = isDark ? TextQuaternary : LightTextQuaternary;
+		Color danger = isDark ? Danger : LightDanger;
+		Color dangerSoft = isDark ? DangerSoft : LightDangerSoft;
+		Color success = isDark ? Success : LightSuccess;
+		Color warning = isDark ? Warning : LightWarning;
+		Color warningSoft = isDark ? WarningSoft : LightWarningSoft;
+		Color mask = isDark ? OverlayMask : LightOverlayMask;
+		Color brandBorder = isDark ? Color.FromArgb("#343434") : Color.FromArgb("#DCDCDC");
 
-	/// <summary>主操作按钮：h48 / r12 / Primary 填充 / 白字 15.5sp Semibold / 按压变色+微缩 / 禁用转 Surface2。</summary>
+		dict["AppBg"] = appBg;
+		dict["Surface1"] = s1;
+		dict["Surface2"] = s2;
+		dict["Surface3"] = s3;
+		dict["CardBg"] = s1;
+		dict["CardBorder"] = cardStroke;
+		dict["CardStroke"] = cardStroke;
+		dict["Hairline"] = isDark ? Hairline : LightHairline;
+		dict["HairlineDivider"] = hairline;
+		dict["HairlineSoft"] = hairlineSoft;
+		dict["Primary"] = primary;
+		dict["OnPrimary"] = isDark ? Colors.Black : Colors.White;
+		dict["PrimaryPressed"] = primaryPressed;
+		dict["PrimarySoft"] = primarySoft;
+		dict["TextPrimary"] = tp;
+		dict["TextSecondary"] = ts;
+		dict["TextTertiary"] = tt;
+		dict["TextDisabled"] = td;
+		dict["TextQuaternary"] = tq;
+		dict["TextBody"] = ts;
+		dict["Danger"] = danger;
+		dict["DangerSoft"] = dangerSoft;
+		dict["Success"] = success;
+		dict["Warning"] = warning;
+		dict["WarningSoft"] = warningSoft;
+		dict["OverlayMask"] = mask;
+		dict["BrandIconBorder"] = brandBorder;
+		dict["IconBadgeBg"] = isDark ? Color.FromArgb("#2B2B2B") : Color.FromArgb("#EFEFEF");
+
+		// Brush 键供 Border.Stroke 动态绑定（MAUI Border.Stroke 类型为 Brush）
+		dict["CardStrokeBrush"] = new SolidColorBrush(cardStroke);
+		dict["HairlineBrush"] = new SolidColorBrush(hairline);
+		dict["HairlineSoftBrush"] = new SolidColorBrush(hairlineSoft);
+		dict["PrimaryBrush"] = new SolidColorBrush(primary);
+		dict["BrandIconBorderBrush"] = new SolidColorBrush(brandBorder);
+		dict["WarningSoftBrush"] = new SolidColorBrush(warningSoft);
+	}
+
+	/// <summary>切换当前浅/深主题并立即推送到全站 DynamicResource 与监听控件。</summary>
+	public static void ApplyTheme(bool isDark)
+	{
+		_isDark = isDark;
+		try
+		{
+			if (_activeInstance != null)
+			{
+				PopulateDictionary(_activeInstance, isDark);
+			}
+			ResourceDictionary? appRes = Application.Current?.Resources;
+			if (appRes != null)
+			{
+				PopulateDictionary(appRes, isDark);
+			}
+		}
+		catch
+		{
+		}
+		try
+		{
+			if (ThemeChanged is { } handlers)
+			{
+				foreach (Action<bool> refresh in handlers.GetInvocationList())
+				{
+					try { refresh(isDark); }
+					catch (Exception ex) { System.Diagnostics.Debug.WriteLine(ex); }
+				}
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	/// <summary>从当前应用主题动态取色。</summary>
+	public static Color Resolve(string key, Color fallback)
+	{
+		try
+		{
+			ResourceDictionary? resources = Application.Current?.Resources;
+			if (resources != null && resources.TryGetValue(key, out object value) && value is Color c)
+			{
+				return c;
+			}
+		}
+		catch
+		{
+		}
+		return fallback;
+	}
+
+	// ───────────────────────── 卡片与按钮动态主题绑定辅助 ─────────────────────────
+
+	public static Border CreateCard(double paddingH = Space16, double paddingV = 14.0)
+	{
+		Border card = new Border
+		{
+			StrokeThickness = 1.0,
+			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(RadiusLarge) },
+			Padding = new Thickness(paddingH, paddingV)
+		};
+		BindCardTheme(card);
+		return card;
+	}
+
+	// ───────────────────────── 附加语义主题键（热切换 100% 同步，绕开 MAUI DynamicResource 局部不刷新问题） ─────────────────────────
+	public static readonly BindableProperty BgThemeKeyProperty = BindableProperty.CreateAttached("BgThemeKey", typeof(string), typeof(DesignV2), null);
+	public static readonly BindableProperty StrokeThemeKeyProperty = BindableProperty.CreateAttached("StrokeThemeKey", typeof(string), typeof(DesignV2), null);
+	public static readonly BindableProperty TextThemeKeyProperty = BindableProperty.CreateAttached("TextThemeKey", typeof(string), typeof(DesignV2), null);
+	public static readonly BindableProperty BorderColorThemeKeyProperty = BindableProperty.CreateAttached("BorderColorThemeKey", typeof(string), typeof(DesignV2), null);
+
+	public static Color ResolveCurrent(string key)
+	{
+		return key switch
+		{
+			"AppBg" => CurAppBg,
+			"Surface1" => CurSurface1,
+			"Surface2" => CurSurface2,
+			"Surface3" => CurSurface3,
+			"CardBg" => CurSurface1,
+			"CardBorder" => CurCardStroke,
+			"CardStroke" => CurCardStroke,
+			"Hairline" => CurCardStroke,
+			"HairlineDivider" => CurHairline,
+			"HairlineSoft" => CurHairlineSoft,
+			"Primary" => CurPrimary,
+			"OnPrimary" => CurOnPrimary,
+			"PrimaryPressed" => CurPrimaryPressed,
+			"PrimarySoft" => CurPrimarySoft,
+			"TextPrimary" => CurTextPrimary,
+			"TextSecondary" => CurTextSecondary,
+			"TextTertiary" => CurTextTertiary,
+			"TextDisabled" => CurTextDisabled,
+			"TextQuaternary" => CurTextQuaternary,
+			"TextBody" => CurTextSecondary,
+			"Danger" => CurDanger,
+			"DangerSoft" => CurDangerSoft,
+			"Success" => CurSuccess,
+			"Warning" => CurWarning,
+			"WarningSoft" => CurWarningSoft,
+			"OverlayMask" => CurOverlayMask,
+			"BrandIconBorder" => CurBrandIconBorder,
+			"IconBadgeBg" => CurIconBadgeBg,
+			_ => CurTextPrimary
+		};
+	}
+
+	public static void BindBg(VisualElement? el, string key)
+	{
+		if (el == null) return;
+		el.SetValue(BgThemeKeyProperty, key);
+		el.BackgroundColor = ResolveCurrent(key);
+		el.SetDynamicResource(VisualElement.BackgroundColorProperty, key);
+	}
+
+	public static void BindText(Label? lbl, string key)
+	{
+		if (lbl == null) return;
+		lbl.SetValue(TextThemeKeyProperty, key);
+		lbl.TextColor = ResolveCurrent(key);
+		lbl.SetDynamicResource(Label.TextColorProperty, key);
+	}
+
+	public static void BindStroke(Border? border, string key)
+	{
+		if (border == null) return;
+		border.SetValue(StrokeThemeKeyProperty, key);
+		border.Stroke = new SolidColorBrush(ResolveCurrent(key));
+	}
+
+	/// <summary>卡外分组小标题：清爽留白，统一所有页面分区层级。</summary>
+	public static Label CreateSectionHeader(string text, double leftMargin = 0.0)
+	{
+		Label lbl = new Label
+		{
+			Text = text,
+			FontSize = FontLabel,
+			FontAttributes = FontAttributes.Bold,
+			Margin = new Thickness(leftMargin, 4.0, 0.0, 0.0)
+		};
+		BindText(lbl, "TextTertiary");
+		return lbl;
+	}
+
+	/// <summary>给任意 Border 绑定 卡片双主题动态外观（纯白/深炭 + 1dp 极淡柔边 + 轻弥散微影）。</summary>
+	public static void BindCardTheme(Border? card, double radius = RadiusLarge)
+	{
+		if (card == null)
+		{
+			return;
+		}
+		card.StrokeThickness = 1.0;
+		card.StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(radius) };
+		BindBg(card, "Surface1");
+		BindStroke(card, "CardStroke");
+		card.Shadow = new Shadow
+		{
+			Brush = new SolidColorBrush(Color.FromArgb("#13000000")),
+			Offset = new Point(0, 2),
+			Radius = 8f,
+			Opacity = _isDark ? 0.0f : 0.28f
+		};
+	}
+
+	/// <summary>给二级内嵌块绑定双主题（Surface2 + 1dp HairlineSoft）。</summary>
+	public static void BindSubBlockTheme(Border? block, double radius = RadiusMedium)
+	{
+		if (block == null)
+		{
+			return;
+		}
+		block.StrokeThickness = 1.0;
+		block.StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(radius) };
+		BindBg(block, "Surface2");
+		BindStroke(block, "HairlineSoft");
+	}
+
+	/// <summary>递归同步页面树内全部已绑定语义键的控件色、描边、BoxView 分隔线与卡片投影（热切浅/深 100% 彻底刷新）。</summary>
+	public static void TrackPage<T>(T page, Action<T>? after = null) where T : Page
+	{
+		var weak = new WeakReference<T>(page);
+		void Refresh(bool dark)
+		{
+			if (!weak.TryGetTarget(out var target)) { ThemeChanged -= Refresh; return; }
+			RefreshCardShadows(target, dark);
+			after?.Invoke(target);
+		}
+		ThemeChanged += Refresh;
+	}
+
+	public static void RefreshCardShadows(IVisualTreeElement? root, bool isDark)
+	{
+		if (root == null)
+		{
+			return;
+		}
+		try
+		{
+			if (root is BindableObject bo)
+			{
+				if (bo.GetValue(BgThemeKeyProperty) is string bgKey && root is VisualElement ve)
+				{
+					ve.BackgroundColor = ResolveCurrent(bgKey);
+				}
+				if (bo.GetValue(StrokeThemeKeyProperty) is string strokeKey && root is Border sb)
+				{
+					sb.Stroke = new SolidColorBrush(ResolveCurrent(strokeKey));
+				}
+				if (bo.GetValue(TextThemeKeyProperty) is string txtKey)
+				{
+					Color c = ResolveCurrent(txtKey);
+					if (root is Label lbl) lbl.TextColor = c;
+					else if (root is Button btn) btn.TextColor = c;
+				}
+				if (bo.GetValue(BorderColorThemeKeyProperty) is string bcKey && root is Button b2)
+				{
+					b2.BorderColor = ResolveCurrent(bcKey);
+				}
+			}
+			if (root is BoxView bv && Math.Abs(bv.HeightRequest - 1.0) < 0.05)
+			{
+				bv.Color = CurHairline;
+			}
+			if (root is Border b && b.Shadow != null)
+			{
+				b.Shadow.Opacity = isDark ? 0.0f : 0.28f;
+			}
+			foreach (IVisualTreeElement child in root.GetVisualChildren())
+			{
+				RefreshCardShadows(child, isDark);
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	private static void SizeAction(Button button, double height)
+	{
+		button.HorizontalOptions = LayoutOptions.Fill;
+		button.MinimumHeightRequest = height;
+		button.HeightRequest = -1;
+		button.Padding = new Thickness(8, 8);
+		button.CornerRadius = (int)(height / 2);
+		button.LineBreakMode = LineBreakMode.WordWrap;
+	}
+
+	/// <summary>将按钮设为双主题自适应的主按钮（Primary + 反色文字 + 弹簧按压）。</summary>
+	public static void ApplyPrimaryButton(Button? btn, double height = HeightButton, double fontSize = FontButton)
+	{
+		if (btn == null) return;
+		btn.Style = CreatePrimaryButtonStyle();
+		SizeAction(btn, height);
+		btn.FontSize = fontSize;
+		btn.FontAttributes = FontAttributes.Bold;
+		btn.BorderWidth = 0.0;
+		btn.SetValue(TextThemeKeyProperty, "OnPrimary");
+		btn.TextColor = CurOnPrimary;
+		BindBg(btn, "Primary");
+		AttachPressFeedback(btn);
+	}
+
+	/// <summary>将按钮设为双主题自适应的次级按钮（Surface2 + 1dp 柔边 + TextPrimary）。</summary>
+	public static void ApplySecondaryButton(Button? btn, double height = HeightButtonSm, double fontSize = FontButtonSm)
+	{
+		if (btn == null) return;
+		btn.Style = CreateSecondaryButtonStyle();
+		SizeAction(btn, height);
+		btn.FontSize = fontSize;
+		btn.BorderWidth = 1.0;
+		BindBg(btn, "Surface2");
+		btn.SetValue(TextThemeKeyProperty, "TextPrimary");
+		btn.TextColor = CurTextPrimary;
+		btn.SetValue(BorderColorThemeKeyProperty, "HairlineSoft");
+		btn.BorderColor = CurHairlineSoft;
+		AttachPressFeedback(btn);
+	}
+
+	/// <summary>将按钮设为双主题自适应的危险软底按钮（DangerSoft + Danger）。</summary>
+	public static void ApplyDangerButton(Button? btn, double height = HeightButtonSm, double fontSize = FontButtonSm)
+	{
+		if (btn == null) return;
+		btn.Style = CreateDangerButtonStyle();
+		SizeAction(btn, height);
+		btn.FontSize = fontSize;
+		btn.FontAttributes = FontAttributes.Bold;
+		btn.BorderWidth = 0.0;
+		BindBg(btn, "DangerSoft");
+		btn.SetValue(TextThemeKeyProperty, "Danger");
+		btn.TextColor = CurDanger;
+		AttachPressFeedback(btn);
+	}
+
+	/// <summary>将按钮设为双主题自适应的幽灵按钮（透明 + 1dp 柔边）。</summary>
+	public static void ApplyGhostButton(Button? btn, double height = HeightButtonSm, double fontSize = FontButtonSm)
+	{
+		if (btn == null) return;
+		btn.Style = CreateGhostButtonStyle();
+		SizeAction(btn, height);
+		btn.FontSize = fontSize;
+		btn.BackgroundColor = Colors.Transparent;
+		btn.BorderWidth = 1.0;
+		btn.SetValue(TextThemeKeyProperty, "TextSecondary");
+		btn.TextColor = CurTextSecondary;
+		btn.SetValue(BorderColorThemeKeyProperty, "HairlineSoft");
+		btn.BorderColor = CurHairlineSoft;
+		AttachPressFeedback(btn);
+	}
+
+	// ───────────────────────── 按钮 / 卡片样式工厂（VisualState 仅用 Opacity/Scale，不锁死单主题色） ─────────────────────────
+
 	public static Style CreatePrimaryButtonStyle()
 	{
 		Style style = new Style(typeof(Button));
-		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = Primary });
-		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = Colors.White });
+		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = CurPrimary });
+		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = CurOnPrimary });
 		style.Setters.Add(new Setter { Property = Button.CornerRadiusProperty, Value = (int)RadiusMedium });
 		style.Setters.Add(new Setter { Property = Button.FontSizeProperty, Value = FontButton });
 		style.Setters.Add(new Setter { Property = VisualElement.HeightRequestProperty, Value = HeightButton });
@@ -172,96 +575,76 @@ public class DesignV2 : ResourceDictionary
 		return style;
 	}
 
-	/// <summary>
-	/// 主按钮的 CommonStates（Normal / Pressed：PrimaryPressed + scale 0.97 / Disabled：Surface2 + TextTertiary）。
-	/// 返回可直接塞进 <c>Style.Setters</c> 的 Setter；CardBtn 就靠它补上按压态（旧样式没有 Pressed）。
-	/// </summary>
 	public static Setter CreatePrimaryButtonStates()
 	{
-		return ButtonStates(Primary, Colors.White, PrimaryPressed, Colors.White, Surface2, TextTertiary, pressScale: true);
+		return OpacityButtonStates(pressScale: true);
 	}
 
-	/// <summary>次级按钮：h44 / r12 / Surface2 填充 / 1px Hairline / TextPrimary 14.5sp。</summary>
 	public static Style CreateSecondaryButtonStyle()
 	{
 		Style style = new Style(typeof(Button));
-		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = Surface2 });
-		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = TextPrimary });
-		style.Setters.Add(new Setter { Property = Button.BorderColorProperty, Value = Hairline });
+		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = CurSurface2 });
+		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = CurTextPrimary });
+		style.Setters.Add(new Setter { Property = Button.BorderColorProperty, Value = CurHairlineSoft });
 		style.Setters.Add(new Setter { Property = Button.BorderWidthProperty, Value = 1.0 });
 		style.Setters.Add(new Setter { Property = Button.CornerRadiusProperty, Value = (int)RadiusMedium });
 		style.Setters.Add(new Setter { Property = Button.FontSizeProperty, Value = FontButtonSm });
 		style.Setters.Add(new Setter { Property = VisualElement.HeightRequestProperty, Value = HeightButtonSm });
-		style.Setters.Add(ButtonStates(Surface2, TextPrimary, Surface3, TextPrimary, Surface2, TextTertiary, pressScale: false));
+		style.Setters.Add(OpacityButtonStates(pressScale: false));
 		return style;
 	}
 
-	/// <summary>幽灵按钮：h44 / r12 / 透明 / 1px Hairline / TextSecondary 14.5sp。</summary>
 	public static Style CreateGhostButtonStyle()
 	{
 		Style style = new Style(typeof(Button));
 		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = Colors.Transparent });
-		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = TextSecondary });
-		style.Setters.Add(new Setter { Property = Button.BorderColorProperty, Value = Hairline });
+		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = CurTextSecondary });
+		style.Setters.Add(new Setter { Property = Button.BorderColorProperty, Value = CurHairlineSoft });
 		style.Setters.Add(new Setter { Property = Button.BorderWidthProperty, Value = 1.0 });
 		style.Setters.Add(new Setter { Property = Button.CornerRadiusProperty, Value = (int)RadiusMedium });
 		style.Setters.Add(new Setter { Property = Button.FontSizeProperty, Value = FontButtonSm });
 		style.Setters.Add(new Setter { Property = VisualElement.HeightRequestProperty, Value = HeightButtonSm });
 		style.Setters.Add(new Setter { Property = Button.FontAttributesProperty, Value = FontAttributes.None });
-		style.Setters.Add(ButtonStates(Colors.Transparent, TextSecondary, Surface2, TextPrimary, Colors.Transparent, TextTertiary, pressScale: false));
+		style.Setters.Add(OpacityButtonStates(pressScale: false));
 		return style;
 	}
 
-	/// <summary>危险按钮：h44 / r12 / DangerSoft 软底 / Danger 红字 14.5sp（不再整块刺眼红）。</summary>
 	public static Style CreateDangerButtonStyle()
 	{
 		Style style = new Style(typeof(Button));
-		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = DangerSoft });
-		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = Danger });
+		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = CurDangerSoft });
+		style.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = CurDanger });
 		style.Setters.Add(new Setter { Property = Button.CornerRadiusProperty, Value = (int)RadiusMedium });
 		style.Setters.Add(new Setter { Property = Button.FontSizeProperty, Value = FontButtonSm });
 		style.Setters.Add(new Setter { Property = VisualElement.HeightRequestProperty, Value = HeightButtonSm });
 		style.Setters.Add(new Setter { Property = Button.FontAttributesProperty, Value = FontAttributes.Bold });
-		style.Setters.Add(ButtonStates(DangerSoft, Danger, Surface2, Danger, Surface2, TextTertiary, pressScale: false));
+		style.Setters.Add(OpacityButtonStates(pressScale: false));
 		return style;
 	}
 
-	/// <summary>卡片：Surface1 + r16 + padding16 + 默认无描边（分层靠 Surface 层级，不靠描边）。</summary>
 	public static Style CreateCardStyle()
 	{
 		Style style = new Style(typeof(Border));
-		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = Surface1 });
-		style.Setters.Add(new Setter { Property = Border.StrokeProperty, Value = new SolidColorBrush(Colors.Transparent) });
-		style.Setters.Add(new Setter { Property = Border.StrokeThicknessProperty, Value = 0.0 });
+		style.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = CurSurface1 });
+		style.Setters.Add(new Setter { Property = Border.StrokeProperty, Value = new SolidColorBrush(CurCardStroke) });
+		style.Setters.Add(new Setter { Property = Border.StrokeThicknessProperty, Value = 1.0 });
 		style.Setters.Add(new Setter { Property = Border.PaddingProperty, Value = new Thickness(Space16) });
 		style.Setters.Add(new Setter { Property = Border.StrokeShapeProperty, Value = new RoundRectangle { CornerRadius = new CornerRadius(RadiusLarge) } });
 		return style;
 	}
 
-	/// <summary>可点卡片：Surface1 + r16 + 1px Hairline，按压时 Surface2。</summary>
 	public static Style CreateInteractiveCardStyle()
 	{
 		Style style = CreateCardStyle();
-		style.Setters.Add(new Setter { Property = Border.StrokeProperty, Value = new SolidColorBrush(Hairline) });
-		style.Setters.Add(new Setter { Property = Border.StrokeThicknessProperty, Value = 1.0 });
-		style.Setters.Add(CardStates(Surface1, Surface2));
+		style.Setters.Add(CardStates());
 		return style;
 	}
 
-	// ───────────────────────── 动效辅助 ─────────────────────────
+	// ───────────────────────── 动效辅助（保留契约并接入物理弹簧） ─────────────────────────
 
-	// 幂等标记：同一控件重复调用 AttachPressFeedback 只挂一次事件；
-	// 用弱表保存，页面/按钮释放后可被 GC 回收，不会像静态字典那样钉住视图。
 	private static readonly ConditionalWeakTable<VisualElement, object> PressFeedbackAttached = new ConditionalWeakTable<VisualElement, object>();
 	private static readonly ConditionalWeakTable<VisualElement, object> PageEnterPlayed = new ConditionalWeakTable<VisualElement, object>();
 
-	/// <summary>
-	/// 给按钮挂 70~90ms ScaleTo(0.97, CubicOut) 的柔和按压反馈（按下缩、松手回）。
-	/// 只处理 Button / ImageButton：Border、Grid 等容器不注入手势识别器，避免和页面自身的 Tap 逻辑打架
-	/// （容器需要按压反馈时，请在其自带 TapGestureRecognizer 的 Tapped 前后自行调用 ScaleTo）。
-	/// 对同一实例重复调用是幂等的；只监听 Pressed/Released，不再额外监听 Clicked（旧实现每次点击会
-	/// 连跑两次回弹动画，快速连点时会互相打断造成抖动）。
-	/// </summary>
 	public static void AttachPressFeedback(VisualElement view)
 	{
 		if (view == null || !(view is Button || view is ImageButton))
@@ -290,7 +673,7 @@ public class DesignV2 : ResourceDictionary
 
 	private static async void OnPressDown(object sender, EventArgs e)
 	{
-		if (sender is VisualElement element && element.IsEnabled)
+		if (sender is VisualElement element && element.IsEnabled && !SpringMotion.IsReducedMotion())
 		{
 			try
 			{
@@ -299,7 +682,6 @@ public class DesignV2 : ResourceDictionary
 			}
 			catch
 			{
-				// 取消/页面销毁时动画任务可能被中止，不能把异常抛回 UI 线程。
 			}
 		}
 	}
@@ -308,10 +690,15 @@ public class DesignV2 : ResourceDictionary
 	{
 		if (sender is VisualElement element)
 		{
+			if (SpringMotion.IsReducedMotion())
+			{
+				element.Scale = 1.0;
+				return;
+			}
 			try
 			{
 				element.CancelAnimations();
-				await element.ScaleTo(1.0, PressMs + 20, Easing.CubicOut);
+				await element.ScaleTo(1.0, SpringMotion.PressReleaseMs, SpringMotion.SpringSnappy);
 			}
 			catch
 			{
@@ -320,13 +707,8 @@ public class DesignV2 : ResourceDictionary
 	}
 
 	private const double PressScale = 0.97;
-	private const uint PressMs = 90;
+	private const uint PressMs = 75;
 
-	/// <summary>
-	/// 页面入场：Opacity 0→1 + 从 (0, translateY) 归位，180ms CubicOut。
-	/// 只在首帧调用一次；别在列表刷新里调用（那是旧的 90ms 闪屏廉价感来源）。
-	/// 同一根视图重复调用会被忽略（幂等），动画异常时自动落到终态并允许重试。
-	/// </summary>
 	public static async void AnimatePageEnter(VisualElement root, double translateY = 6.0)
 	{
 		if (root == null)
@@ -341,17 +723,22 @@ public class DesignV2 : ResourceDictionary
 			}
 			PageEnterPlayed.Add(root, PageEnterPlayed);
 		}
+		if (SpringMotion.IsReducedMotion())
+		{
+			root.Opacity = 1.0;
+			root.TranslationY = 0.0;
+			return;
+		}
 		bool completed = false;
 		try
 		{
 			root.Opacity = 0.0;
 			root.TranslationY = translateY;
-			await Task.WhenAll(root.FadeTo(1.0, EnterMs, Easing.CubicOut), root.TranslateTo(0.0, 0.0, EnterMs, Easing.CubicOut));
+			await Task.WhenAll(root.FadeTo(1.0, EnterMs, SpringMotion.SpringOut), root.TranslateTo(0.0, 0.0, EnterMs, SpringMotion.SpringOut));
 			completed = true;
 		}
 		catch
 		{
-			// 动画失败不能影响页面可用性：直接落到终态。
 			try
 			{
 				root.Opacity = 1.0;
@@ -373,18 +760,19 @@ public class DesignV2 : ResourceDictionary
 		}
 	}
 
-	private const uint EnterMs = 180;
+	private const uint EnterMs = 360;
 
-	/// <summary>1px Hairline(#26292E) 水平分隔线，卡内分层用（替代嵌套 Border）。</summary>
+	/// <summary>1px 动态主题水平分隔线，卡内分层用。</summary>
 	public static BoxView MakeHairline()
 	{
-		return new BoxView
+		BoxView line = new BoxView
 		{
-			Color = Hairline,
 			HeightRequest = 1.0,
 			HorizontalOptions = LayoutOptions.Fill,
 			VerticalOptions = LayoutOptions.Center
 		};
+		line.SetDynamicResource(BoxView.ColorProperty, "HairlineDivider");
+		return line;
 	}
 
 	/// <summary>给任意颜色套一个透明度（#AARRGGBB 的 0~1 alpha）。</summary>
@@ -397,15 +785,14 @@ public class DesignV2 : ResourceDictionary
 		return new Color(color.Red, color.Green, color.Blue, (float)Math.Clamp(alpha, 0.0, 1.0));
 	}
 
-	// ───────────────────────── 内部：VisualState 组装 ─────────────────────────
+	// ───────────────────────── 内部：VisualState 组装（不锁死色值，完美支持实时换肤） ─────────────────────────
 
-	private static Setter ButtonStates(Color normalBackground, Color normalText, Color pressedBackground, Color pressedText, Color disabledBackground, Color disabledText, bool pressScale)
+	private static Setter OpacityButtonStates(bool pressScale)
 	{
 		VisualStateGroup group = new VisualStateGroup { Name = "CommonStates" };
 
 		VisualState normal = new VisualState { Name = "Normal" };
-		normal.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = normalBackground });
-		normal.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = normalText });
+		normal.Setters.Add(new Setter { Property = VisualElement.OpacityProperty, Value = 1.0 });
 		if (pressScale)
 		{
 			normal.Setters.Add(new Setter { Property = VisualElement.ScaleProperty, Value = 1.0 });
@@ -413,8 +800,7 @@ public class DesignV2 : ResourceDictionary
 		group.States.Add(normal);
 
 		VisualState pressed = new VisualState { Name = "Pressed" };
-		pressed.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = pressedBackground });
-		pressed.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = pressedText });
+		pressed.Setters.Add(new Setter { Property = VisualElement.OpacityProperty, Value = 0.86 });
 		if (pressScale)
 		{
 			pressed.Setters.Add(new Setter { Property = VisualElement.ScaleProperty, Value = PressScale });
@@ -422,24 +808,23 @@ public class DesignV2 : ResourceDictionary
 		group.States.Add(pressed);
 
 		VisualState disabled = new VisualState { Name = "Disabled" };
-		disabled.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = disabledBackground });
-		disabled.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = disabledText });
+		disabled.Setters.Add(new Setter { Property = VisualElement.OpacityProperty, Value = 0.42 });
 		group.States.Add(disabled);
 
 		VisualStateGroupList list = new VisualStateGroupList { group };
 		return new Setter { Property = VisualStateManager.VisualStateGroupsProperty, Value = list };
 	}
 
-	private static Setter CardStates(Color normalBackground, Color pressedBackground)
+	private static Setter CardStates()
 	{
 		VisualStateGroup group = new VisualStateGroup { Name = "CommonStates" };
 
 		VisualState normal = new VisualState { Name = "Normal" };
-		normal.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = normalBackground });
+		normal.Setters.Add(new Setter { Property = VisualElement.OpacityProperty, Value = 1.0 });
 		group.States.Add(normal);
 
 		VisualState pressed = new VisualState { Name = "Pressed" };
-		pressed.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = pressedBackground });
+		pressed.Setters.Add(new Setter { Property = VisualElement.OpacityProperty, Value = 0.88 });
 		group.States.Add(pressed);
 
 		VisualStateGroupList list = new VisualStateGroupList { group };

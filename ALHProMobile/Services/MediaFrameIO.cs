@@ -14,7 +14,12 @@ namespace ALHProMobile.Services;
 
 public static class MediaFrameIO
 {
-	public readonly record struct BatchFrame(int Index, long PtsUs, string Path, SKBitmap? Bmp = null);
+	public readonly record struct BatchFrame(int Index, long PtsUs, string Path, SKBitmap? Bmp = null)
+	{
+		internal byte[]? Planes { get; init; }
+		internal int Width { get; init; }
+		internal int Height { get; init; }
+	}
 
 	public sealed class FrameExtractor : IDisposable
 	{
@@ -40,13 +45,10 @@ public static class MediaFrameIO
 
 		private int _colorFormat;
 
-		private int _noImage;
-
 		private ColorMat _mat;
 
 		private bool _decColorProbed;
 
-		private long _durUs;
 
 		private long _ticksDecode;
 
@@ -83,6 +85,12 @@ public static class MediaFrameIO
 		public bool SequentialMode { get; private set; }
 
 		public bool MemoryMode { get; set; }
+		internal Func<int, byte[]>? RentPlanar;
+		internal Func<int,int,SKBitmap>? RentBitmap;
+		internal ColorMat Matrix => _mat;
+		internal long TrackDurationUs { get; private set; }
+		private int[]? _retrieverRow;
+		private int _planarFrames;
 
 		public int ProducedFrames => _produced;
 
@@ -122,10 +130,10 @@ public static class MediaFrameIO
 			_fpsHint = ((fpsHint > 0.0) ? fpsHint : 30.0);
 		}
 
-		public static FrameExtractor Open(string videoPath, double fpsHint)
+		public static FrameExtractor Open(string videoPath, double fpsHint, int? total = null)
 		{
 			FrameExtractor frameExtractor = new FrameExtractor(videoPath, fpsHint);
-			frameExtractor.TotalFrames = ProbeFrameCount(videoPath, fpsHint);
+			frameExtractor.TotalFrames = total ?? ProbeFrameCount(videoPath, fpsHint);
 			try
 			{
 				frameExtractor.OpenCodec();
@@ -156,7 +164,7 @@ public static class MediaFrameIO
 			{
 				return list;
 			}
-			Directory.CreateDirectory(frameDir);
+			if (!MemoryMode) Directory.CreateDirectory(frameDir);
 			try
 			{
 				if (SequentialMode)
@@ -247,7 +255,7 @@ public static class MediaFrameIO
 			}
 			try
 			{
-				_ex?.Dispose();
+				ReleaseExtractor(_ex);
 			}
 			catch
 			{
@@ -266,7 +274,6 @@ public static class MediaFrameIO
 
 		private void OpenCodec()
 		{
-			_durUs = ProbeDurationMs(_videoPath) * 1000;
 			_ex = new MediaExtractor();
 			_ex.SetDataSource(_videoPath);
 			int num = -1;
@@ -293,6 +300,7 @@ public static class MediaFrameIO
 				throw new InvalidOperationException("找不到视频轨");
 			}
 			_ex.SelectTrack(num);
+			try { TrackDurationUs = mediaFormat.GetLong("durationUs"); } catch { }
 			_mat = ProbeColor(_videoPath).Mat;
 			string text = mediaFormat.GetString("mime") ?? throw new InvalidOperationException("视频轨没有 mime");
 			_codec = MediaCodec.CreateDecoderByType(text) ?? throw new InvalidOperationException("这台设备没有 " + text + " 解码器");
@@ -303,32 +311,43 @@ public static class MediaFrameIO
 
 		private void PumpCodec(string frameDir, int maxFrames, IProgress<(int pct, string msg)>? progress, int pctBase, int pctRange, CancellationToken ct, List<BatchFrame> list)
 		{
+			static long Active() => Environment.TickCount64 - JobPause.TotalPausedMs;
+			var deadline = new CodecDeadline(Active(), _produced == 0, _inputDone);
+			long inputPts = -1, outputPts = -1;
+			int status = -1;
 			while (!_outputDone && list.Count < maxFrames)
 			{
 				ct.ThrowIfCancellationRequested();
 				JobPause.Wait(ct);
+				if (deadline.Expired(Active()))
+				{
+					string reason = $"解码无新画面 codec={_codec.Name} 帧={_produced} 输入PTS={inputPts} 输出PTS={outputPts} 状态={status} EOS={_inputDone}";
+					AppDebug.Log(reason);
+					throw new TimeoutException(reason);
+				}
 				if (!_inputDone)
 				{
-					int num = _codec.DequeueInputBuffer(10000L);
+					int num = _codec.DequeueInputBuffer(MemoryMode ? 1000L : 10000L);
 					if (num >= 0)
 					{
-						ByteBuffer inputBuffer = _codec.GetInputBuffer(num);
+						using ByteBuffer inputBuffer = _codec.GetInputBuffer(num);
 						int num2 = _ex.ReadSampleData(inputBuffer, 0);
 						if (num2 < 0)
 						{
 							_codec.QueueInputBuffer(num, 0, 0, 0L, MediaCodecBufferFlags.EndOfStream);
 							_inputDone = true;
+							deadline.EndInput(Active());
 						}
 						else
 						{
-							_codec.QueueInputBuffer(num, 0, num2, _ex.SampleTime, MediaCodecBufferFlags.None);
+							_codec.QueueInputBuffer(num, 0, num2, inputPts = _ex.SampleTime, MediaCodecBufferFlags.None);
 							_ex.Advance();
 						}
 					}
 				}
 				long timestamp = Stopwatch.GetTimestamp();
 				long num3 = timestamp;
-				int num4 = _codec.DequeueOutputBuffer(_info, 10000L);
+				int num4 = status = _codec.DequeueOutputBuffer(_info, MemoryMode && !_inputDone ? 1000L : 10000L);
 				long num5 = Stopwatch.GetTimestamp() - timestamp;
 				_ticksDecode += num5;
 				long num6 = 0L;
@@ -347,52 +366,69 @@ public static class MediaFrameIO
 				else if (num4 != -3 && num4 >= 0)
 				{
 					bool flag = (_info.Flags & MediaCodecBufferFlags.EndOfStream) != 0;
-					long presentationTimeUs = _info.PresentationTimeUs;
-					if (_info.Size > 0)
+					long presentationTimeUs = outputPts = _info.PresentationTimeUs;
+					try
 					{
-						using Android.Media.Image image = _codec.GetOutputImage(num4);
-						if (image == null)
+						if (_info.Size > 0)
 						{
-							if (++_noImage >= 3 && _produced == 0)
+							using Android.Media.Image image = _codec.GetOutputImage(num4);
+							if (image == null)
 							{
-								throw new InvalidOperationException($"解码器输出取不到 Image(colorFormat={_colorFormat})");
-							}
-						}
-						else
-						{
-							int width = image.Width;
-							int height = image.Height;
-							if (width > 0 && height > 0)
-							{
-								ProbeDecoderColor();
-								SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
-								timestamp = Stopwatch.GetTimestamp();
-								Yuv420ToBgra(image, sKBitmap, width, height, _mat);
-								num6 = Stopwatch.GetTimestamp() - timestamp;
-								_ticksConv += num6;
-								if (MemoryMode)
+								if (MemoryMode || _produced == 0)
 								{
-									list.Add(new BatchFrame(_produced, presentationTimeUs, "", sKBitmap));
+									throw new InvalidOperationException($"解码器输出取不到 Image(colorFormat={_colorFormat})");
 								}
-								else
+							}
+							else
+							{
+								int width = image.Width;
+								int height = image.Height;
+								if (width > 0 && height > 0)
 								{
-									using (sKBitmap)
+									ProbeDecoderColor();
+									if (MemoryMode && RentPlanar != null && ((width | height) & 1) == 0)
 									{
 										timestamp = Stopwatch.GetTimestamp();
-										string path = System.IO.Path.Combine(frameDir, FrameFileName(_produced));
-										SaveFrame(sKBitmap, path);
-										num7 = Stopwatch.GetTimestamp() - timestamp;
-										_ticksEncode += num7;
-										list.Add(new BatchFrame(_produced, presentationTimeUs, path));
+										var raw = RentPlanar(checked(width * height * 3 / 2));
+										PackImage(image, width, height, raw);
+										_ticksConv += Stopwatch.GetTimestamp() - timestamp;
+										list.Add(new BatchFrame(_produced, presentationTimeUs, "") { Planes = raw, Width = width, Height = height });
+										_planarFrames++;
 									}
+									else
+									{
+										SKBitmap sKBitmap = RentBitmap?.Invoke(width, height) ?? new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
+										timestamp = Stopwatch.GetTimestamp();
+										try { Yuv420ToBgra(image, sKBitmap, width, height, _mat); }
+										catch { sKBitmap.Dispose(); throw; }
+										num6 = Stopwatch.GetTimestamp() - timestamp;
+										_ticksConv += num6;
+										if (MemoryMode)
+										{
+											list.Add(new BatchFrame(_produced, presentationTimeUs, "", sKBitmap));
+										}
+										else
+										{
+											using (sKBitmap)
+											{
+												timestamp = Stopwatch.GetTimestamp();
+												string path = System.IO.Path.Combine(frameDir, FrameFileName(_produced));
+												SaveFrame(sKBitmap, path);
+												num7 = Stopwatch.GetTimestamp() - timestamp;
+												_ticksEncode += num7;
+												list.Add(new BatchFrame(_produced, presentationTimeUs, path));
+											}
+										}
+									}
+									_produced++;
+									deadline.Output(Active());
+									_width = width;
+									_height = height;
 								}
-								_produced++;
-								_width = width;
-								_height = height;
 							}
 						}
 					}
-					_codec.ReleaseOutputBuffer(num4, false);
+					finally { _codec.ReleaseOutputBuffer(num4, false); }
 					if (flag)
 					{
 						_outputDone = true;
@@ -442,12 +478,35 @@ public static class MediaFrameIO
 				}
 				if (bitmap == null)
 				{
+					if (MemoryMode) throw new InvalidOperationException($"第 {num} 帧抓取失败");
 					continue;
 				}
 				using (bitmap)
 				{
+					if (MemoryMode)
+					{
+						// GetPixels returns ARGB ints, BGRA bytes on Android's little-endian ABIs.
+						int w = bitmap.Width, h = bitmap.Height;
+						var frame = new SKBitmap(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque);
+						try
+						{
+							const int rows = 32;
+							var block = _retrieverRow ??= new int[checked(w * rows)];
+							if (block.Length < checked(w * rows)) block = _retrieverRow = new int[w * rows];
+							for (int y = 0; y < h; y += rows)
+							{
+								int n = Math.Min(rows, h - y);
+								bitmap.GetPixels(block, 0, w, 0, y, w, n);
+								System.Runtime.InteropServices.Marshal.Copy(block, 0,
+									frame.GetPixels() + y * frame.RowBytes, w * n);
+							}
+							list.Add(new BatchFrame(_produced++, num2, "", frame));
+						}
+						catch { frame.Dispose(); throw; }
+						continue;
+					}
 					using MemoryStream memoryStream = new MemoryStream();
-					bitmap.Compress(Bitmap.CompressFormat.Jpeg, 95, memoryStream);
+					bitmap.Compress(Bitmap.CompressFormat.Png, 100, memoryStream);
 					string path = System.IO.Path.Combine(frameDir, FrameFileName(_produced));
 					File.WriteAllBytes(path, memoryStream.ToArray());
 					list.Add(new BatchFrame(_produced, num2, path));
@@ -488,7 +547,7 @@ public static class MediaFrameIO
 				double num2 = ms(_ticksConv);
 				double num3 = ms(_ticksEncode);
 				double num4 = ms(_ticksOther);
-				AppDebug.LogD($"顺序解码完成: {_produced} 帧,{_width}×{_height}(colorFormat={_colorFormat}) | 解码 {num / 1000.0:0.##}s / YUV→RGB {num2 / 1000.0:0.##}s / 帧编码{".jpg"} {num3 / 1000.0:0.##}s / 其它 {num4 / 1000.0:0.##}s");
+				AppDebug.LogD($"顺序解码完成: {_produced} 帧,{_width}×{_height}(colorFormat={_colorFormat}) | 解码 {num / 1000.0:0.##}s / {(_planarFrames > 0 ? $"直接打包 I420 {_planarFrames} 帧，RGB 转换 {_produced - _planarFrames} 帧" : "YUV→RGB")} {num2 / 1000.0:0.##}s / {(MemoryMode ? "内存取帧，零 JPEG" : $"帧编码.png {num3 / 1000.0:0.##}s")} / 其它 {num4 / 1000.0:0.##}s");
 			}
 			static double ms(long ticks)
 			{
@@ -610,6 +669,7 @@ public static class MediaFrameIO
 	public sealed class FrameEncodeSession : IDisposable
 	{
 		private MediaCodec? _encoder;
+		private SoftwareHevc? _software;
 
 		private MediaMuxer? _muxer;
 
@@ -662,6 +722,8 @@ public static class MediaFrameIO
 		public long VideoEndUs => _timebase.EndUs;
 
 		/// <summary>Finish 时按时间轴补入的“重复末帧”数量（为让 MP4 容器精确收在应有时长）。</summary>
+		internal bool PreserveFrameCount { get; set; }
+
 		public int TailHoldFrames => _tailHoldFrames;
 
 		/// <summary>实际写入编码器的输出帧数 = 正常喂入帧 + 尾部保持补帧。</summary>
@@ -677,12 +739,18 @@ public static class MediaFrameIO
 			_skipFirst = true;
 		}
 
-		public static FrameEncodeSession Open(string firstFrame, string output, double fps, bool highQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)))
+		public static FrameEncodeSession Open(string? firstFrame, string output, double fps, bool highQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)), SKBitmap? firstBitmap = null, byte[]? firstPlanes = null, int width = 0, int height = 0)
+		{
+			return Open(firstFrame, output, fps, VideoExportQuality.FromLegacy(highQuality), audioSource, rotationDegrees, ct, fpsTimeline, decodedTags, firstBitmap, firstPlanes, width, height);
+		}
+
+		public static FrameEncodeSession Open(string? firstFrame, string output, double fps, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)), SKBitmap? firstBitmap = null, byte[]? firstPlanes = null, int width = 0, int height = 0,
+			bool upscale = false, bool preferSoftware = false, int bitrateFloor = 0)
 		{
 			FrameEncodeSession frameEncodeSession = new FrameEncodeSession(output, fps, fpsTimeline);
 			try
 			{
-				frameEncodeSession.OpenCore(firstFrame, highQuality, audioSource, rotationDegrees, ct, decodedTags);
+				frameEncodeSession.OpenCore(firstFrame, exportQuality, audioSource, rotationDegrees, ct, decodedTags, firstBitmap, firstPlanes, width, height, upscale, preferSoftware, bitrateFloor);
 				return frameEncodeSession;
 			}
 			catch
@@ -692,15 +760,15 @@ public static class MediaFrameIO
 			}
 		}
 
-		private void OpenCore(string firstFrame, bool highQuality, string? audioSource, int rotationDegrees, CancellationToken ct, (int Std, int Trc, int Rng) decodedTags)
+		private void OpenCore(string? firstFrame, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, (int Std, int Trc, int Rng) decodedTags, SKBitmap? firstBitmap, byte[]? firstPlanes, int width, int height,
+			bool upscale, bool preferSoftware, int bitrateFloor)
 		{
-			using Bitmap bitmap = BitmapFactory.DecodeFile(firstFrame);
-			if (bitmap == null)
-			{
-				throw new InvalidOperationException("首帧解码失败");
-			}
-			_w = bitmap.Width - bitmap.Width % 2;
-			_h = bitmap.Height - bitmap.Height % 2;
+			ct.ThrowIfCancellationRequested();
+			int quality = VideoExportQuality.Clamp(exportQuality);
+			using Bitmap bitmap = firstBitmap == null && firstPlanes == null ? BitmapFactory.DecodeFile(firstFrame) : null;
+			if (bitmap == null && firstBitmap == null && firstPlanes == null) throw new InvalidOperationException("首帧解码失败");
+			_w = (firstPlanes != null ? width : firstBitmap?.Width ?? bitmap.Width) & ~1;
+			_h = (firstPlanes != null ? height : firstBitmap?.Height ?? bitmap.Height) & ~1;
 			if (!string.IsNullOrEmpty(audioSource))
 			{
 				(ColorMat Mat, string Tags) tuple = ProbeColor(audioSource, announce: true, decodedTags);
@@ -709,309 +777,471 @@ public static class MediaFrameIO
 				_mat = item;
 				_colorOrigin = item2;
 			}
-			_encoder = MediaCodec.CreateEncoderByType("video/avc");
-			List<(string, int)> list = new List<(string, int)>();
-			bool semiPlanar;
-			int num = PickColorFormat(_encoder, out semiPlanar);
-			list.Add((null, num));
-			list.Add((null, (num == 21) ? 19 : 21));
-			string text = FindSoftwareAvcEncoder();
-			if (text != null)
+			// 首帧源只解码/缩放一次;读不出源帧直接抛出,不能当编码器候选失败吞掉重试。
+			using Bitmap firstDecoded = firstBitmap == null && firstPlanes == null ? DecodeToSize(firstFrame, _w, _h) : null;
+			if (firstBitmap == null && firstPlanes == null && firstDecoded == null)
 			{
-				list.Add((text, num));
+				throw new InvalidOperationException("首帧解码失败");
 			}
-			_colorFormat = num;
-			_semiPlanar = num != 19;
+			using SKBitmap firstScaled = firstBitmap != null && (firstBitmap.Width != _w || firstBitmap.Height != _h) ? ScaleTo(firstBitmap, _w, _h) : null;
+			var attempts = BuildEncodeAttempts();
+			_colorFormat = attempts[0].ColorFormat;
+			_semiPlanar = _colorFormat != 19;
 			bool skipFirst = false;
-			double value = 0.0;
+			double formatWaitSeconds = 0.0;
+			string lastFailure = null;
+			Exception lastException = null;
+			string lastEncoderName = "?";
+			string lastColorFormats = "?";
 			_muxer = new MediaMuxer(_output, MuxerOutputType.Mpeg4);
-			for (int i = 0; i < list.Count; i++)
+			for (int i = 0; !preferSoftware && i < attempts.Count; i++)
 			{
-				string item3 = list[i].Item1;
-				_colorFormat = list[i].Item2;
+				ct.ThrowIfCancellationRequested();
+				string? wantEnc = attempts[i].Encoder;
+				_fps = attempts[i].Rate;
+				string mime = attempts[i].Mime;
+				if (_fps != (int)Math.Round(_timebase.TimelineFps))
+					AppDebug.LogD($"编码器配置 {_fps} fps，保留时间轴 {_timebase.TimelineFps:0.###} fps");
+				_colorFormat = attempts[i].ColorFormat;
 				_semiPlanar = _colorFormat != 19;
 				skipFirst = false;
 				if (i > 0)
 				{
-					AppDebug.Log((item3 == null) ? $"↻ 换颜色格式 {_colorFormat}({(_semiPlanar ? "NV12" : "I420")})重建编码器重试" : ("↻ 硬件编码器不支持当前配置,改用软件编码器 " + item3 + "(速度明显下降,但可完成导出)"));
-					try
+					if (_fps != attempts[i - 1].Rate) AppDebug.LogD($"重试编码器配置 {_fps} fps");
+					else if (string.Equals(wantEnc, attempts[i - 1].Encoder, StringComparison.Ordinal))
 					{
-						_encoder.Stop();
+						AppDebug.Log($"↻ 换颜色格式 {_colorFormat}({(_semiPlanar ? "NV12" : "I420")})重建编码器重试");
 					}
-					catch
+					else if (attempts[i].Software)
 					{
+						AppDebug.Log("↻ 当前编码器不可用,改用软件编码器 " + wantEnc + "(速度明显下降,但可完成导出)");
 					}
-					try
+					else
 					{
-						_encoder.Release();
+						AppDebug.Log("↻ 当前编码器不可用,改用同分辨率编码器 " + wantEnc);
 					}
-					catch
-					{
-					}
-					_encoder = ((item3 == null) ? MediaCodec.CreateEncoderByType("video/avc") : MediaCodec.CreateByCodecName(item3));
 				}
-				int num2 = TargetBitrate(_w, _h, _fps, highQuality);
-				MediaFormat mediaFormat = MediaFormat.CreateVideoFormat("video/avc", _w, _h);
-				mediaFormat.SetInteger("color-format", _colorFormat);
-				mediaFormat.SetInteger("bitrate", num2);
-				mediaFormat.SetInteger("frame-rate", _fps);
-				mediaFormat.SetInteger("i-frame-interval", 1);
-				string value2 = "厂商默认";
+				ReleaseEncoder();
 				try
 				{
-					MediaCodecInfo.EncoderCapabilities encoderCapabilities = _encoder.CodecInfo?.GetCapabilitiesForType("video/avc")?.EncoderCapabilities;
-					if (encoderCapabilities != null)
+					_encoder = string.IsNullOrEmpty(wantEnc) ? MediaCodec.CreateEncoderByType(mime) : MediaCodec.CreateByCodecName(wantEnc);
+					if (_encoder == null)
 					{
-						bool flag = SafeBitrateModeSupported(encoderCapabilities, BitrateMode.Cq);
-						mediaFormat.SetInteger("bitrate-mode", 1);
-						value2 = "VBR" + (flag ? "(本机硬编支持 CQ,暂未启用:待真机 A/B)" : "(本机不支持 CQ)");
+						throw new InvalidOperationException("这台设备没有可用的视频编码器" + ((wantEnc != null) ? (" " + wantEnc) : ""));
 					}
+					// The codec may require a lower nominal rate. Budget bits for every
+					// frame on the actual timeline and respect this encoder's own cap.
+					int bitrateFps = Math.Max(_fps, (int)Math.Round(_timebase.TimelineFps));
+					int requestedBitrate = Math.Max(bitrateFloor, TargetBitrate(_w, _h, bitrateFps, quality));
+					int num2 = requestedBitrate;
+					try
+					{
+						var range = _encoder.CodecInfo?.GetCapabilitiesForType(mime)?.VideoCapabilities?.BitrateRange;
+						if (range?.Lower is Java.Lang.Integer lower && lower.IntValue() > 0)
+							num2 = Math.Max(num2, lower.IntValue());
+						if (range?.Upper is Java.Lang.Integer upper && upper.IntValue() > 0)
+							num2 = Math.Min(num2, upper.IntValue());
+					}
+					catch (Exception ex) { AppDebug.LogD("编码码率范围不可用: " + ex.GetType().Name); }
+					string bitrateNote = ((num2 != requestedBitrate) ? $" · 编码器码率范围调整 {requestedBitrate / 1000000.0:0.#}→{num2 / 1000000.0:0.#} Mbps" : "");
+					using MediaFormat mediaFormat = MediaFormat.CreateVideoFormat(mime, _w, _h);
+					mediaFormat.SetInteger("color-format", _colorFormat);
+					mediaFormat.SetInteger("bitrate", num2);
+					mediaFormat.SetInteger("frame-rate", _fps);
+					mediaFormat.SetInteger("i-frame-interval", 1);
+					string value2 = "厂商默认";
+					try
+					{
+						MediaCodecInfo.EncoderCapabilities encoderCapabilities = _encoder.CodecInfo?.GetCapabilitiesForType(mime)?.EncoderCapabilities;
+						if (encoderCapabilities != null)
+						{
+							bool flag = SafeBitrateModeSupported(encoderCapabilities, BitrateMode.Cq);
+							mediaFormat.SetInteger("bitrate-mode", 1);
+							value2 = "VBR" + (flag ? "(本机硬编支持 CQ,暂未启用:待真机 A/B)" : "(本机不支持 CQ)");
+						}
+					}
+					catch (Exception ex)
+					{
+						value2 = "VBR 设置失败:" + ex.GetType().Name;
+					}
+					AppDebug.LogD($"编码参数: {_w}×{_h} @{_fps}fps · 颜色格式 {_colorFormat}({(_semiPlanar ? "NV12 半平面" : "I420 平面")}) · {(double)num2 / 1000000.0:0.#} Mbps · {value2} · 导出质量 {VideoExportQuality.Name(quality)}{bitrateNote}{((i > 0) ? $"(第 {i + 1} 次尝试)" : "")} · 色彩 {_mat.Name} · {_colorOrigin}");
+					_encoder.Configure(mediaFormat, null, null, MediaCodecConfigFlags.Encode);
+					_encoder.Start();
+					string text2 = "?";
+					try
+					{
+						text2 = _encoder.CodecInfo?.Name ?? "?";
+					}
+					catch
+					{
+					}
+					string text3 = "(能力查询不可用)";
+					try
+					{
+						MediaCodecInfo.VideoCapabilities videoCapabilities = _encoder.CodecInfo?.GetCapabilitiesForType(mime)?.VideoCapabilities;
+						if (videoCapabilities != null)
+						{
+							double num3 = _fps;
+							text3 = $"尺寸 {_w}×{_h} " + (videoCapabilities.IsSizeSupported(_w, _h) ? "支持" : "不支持") + $" · {_w}×{_h}@{num3:0.#}fps " + (videoCapabilities.AreSizeAndRateSupported(_w, _h, num3) ? "支持" : "不支持");
+						}
+					}
+					catch (Exception ex2)
+					{
+						text3 = "(能力查询抛异常: " + ex2.GetType().Name + ")";
+					}
+					AppDebug.LogD($"编码器 {text2} · {mime} · {num2/1000000.0:0.##} Mbps · {text3}");
+				}
+				catch (OperationCanceledException)
+				{
+					throw;
 				}
 				catch (Exception ex)
 				{
-					value2 = "VBR 设置失败:" + ex.GetType().Name;
+					ct.ThrowIfCancellationRequested();
+					lastEncoderName = DescribeEncoderName(_encoder);
+					lastColorFormats = DescribeEncoderColorFormats(_encoder, mime);
+					lastFailure = $"{wantEnc ?? "默认编码器"} 创建/配置/启动失败({ex.GetType().Name}: {ex.Message.Split('\n')[0]})";
+					lastException = ex;
+					AppDebug.Log("⚠ " + lastFailure + " → 释放旧编码器并尝试下一个候选");
+					ReleaseEncoder();
+					continue;
 				}
-				AppDebug.LogD($"编码参数: {_w}×{_h} @{_fps}fps · 颜色格式 {_colorFormat}({(_semiPlanar ? "NV12 半平面" : "I420 平面")}) · {(double)num2 / 1000000.0:0.#} Mbps · {value2}{(highQuality ? "(高质量)" : "")}{((i > 0) ? $"(第 {i + 1} 次尝试)" : "")} · 色彩 {_mat.Name} · {_colorOrigin}");
-				_encoder.Configure(mediaFormat, null, null, MediaCodecConfigFlags.Encode);
-				_encoder.Start();
-				string text2 = "?";
+				// 首帧像素转换/打包属于源数据阶段:抛错直接传播,不能当编码器故障重试。
+				ct.ThrowIfCancellationRequested();
+				byte[] firstBytes = BuildFirstFrameBytes(firstDecoded, firstScaled, firstBitmap, firstPlanes);
+				ct.ThrowIfCancellationRequested();
+				bool gotFormat = false;
+				double waited = 0.0;
+				string prepFailure = null;
+				Exception prepException = null;
 				try
 				{
-					text2 = _encoder.CodecInfo?.Name ?? "?";
-				}
-				catch
-				{
-				}
-				string text3 = "(能力查询不可用)";
-				try
-				{
-					MediaCodecInfo.VideoCapabilities videoCapabilities = _encoder.CodecInfo?.GetCapabilitiesForType("video/avc")?.VideoCapabilities;
-					if (videoCapabilities != null)
+					int num4;
+					long inputDeadline = Environment.TickCount64 + 2500;
+					do
 					{
-						double num3 = _fps;
-						text3 = $"尺寸 {_w}×{_h} " + (videoCapabilities.IsSizeSupported(_w, _h) ? "支持" : "不支持") + $" · {_w}×{_h}@{num3:0.#}fps " + (videoCapabilities.AreSizeAndRateSupported(_w, _h, num3) ? "支持" : "不支持");
-					}
-				}
-				catch (Exception ex2)
-				{
-					text3 = "(能力查询抛异常: " + ex2.GetType().Name + ")";
-				}
-				AppDebug.LogD("编码器 " + text2 + " · " + text3);
-				try
-				{
-					using Bitmap bitmap2 = DecodeToSize(firstFrame, _w, _h);
-					if (bitmap2 != null)
+						ct.ThrowIfCancellationRequested();
+						num4 = _encoder.DequeueInputBuffer(50000L);
+					} while (num4 < 0 && Environment.TickCount64 < inputDeadline);
+					if (num4 < 0) prepFailure = "等待首帧输入缓冲超时";
+					if (num4 >= 0)
 					{
-						int num4 = _encoder.DequeueInputBuffer(500000L);
-						if (num4 >= 0)
+						using ByteBuffer inputBuffer = _encoder.GetInputBuffer(num4);
+						if (inputBuffer == null)
 						{
-							byte[] array = (_semiPlanar ? BitmapToNv12(bitmap2, _w, _h, _mat) : BitmapToI420(bitmap2, _w, _h, _mat));
-							ByteBuffer inputBuffer = _encoder.GetInputBuffer(num4);
+							prepFailure = $"编码器取不到输入缓冲({_w}×{_h} 颜色格式 {_colorFormat})";
+						}
+						else
+						{
 							inputBuffer.Clear();
-							if (array.Length <= inputBuffer.Capacity())
+							int capacity = inputBuffer.Capacity();
+							if (firstBytes.Length > capacity)
 							{
-								inputBuffer.Put(array, 0, array.Length);
-								_encoder.QueueInputBuffer(num4, 0, array.Length, 0L, MediaCodecBufferFlags.None);
+								prepFailure = $"首帧输入缓冲不足(需 {firstBytes.Length} 字节,仅 {capacity})—— {_w}×{_h} 颜色格式 {_colorFormat}";
+							}
+							else
+							{
+								inputBuffer.Put(firstBytes, 0, firstBytes.Length);
+								_encoder.QueueInputBuffer(num4, 0, firstBytes.Length, 0L, MediaCodecBufferFlags.None);
 								skipFirst = true;
 							}
 						}
 					}
+					if (prepFailure == null)
+					{
+						long timestamp = Stopwatch.GetTimestamp();
+						double num6 = -100.0;
+						while (true)
+						{
+							ct.ThrowIfCancellationRequested();
+							MediaCodecInfoState mediaCodecInfoState = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 50000L);
+							if (mediaCodecInfoState == MediaCodecInfoState.OutputFormatChanged)
+							{
+								gotFormat = true;
+								break;
+							}
+							if (mediaCodecInfoState != MediaCodecInfoState.TryAgainLater && mediaCodecInfoState != MediaCodecInfoState.OutputBuffersChanged && mediaCodecInfoState >= (MediaCodecInfoState)0)
+							{
+								_encoder.ReleaseOutputBuffer((int)mediaCodecInfoState, false);
+							}
+							waited = (double)(Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency;
+							if (waited - num6 >= 3.0)
+							{
+								num6 = waited;
+								AppDebug.Log($"等待编码器输出格式…已 {waited:0.#} 秒(属正常现象,设备首次硬件编码较慢)");
+							}
+							if (waited > 12.0)
+							{
+								prepFailure = $"等待编码器输出格式超时(约 {waited:0.#} 秒)";
+								break;
+							}
+						}
+					}
+				}
+				catch (OperationCanceledException)
+				{
+					throw;
 				}
 				catch (Exception ex3)
 				{
-					AppDebug.Log("⚠ 提交首帧失败(继续等待编码器输出格式): " + ex3.Message);
-				}
-				long timestamp = Stopwatch.GetTimestamp();
-				double num5 = 0.0;
-				double num6 = -100.0;
-				while (!_muxerStarted)
-				{
 					ct.ThrowIfCancellationRequested();
-					MediaCodecInfoState mediaCodecInfoState = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 50000L);
-					if (mediaCodecInfoState == MediaCodecInfoState.OutputFormatChanged)
-					{
-						MediaFormat outputFormat = _encoder.OutputFormat;
-						try
-						{
-							_mat.ApplyTags(outputFormat);
-						}
-						catch (Exception ex4)
-						{
-							AppDebug.LogD("写色彩轨道标签失败:" + ex4.GetType().Name);
-						}
-						try
-						{
-							_trackIndex = outputFormat.GetInteger("muxer-track");
-						}
-						catch
-						{
-							_trackIndex = -1;
-						}
-						if (_trackIndex < 0)
-						{
-							_trackIndex = _muxer.AddTrack(outputFormat);
-						}
-						if (_trackIndex < 0)
-						{
-							throw new InvalidOperationException("无法获取 muxer track");
-						}
-						if (rotationDegrees != 0)
-						{
-							try
-							{
-								_muxer.SetOrientationHint(rotationDegrees);
-								AppDebug.LogD($"已写入旋转标记 {rotationDegrees}°");
-							}
-							catch (Exception ex5)
-							{
-								AppDebug.Log("⚠ 写旋转标记失败(" + ex5.Message + "),成片方向可能与源不一致");
-							}
-						}
-						if (!string.IsNullOrEmpty(audioSource))
-						{
-							try
-							{
-								_audioEx = new MediaExtractor();
-								_audioEx.SetDataSource(audioSource);
-								for (int j = 0; j < _audioEx.TrackCount; j++)
-								{
-									MediaFormat trackFormat = _audioEx.GetTrackFormat(j);
-									string text4 = null;
-									try
-									{
-										text4 = trackFormat.GetString("mime");
-									}
-									catch
-									{
-									}
-									if (text4 == null || !text4.StartsWith("audio/"))
-									{
-										continue;
-									}
-									_audioSrcTrack = j;
-									int num7 = 0;
-									int num8 = 0;
-									try
-									{
-										num7 = trackFormat.GetInteger("sample-rate");
-									}
-									catch
-									{
-									}
-									try
-									{
-										num8 = trackFormat.GetInteger("channel-count");
-									}
-									catch
-									{
-									}
-									MediaFormat mediaFormat2 = MediaFormat.CreateAudioFormat(text4, num7, num8);
-									int value3 = 0;
-									try
-									{
-										ByteBuffer byteBuffer = trackFormat.GetByteBuffer("csd-0");
-										if (byteBuffer != null)
-										{
-											byteBuffer.Rewind();
-											int num9 = byteBuffer.Remaining();
-											byte[] array2 = new byte[num9];
-											byteBuffer.Get(array2, 0, num9);
-											mediaFormat2.SetByteBuffer("csd-0", ByteBuffer.Wrap(array2));
-											value3 = num9;
-										}
-									}
-									catch (Exception ex6)
-									{
-										AppDebug.Log("读 csd-0 失败: " + ex6.Message);
-									}
-									_audioTrackIndex = _muxer.AddTrack(mediaFormat2);
-									AudioNote = $"直通 {text4} {num7}Hz {num8}声道 csd-0={value3}字节";
-									AppDebug.LogD($"音频轨已加入(直通): {text4} {num7}Hz {num8}声道 csd-0={value3}字节");
-									break;
-								}
-								if (_audioTrackIndex < 0)
-								{
-									AudioNote = "源文件没有音频轨(无声)";
-									AppDebug.Log("源文件不含音频轨,输出视频将不含音频");
-									_audioEx.Dispose();
-									_audioEx = null;
-								}
-							}
-							catch (Exception ex7)
-							{
-								AudioNote = $"源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]})";
-								AppDebug.Log($"⚠ 源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]}),成片将不含音频");
-								try
-								{
-									_audioEx?.Dispose();
-								}
-								catch
-								{
-								}
-								_audioEx = null;
-								_audioTrackIndex = -1;
-							}
-						}
-						_muxer.Start();
-						_muxerStarted = true;
-						break;
-					}
-					if (mediaCodecInfoState != MediaCodecInfoState.TryAgainLater && mediaCodecInfoState != MediaCodecInfoState.OutputBuffersChanged && mediaCodecInfoState >= (MediaCodecInfoState)0)
-					{
-						_encoder.ReleaseOutputBuffer((int)mediaCodecInfoState, false);
-					}
-					num5 = (double)(Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency;
-					if (num5 - num6 >= 3.0)
-					{
-						num6 = num5;
-						AppDebug.Log($"等待编码器输出格式…已 {num5:0.#} 秒(属正常现象,设备首次硬件编码较慢)");
-					}
-					if (num5 > 12.0)
-					{
-						break;
-					}
+					prepFailure = $"{wantEnc ?? "默认编码器"} 首帧/等待格式失败({ex3.GetType().Name}: {ex3.Message.Split('\n')[0]})";
+					prepException = ex3;
 				}
-				if (_muxerStarted)
+				if (!gotFormat)
 				{
-					value = num5;
-					break;
+					lastEncoderName = DescribeEncoderName(_encoder);
+					lastColorFormats = DescribeEncoderColorFormats(_encoder, mime);
+					lastFailure = prepFailure ?? "编码器未返回输出格式";
+					lastException = prepException;
+					AppDebug.Log($"⚠ 编码器候选 {wantEnc ?? "默认编码器"} 颜色格式 {_colorFormat} 不可用({lastFailure})" + ((i + 1 < attempts.Count) ? " → 释放旧编码器并尝试下一个候选" : ""));
+					ReleaseEncoder();
+					continue;
 				}
-				if (i + 1 < list.Count)
-				{
-					AppDebug.Log($"⚠ 等待编码器输出格式超时(约 {num5:0.#} 秒)→ 自动尝试下一种编码配置");
-				}
+				formatWaitSeconds = waited;
+				// 已收到输出格式:以下建立 muxer 轨道/音频/旋转并 Start。此阶段及之后出错直接抛出,不再换编码器重试。
+				using MediaFormat outputFormat = _encoder.OutputFormat;
+				StartMuxer(outputFormat, rotationDegrees, audioSource, ct);
+				break;
+			}
+			// A device can also advertise a size but fail Configure/Start/first frame.
+			// Only fall back before the video track is committed. No queues are replayed.
+			int nominal = Math.Max(1, (int)Math.Round(_timebase.TimelineFps));
+			if (!_muxerStarted && upscale && SoftwareHevc.Available &&
+				VideoUpscalePolicy.FitsSoftwareHevc(_w, _h, nominal))
+			{
+				ct.ThrowIfCancellationRequested();
+				ReleaseEncoder();
+				MemoryGuard.Require(VideoUpscalePolicy.HevcReserve((long)_w * _h), "HEVC 软件编码");
+				_colorFormat = 19;
+				_semiPlanar = false;
+				skipFirst = false;
+				_software = new SoftwareHevc(_w, _h, nominal, quality,
+					_mat.Standard == 1 || (_mat.Standard == 0 && Math.Max(_w, _h) >= 720),
+					_mat.Range == 1, out var headers);
+				using var format = MediaFormat.CreateVideoFormat("video/hevc", _w, _h);
+				using var csd = ByteBuffer.Wrap(headers);
+				format.SetByteBuffer("csd-0", csd);
+				format.SetInteger("frame-rate", nominal);
+				StartMuxer(format, rotationDegrees, audioSource, ct);
 			}
 			if (!_muxerStarted)
 			{
-				string value4 = "?";
-				string value5 = "?";
-				try
-				{
-					value4 = _encoder.CodecInfo?.Name ?? "?";
-				}
-				catch
-				{
-				}
-				try
-				{
-					MediaCodecInfo.CodecCapabilities codecCapabilities = _encoder.CodecInfo?.GetCapabilitiesForType("video/avc");
-					if (codecCapabilities?.ColorFormats != null)
-					{
-						value5 = string.Join(",", codecCapabilities.ColorFormats);
-					}
-				}
-				catch
-				{
-				}
-				throw new InvalidOperationException($"编码器等了 12 秒仍没有输出格式,无法合帧({_w}×{_h} @{_fps}fps,颜色格式 {_colorFormat})。编码器 {value4},上报支持的颜色格式 [{value5}]。" + "通常为设备的硬件编码器不支持该「尺寸 / 帧率 / 颜色格式」组合 —— 可调小处理分辨率上限,或关闭补帧(降低输出帧率)后重试");
+				string message = $"编码器无法就绪,无法合帧({_w}×{_h} @{_fps}fps,颜色格式 {_colorFormat})。"
+					+ ((lastFailure != null) ? ("最后失败: " + lastFailure + "。") : "")
+					+ $"编码器 {lastEncoderName},上报支持的颜色格式 [{lastColorFormats}]。"
+					+ "通常为设备的硬件编码器不支持该「尺寸 / 帧率 / 颜色格式」组合 —— 可调小处理分辨率上限,或关闭补帧(降低输出帧率)后重试";
+				throw (lastException != null) ? new InvalidOperationException(message, lastException) : new InvalidOperationException(message);
 			}
-			AppDebug.LogD($"muxer 就绪 track={_trackIndex}(等编码器格式 {value:0.##} 秒)");
+			AppDebug.LogD($"muxer 就绪 track={_trackIndex}(等编码器格式 {formatWaitSeconds:0.##} 秒)");
 			_skipFirst = skipFirst;
 			_timebase.Reset();
 			if (skipFirst)
 			{
 				_timebase.NoteAlreadyQueuedFirst(0L);
 			}
+		}
+
+		private void StartMuxer(MediaFormat outputFormat, int rotationDegrees, string? audioSource, CancellationToken ct)
+		{
+			try
+			{
+				_mat.ApplyTags(outputFormat);
+			}
+			catch (Exception ex4)
+			{
+				AppDebug.LogD("写色彩轨道标签失败:" + ex4.GetType().Name);
+			}
+			try
+			{
+				_trackIndex = outputFormat.GetInteger("muxer-track");
+			}
+			catch
+			{
+				_trackIndex = -1;
+			}
+			if (_trackIndex < 0)
+			{
+				_trackIndex = _muxer.AddTrack(outputFormat);
+			}
+			if (_trackIndex < 0)
+			{
+				throw new InvalidOperationException("无法获取 muxer track");
+			}
+			if (rotationDegrees != 0)
+			{
+				try
+				{
+					_muxer.SetOrientationHint(rotationDegrees);
+					AppDebug.LogD($"已写入旋转标记 {rotationDegrees}°");
+				}
+				catch (Exception ex5)
+				{
+					AppDebug.Log("⚠ 写旋转标记失败(" + ex5.Message + "),成片方向可能与源不一致");
+				}
+			}
+			if (!string.IsNullOrEmpty(audioSource))
+			{
+				try
+				{
+					_audioEx = new MediaExtractor();
+					_audioEx.SetDataSource(audioSource);
+					for (int j = 0; j < _audioEx.TrackCount; j++)
+					{
+						MediaFormat trackFormat = _audioEx.GetTrackFormat(j);
+						string text4 = null;
+						try
+						{
+							text4 = trackFormat.GetString("mime");
+						}
+						catch
+						{
+						}
+						if (text4 == null || !text4.StartsWith("audio/"))
+						{
+							continue;
+						}
+						_audioSrcTrack = j;
+						int num7 = 0;
+						int num8 = 0;
+						try
+						{
+							num7 = trackFormat.GetInteger("sample-rate");
+						}
+						catch
+						{
+						}
+						try
+						{
+							num8 = trackFormat.GetInteger("channel-count");
+						}
+						catch
+						{
+						}
+						MediaFormat mediaFormat2 = MediaFormat.CreateAudioFormat(text4, num7, num8);
+						int value3 = 0;
+						try
+						{
+							ByteBuffer byteBuffer = trackFormat.GetByteBuffer("csd-0");
+							if (byteBuffer != null)
+							{
+								byteBuffer.Rewind();
+								int num9 = byteBuffer.Remaining();
+								byte[] array2 = new byte[num9];
+								byteBuffer.Get(array2, 0, num9);
+								mediaFormat2.SetByteBuffer("csd-0", ByteBuffer.Wrap(array2));
+								value3 = num9;
+							}
+						}
+						catch (Exception ex6)
+						{
+							AppDebug.Log("读 csd-0 失败: " + ex6.Message);
+						}
+						_audioTrackIndex = _muxer.AddTrack(mediaFormat2);
+						AudioNote = $"直通 {text4} {num7}Hz {num8}声道 csd-0={value3}字节";
+						AppDebug.LogD($"音频轨已加入(直通): {text4} {num7}Hz {num8}声道 csd-0={value3}字节");
+						break;
+					}
+					if (_audioTrackIndex < 0)
+					{
+						AudioNote = "源文件没有音频轨(无声)";
+						AppDebug.Log("源文件不含音频轨,输出视频将不含音频");
+						ReleaseExtractor(_audioEx);
+						_audioEx = null;
+					}
+				}
+				catch (Exception ex7)
+				{
+					AudioNote = $"源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]})";
+					AppDebug.Log($"⚠ 源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]}),成片将不含音频");
+					try
+					{
+						ReleaseExtractor(_audioEx);
+					}
+					catch
+					{
+					}
+					_audioEx = null;
+					_audioTrackIndex = -1;
+				}
+			}
+			ct.ThrowIfCancellationRequested();
+			_muxer.Start();
+			_muxerStarted = true;
+		}
+
+		private void ReleaseEncoder()
+		{
+			MediaCodec encoder = _encoder;
+			_encoder = null;
+			if (encoder == null)
+			{
+				return;
+			}
+			try
+			{
+				encoder.Stop();
+			}
+			catch
+			{
+			}
+			try
+			{
+				encoder.Release();
+			}
+			catch
+			{
+			}
+			finally
+			{
+				encoder.Dispose();
+			}
+		}
+
+		private List<(string? Encoder, int ColorFormat, bool Software, int Rate, string Mime)> BuildEncodeAttempts()
+		{
+			var attempts = new List<(string?, int, bool, int, string)>();
+			// Hardware first. Some codecs under-report throughput or reject a supported
+			// rate at Configure. Retry nominal rates without changing frame count or PTS.
+			foreach (var cap in GetVideoEncoderCapabilities())
+			{
+				if (cap.Video != null)
+				{
+					try { if (!cap.Video.IsSizeSupported(_w, _h) && !WasProbed(cap, _w, _h)) continue; }
+					catch { /* Unknown capability: try Configure. */ }
+				}
+				var rates = new[] { _fps, 120, 60, 30, 24, 15 }.Where(f => f <= _fps).Distinct();
+				int fallback = rates.FirstOrDefault(f => f < _fps && SupportsVideoSize(cap, _w, _h, f));
+				if (fallback == 0 && _fps > 30) fallback = 30;
+				foreach (int rate in new[] { _fps, fallback }.Where(f => f > 0).Distinct())
+					foreach (int format in cap.Formats)
+						attempts.Add((cap.Name, format, cap.Software, rate, cap.Mime));
+			}
+			if (attempts.Count == 0)
+			{
+				// Even a missing/negative capability report gets a real codec attempt.
+				foreach (int rate in new[] { _fps, Math.Min(30, _fps) }.Distinct())
+					foreach (int format in new[] { 21, 19 }) attempts.Add((null, format, false, rate, "video/avc"));
+			}
+			return attempts;
+		}
+
+		private byte[] BuildFirstFrameBytes(Bitmap? firstDecoded, SKBitmap? firstScaled, SKBitmap? firstBitmap, byte[]? firstPlanes)
+		{
+			if (firstPlanes != null)
+			{
+				return PackForEncoder(firstPlanes, 0);
+			}
+			if (firstBitmap != null)
+			{
+				_encoderScratch = SkiaToYuv420(firstScaled ?? firstBitmap, _semiPlanar, _mat, _encoderScratch);
+				return _encoderScratch;
+			}
+			if (firstDecoded == null)
+			{
+				throw new InvalidOperationException("首帧解码失败");
+			}
+			return _semiPlanar ? BitmapToNv12(firstDecoded, _w, _h, _mat) : BitmapToI420(firstDecoded, _w, _h, _mat);
 		}
 
 		public void FeedBatch(IReadOnlyList<string> frames, IReadOnlyList<double>? durations, CancellationToken ct)
@@ -1033,7 +1263,7 @@ public static class MediaFrameIO
 						continue;
 					}
 					int i2 = i;
-					FeedFrame(() => (!_semiPlanar) ? BitmapToI420(target, _w, _h, _mat) : BitmapToNv12(target, _w, _h, _mat), durations, i2);
+					FeedFrame(() => (!_semiPlanar) ? BitmapToI420(target, _w, _h, _mat) : BitmapToNv12(target, _w, _h, _mat), durations, i2, ct);
 				}
 				finally
 				{
@@ -1086,7 +1316,7 @@ public static class MediaFrameIO
 						try
 						{
 							bmp.Dispose();
-							FeedFrame(() => _encoderScratch = SkiaToYuv420(scaled, _semiPlanar, _mat, _encoderScratch), durations, i2);
+							FeedFrame(() => _encoderScratch = SkiaToYuv420(scaled, _semiPlanar, _mat, _encoderScratch), durations, i2, ct);
 						}
 						finally
 						{
@@ -1099,7 +1329,7 @@ public static class MediaFrameIO
 					}
 					using (bmp)
 					{
-						FeedFrame(() => _encoderScratch = SkiaToYuv420(bmp, _semiPlanar, _mat, _encoderScratch), durations, i2);
+						FeedFrame(() => _encoderScratch = SkiaToYuv420(bmp, _semiPlanar, _mat, _encoderScratch), durations, i2, ct);
 					}
 				}
 			}
@@ -1159,55 +1389,57 @@ public static class MediaFrameIO
 		private byte[]? _encoderScratch;
 		private bool _reportedPlanar;
 
-		internal bool CanFeedPlanar(int width, int height) =>
-			!_skipFirst && width == _w && height == _h && _mat.Name == ColorMat.Default.Name;
+		private byte[] PackForEncoder(byte[] planes, int offset)
+		{
+			int area = checked(_w * _h);
+			var target = _encoderScratch ??= new byte[checked(area * 3 / 2)];
+			PlaneLayout.ForEncoder(planes.AsSpan(offset), target, area, _semiPlanar);
+			return target;
+		}
 
-		// ALH 输出按 I420 连续排列。直接在 MediaCodec 输入缓冲写入，NV12 仅需交错 UV。
-		internal void FeedPlanar(byte[] planes, int offset, double duration, CancellationToken ct)
+		private readonly double[] _duration = new double[1];
+
+		// The queue owns both kinds of input until this call returns.
+		internal void FeedBorrowed(SKBitmap? bmp, byte[]? planes, double duration, bool last, CancellationToken ct, bool repeatOutput = false)
 		{
 			ct.ThrowIfCancellationRequested();
-			if (!_reportedPlanar)
+			_duration[0] = duration;
+			if (planes != null && !_reportedPlanar)
 			{
 				_reportedPlanar = true;
 				AppDebug.LogD("ALH Frame YUV420 直通编码 " + (_semiPlanar ? "NV12" : "I420"));
 			}
-			FeedFrame(() => planes, new[] { duration }, 0, offset);
+			if (BeginBatch(1, _duration) != 0) return;
+			// The ordered queue marks only byte-identical, retained SR outputs.
+			// Queue a new sample at this frame's own PTS without a second RGB → YUV conversion.
+			if (repeatOutput && planes == null && _encoderScratch is { } previous)
+			{
+				FeedFrame(() => previous, _duration, 0, ct);
+				return;
+			}
+			if (planes != null)
+			{
+				// Retain only the final frame in encoder layout for VFR tail holds.
+				if (last) FeedFrame(() => PackForEncoder(planes, 0), _duration, 0, ct);
+				else FeedFrame(() => planes, _duration, 0, ct, 0);
+				return;
+			}
+			using var sized = bmp.Width == _w && bmp.Height == _h ? null : ScaleTo(bmp, _w, _h);
+			FeedFrame(() => _encoderScratch = SkiaToYuv420(sized ?? bmp, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
 		}
 
-		private void FeedFrame(Func<byte[]> toYuv, IReadOnlyList<double>? durations, int i, int planarOffset = -1)
+		private unsafe void FeedFrame(Func<byte[]> toYuv, IReadOnlyList<double>? durations, int i, CancellationToken ct, int planarOffset = -1)
 		{
-			int num = -1;
-			long timestamp = Stopwatch.GetTimestamp();
-			while (num < 0)
+			if (_software != null)
 			{
-				num = _encoder.DequeueInputBuffer(20000L);
-				if (num >= 0)
-				{
-					break;
-				}
-				while (true)
-				{
-					MediaCodecInfoState mediaCodecInfoState = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 0L);
-					if (mediaCodecInfoState == MediaCodecInfoState.TryAgainLater)
-					{
-						break;
-					}
-					if (mediaCodecInfoState != MediaCodecInfoState.OutputFormatChanged && mediaCodecInfoState >= (MediaCodecInfoState)0)
-					{
-						ByteBuffer outputBuffer = _encoder.GetOutputBuffer((int)mediaCodecInfoState);
-						if (_bufferInfo.Size > 0 && _muxerStarted)
-						{
-							_muxer.WriteSampleData(_trackIndex, outputBuffer, _bufferInfo);
-						}
-						_encoder.ReleaseOutputBuffer((int)mediaCodecInfoState, false);
-					}
-				}
-				if ((double)(Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency > 5.0)
-				{
-					throw new InvalidOperationException($"编码器 5 秒拿不到输入缓冲(已喂 {FedFrames} 帧)");
-				}
+				if (planarOffset > 0) throw new InvalidOperationException("HEVC 需要单帧 I420 输入");
+				_software.Write(toYuv(), _timebase.PeekNextPtsUs(), _muxer, _trackIndex, _bufferInfo, ct);
+				_timebase.Commit(durations, i);
+				FedFrames++;
+				return;
 			}
-			ByteBuffer inputBuffer = _encoder.GetInputBuffer(num);
+			int num = DequeueInputForTail(5000, ct);
+			using ByteBuffer inputBuffer = _encoder.GetInputBuffer(num);
 			byte[] array = toYuv();
 			inputBuffer.Clear();
 			int num2 = inputBuffer.Capacity();
@@ -1216,7 +1448,14 @@ public static class MediaFrameIO
 			int offset = Math.Max(0, planarOffset);
 			if (size > num2 || offset > array.Length - size)
 				throw new InvalidOperationException($"编码器输入缓冲不足(需 {size} 字节,仅 {num2})—— {_w}×{_h} 颜色格式 {_colorFormat}");
-			if (planarOffset >= 0 && _semiPlanar)
+			nint address = inputBuffer.IsDirect ? inputBuffer.GetDirectBufferAddress() : 0;
+			if (address != 0)
+			{
+				var dest = new Span<byte>((void*)address, size);
+				if (planarOffset >= 0) PlaneLayout.ForEncoder(array.AsSpan(offset, size), dest, luma, _semiPlanar);
+				else array.AsSpan(offset, size).CopyTo(dest);
+			}
+			else if (planarOffset >= 0 && _semiPlanar)
 			{
 				inputBuffer.Put(array, offset, luma);
 				int u = offset + luma;
@@ -1233,125 +1472,94 @@ public static class MediaFrameIO
 			long ptsUs = _timebase.PeekNextPtsUs();
 			_encoder.QueueInputBuffer(num, 0, size, ptsUs, MediaCodecBufferFlags.None);
 			_timebase.Commit(durations, i);
-			while (true)
-			{
-				MediaCodecInfoState mediaCodecInfoState2 = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 0L);
-				if (mediaCodecInfoState2 == MediaCodecInfoState.TryAgainLater)
-				{
-					break;
-				}
-				if (mediaCodecInfoState2 == MediaCodecInfoState.OutputFormatChanged)
-				{
-					if (!_muxerStarted)
-					{
-						_trackIndex = _encoder.OutputFormat.GetInteger("muxer-track");
-						try
-						{
-							_mat.ApplyTags(_encoder.OutputFormat);
-						}
-						catch
-						{
-						}
-						_muxer.AddTrack(_encoder.OutputFormat);
-						_muxer.Start();
-						_muxerStarted = true;
-						AudioNote = "编码中途才建轨,音频轨来不及加入(无声)";
-					}
-				}
-				else if (mediaCodecInfoState2 >= (MediaCodecInfoState)0)
-				{
-					ByteBuffer outputBuffer2 = _encoder.GetOutputBuffer((int)mediaCodecInfoState2);
-					if (_bufferInfo.Size > 0 && _muxerStarted)
-					{
-						_muxer.WriteSampleData(_trackIndex, outputBuffer2, _bufferInfo);
-					}
-					_encoder.ReleaseOutputBuffer((int)mediaCodecInfoState2, false);
-				}
-			}
+			GC.KeepAlive(inputBuffer);
+			DrainEncoderOutputsNonBlocking(ct, Environment.TickCount64 + 5000);
 			FedFrames++;
 		}
 
-		/// <summary>把编码器已排队的输出非阻塞写进 muxer(尾部补帧等待输入缓冲时防止输出缓冲反压)。</summary>
-		private void DrainEncoderOutputsNonBlocking()
+		private bool WriteOutput(int index)
 		{
-			while (true)
+			try
 			{
-				MediaCodecInfoState state = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 0L);
-				if (state == MediaCodecInfoState.TryAgainLater)
+				if (_bufferInfo.Size > 0 && (_bufferInfo.Flags & MediaCodecBufferFlags.CodecConfig) == 0)
 				{
-					break;
+					using var output = _encoder.GetOutputBuffer(index);
+					_muxer.WriteSampleData(_trackIndex, output, _bufferInfo);
+					JobMetrics.Encoded();
 				}
-				if (state >= (MediaCodecInfoState)0)
-				{
-					ByteBuffer outputBuffer = _encoder.GetOutputBuffer((int)state);
-					if (_bufferInfo.Size > 0 && _muxerStarted)
-					{
-						_muxer.WriteSampleData(_trackIndex, outputBuffer, _bufferInfo);
-					}
-					_encoder.ReleaseOutputBuffer((int)state, false);
-				}
+				return (_bufferInfo.Flags & MediaCodecBufferFlags.EndOfStream) != 0;
+			}
+			finally { _encoder.ReleaseOutputBuffer(index, false); }
+		}
+
+		private void DrainEncoderOutputsNonBlocking(CancellationToken ct, long deadline)
+		{
+			for (int packet = 0; packet < 32; packet++)
+			{
+				CodecDeadline.Check(ct, Environment.TickCount64, deadline, "排空编码输出");
+				int index = _encoder.DequeueOutputBuffer(_bufferInfo, 0L);
+				if (index == (int)MediaCodecInfoState.TryAgainLater) return;
+				if (index >= 0 && WriteOutput(index))
+					throw new InvalidOperationException("编码器提前结束");
 			}
 		}
 
-		private int DequeueInputForTail(long timeoutMs)
+		private int DequeueInputForTail(long timeoutMs, CancellationToken ct)
 		{
-			long deadline = Environment.TickCount64 + Math.Max(1L, timeoutMs);
+			long deadline = Environment.TickCount64 + timeoutMs;
 			while (true)
 			{
+				CodecDeadline.Check(ct, Environment.TickCount64, deadline, "获取编码输入");
 				int idx = _encoder.DequeueInputBuffer(20000L);
-				if (idx >= 0)
-				{
-					return idx;
-				}
-				DrainEncoderOutputsNonBlocking();
-				if (Environment.TickCount64 >= deadline)
-				{
-					return -1;
-				}
+				if (idx >= 0) return idx;
+				DrainEncoderOutputsNonBlocking(ct, deadline);
 			}
 		}
 
 		public void Finish(string? lastFrame, CancellationToken ct)
 		{
+			ct.ThrowIfCancellationRequested();
 			long presentationUs = _timebase.EndUs;
 			List<long> tailPlan = _timebase.PlanTailHold();
 			try
 			{
-				if (tailPlan.Count == 0)
+				if (PreserveFrameCount)
+				{
+					AppDebug.LogD($"保留源帧数，尾帧结束时间 {presentationUs} μs");
+				}
+				else if (tailPlan.Count == 0)
 				{
 					if (_timebase.QueuedFrames > 0)
 					{
 						AppDebug.LogD($"尾部保持: 末帧 {_timebase.LastQueuedPtsUs / 1000000.0:0.####}s 起保持 {_timebase.TailHoldUs / 1000.0:0.#}ms,与上一间隔({_timebase.PrevDeltaUs / 1000.0:0.#}ms)一致,无需补帧(容器时长目标 {presentationUs / 1000000.0:0.###} 秒)");
 					}
 				}
-				else if (string.IsNullOrEmpty(lastFrame) || _timebase.QueuedFrames <= 0)
+				else if ((string.IsNullOrEmpty(lastFrame) && _encoderScratch == null) || _timebase.QueuedFrames <= 0)
 				{
 					AppDebug.Log($"⚠ 缺少尾部保持参考帧(末帧需保持 {_timebase.TailHoldUs / 1000.0:0.#}ms,应补 {tailPlan.Count} 帧):成片末尾时长可能偏差");
 				}
 				else
 				{
-					using Bitmap bitmap = DecodeToSize(lastFrame, _w, _h);
-					if (bitmap == null)
+					// Memory-mode tail was the last RGB frame fed; reuse its exact encoder bytes.
+					using Bitmap bitmap = string.IsNullOrEmpty(lastFrame) ? null : DecodeToSize(lastFrame, _w, _h);
+					if (bitmap == null && !string.IsNullOrEmpty(lastFrame))
 					{
 						AppDebug.Log("⚠ 尾部保持参考帧解码失败:成片末帧将按上一自然间隔收尾,时长可能与源片有偏差");
 					}
 					else
 					{
-						byte[] array = (_semiPlanar ? BitmapToNv12(bitmap, _w, _h, _mat) : BitmapToI420(bitmap, _w, _h, _mat));
+						byte[] array = bitmap == null ? _encoderScratch : (_semiPlanar ? BitmapToNv12(bitmap, _w, _h, _mat) : BitmapToI420(bitmap, _w, _h, _mat));
 						int queued = 0;
 						for (int t = 0; t < tailPlan.Count; t++)
 						{
-							int num = DequeueInputForTail(500L);
-							if (num < 0)
-							{
-								break;
-							}
-							ByteBuffer inputBuffer = _encoder.GetInputBuffer(num);
+							int num = DequeueInputForTail(5000, ct);
+							using ByteBuffer inputBuffer = _encoder.GetInputBuffer(num);
 							inputBuffer.Clear();
-							int num2 = Math.Min(array.Length, inputBuffer.Capacity());
+							int num2 = array.Length;
+							if (num2 > inputBuffer.Capacity()) throw new InvalidOperationException("编码尾帧缓冲不足");
 							inputBuffer.Put(array, 0, num2);
 							_encoder.QueueInputBuffer(num, 0, num2, tailPlan[t], MediaCodecBufferFlags.None);
-							DrainEncoderOutputsNonBlocking();
+							DrainEncoderOutputsNonBlocking(ct, Environment.TickCount64 + 5000);
 							queued++;
 							_tailHoldFrames++;
 						}
@@ -1371,10 +1579,11 @@ public static class MediaFrameIO
 					}
 				}
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (ex is not (OperationCanceledException or TimeoutException))
 			{
-				AppDebug.Log("⚠ 尾部保持补帧失败(成片末尾时长可能偏差): " + ex.Message);
+				throw new InvalidOperationException("尾部编码失败", ex);
 			}
+			ct.ThrowIfCancellationRequested();
 			if (_audioEx != null && _audioTrackIndex >= 0)
 			{
 				int num3 = WriteAudioSamples(_muxer, _audioTrackIndex, _audioEx, _audioSrcTrack, presentationUs, ct);
@@ -1383,59 +1592,45 @@ public static class MediaFrameIO
 			}
 			try
 			{
-				_audioEx?.Dispose();
+				ReleaseExtractor(_audioEx);
 			}
 			catch
 			{
 			}
 			_audioEx = null;
-			int num4 = DequeueInputForTail(500L);
-			if (num4 >= 0)
+			JobMetrics.Stage("等待编码器结束");
+			if (_software == null)
 			{
-				using ByteBuffer byteBuffer = _encoder.GetInputBuffer(num4);
-				byteBuffer?.Clear();
-				_encoder.QueueInputBuffer(num4, 0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream);
+				int eosIndex = DequeueInputForTail(5000, ct);
+				_encoder.QueueInputBuffer(eosIndex, 0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream);
+				long deadline = Environment.TickCount64 + 20000;
+				bool received = false;
+				while (!received)
+				{
+					CodecDeadline.Check(ct, Environment.TickCount64, deadline, "等待编码 EOS");
+					int index = _encoder.DequeueOutputBuffer(_bufferInfo, 100000L);
+					if (index >= 0) received = WriteOutput(index);
+				}
+				ct.ThrowIfCancellationRequested();
+				CodecDeadline.RequireComplete(eosIndex >= 0, received, _muxerStarted);
 			}
-			long timestamp = Stopwatch.GetTimestamp();
-			bool flag = false;
-			while (!flag)
+			else if (!_muxerStarted || FedFrames == 0 || FedFrames != _timebase.QueuedFrames)
 			{
-				MediaCodecInfoState mediaCodecInfoState = (MediaCodecInfoState)_encoder.DequeueOutputBuffer(_bufferInfo, 100000L);
-				if (mediaCodecInfoState == MediaCodecInfoState.OutputFormatChanged)
-				{
-					continue;
-				}
-				if (mediaCodecInfoState == MediaCodecInfoState.TryAgainLater)
-				{
-					if ((double)(Stopwatch.GetTimestamp() - timestamp) / (double)Stopwatch.Frequency > 20.0)
-					{
-						AppDebug.Log($"⚠ 清空编码器缓冲超时 20 秒仍未见 EOS,可能少最后几帧({_w}×{_h})");
-						break;
-					}
-				}
-				else if (mediaCodecInfoState >= (MediaCodecInfoState)0)
-				{
-					ByteBuffer outputBuffer = _encoder.GetOutputBuffer((int)mediaCodecInfoState);
-					if (_bufferInfo.Size > 0 && _muxerStarted)
-					{
-						_muxer.WriteSampleData(_trackIndex, outputBuffer, _bufferInfo);
-					}
-					bool num5 = (_bufferInfo.Flags & MediaCodecBufferFlags.EndOfStream) != 0;
-					_encoder.ReleaseOutputBuffer((int)mediaCodecInfoState, false);
-					if (num5)
-					{
-						flag = true;
-					}
-				}
-			}
-			if (!flag)
-			{
-				AppDebug.Log("⚠ 未见编码器 EOS 标志,成片结尾可能不完整");
+				throw new InvalidOperationException("HEVC 软件编码未写完全部画面");
 			}
 			if (_muxerStarted)
 			{
+				// MediaMuxer MP4 uses a zero-sized EOS sample to specify the
+				// duration of the last video sample without adding a picture.
+				if (PreserveFrameCount && _timebase.QueuedFrames > 0)
+				{
+					using var end = ByteBuffer.AllocateDirect(1);
+					_bufferInfo.Set(0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream);
+					_muxer.WriteSampleData(_trackIndex, end, _bufferInfo);
+				}
 				_muxer.Stop();
 			}
+			ct.ThrowIfCancellationRequested();
 			_ok = true;
 			try
 			{
@@ -1473,7 +1668,7 @@ public static class MediaFrameIO
 			_disposed = true;
 			try
 			{
-				_audioEx?.Dispose();
+				ReleaseExtractor(_audioEx);
 			}
 			catch
 			{
@@ -1485,20 +1680,9 @@ public static class MediaFrameIO
 			catch
 			{
 			}
-			try
-			{
-				_encoder?.Stop();
-			}
-			catch
-			{
-			}
-			try
-			{
-				_encoder?.Release();
-			}
-			catch
-			{
-			}
+			ReleaseEncoder();
+			_software?.Dispose();
+			_software = null;
 			ReleasePixelScratch();
 			if (_ok)
 			{
@@ -1518,9 +1702,7 @@ public static class MediaFrameIO
 		}
 	}
 
-	public const string FrameExt = ".jpg";
-
-	public const int FrameJpegQuality = 95;
+	public const string FrameExt = ".png";
 
 	[ThreadStatic]
 	private static byte[]? _yPlane;
@@ -1592,13 +1774,13 @@ public static class MediaFrameIO
 
 	public static string FrameFileName(int index)
 	{
-		return $"frame_{index:D5}{".jpg"}";
+		return $"frame_{index:D5}{FrameExt}";
 	}
 
 	public static void SaveFrame(SKBitmap bmp, string path)
 	{
 		using SKImage sKImage = SKImage.FromBitmap(bmp);
-		using SKData sKData = sKImage.Encode(SKEncodedImageFormat.Jpeg, 95);
+		using SKData sKData = sKImage.Encode(SKEncodedImageFormat.Png, 100);
 		using FileStream fileStream = File.Create(path);
 		sKData.SaveTo(fileStream);
 	}
@@ -1646,12 +1828,26 @@ public static class MediaFrameIO
 		}
 	}
 
+	private static void ReleaseExtractor(MediaExtractor? extractor)
+	{
+		if (extractor == null) return;
+		try { extractor.Release(); }
+		finally { extractor.Dispose(); }
+	}
+
+	private sealed class ExtractorOwner : IDisposable
+	{
+		internal readonly MediaExtractor Value = new();
+		public void Dispose() => ReleaseExtractor(Value);
+	}
+
 	public static List<long> ReadSortedPts(string videoPath, int maxSamples = 100000)
 	{
 		List<long> list = new List<long>();
 		try
 		{
-			using MediaExtractor mediaExtractor = new MediaExtractor();
+			using var owner = new ExtractorOwner();
+			var mediaExtractor = owner.Value;
 			mediaExtractor.SetDataSource(videoPath);
 			int num = -1;
 			for (int i = 0; i < mediaExtractor.TrackCount; i++)
@@ -1707,7 +1903,8 @@ public static class MediaFrameIO
 		try
 		{
 			long num = ProbeDurationMs(videoPath) * 1000;
-			using MediaExtractor mediaExtractor = new MediaExtractor();
+			using var owner = new ExtractorOwner();
+			var mediaExtractor = owner.Value;
 			mediaExtractor.SetDataSource(videoPath);
 			int num2 = -1;
 			for (int i = 0; i < mediaExtractor.TrackCount; i++)
@@ -1809,7 +2006,8 @@ public static class MediaFrameIO
 	{
 		try
 		{
-			using MediaExtractor mediaExtractor = new MediaExtractor();
+			using var owner = new ExtractorOwner();
+			var mediaExtractor = owner.Value;
 			mediaExtractor.SetDataSource(videoPath);
 			for (int i = 0; i < mediaExtractor.TrackCount; i++)
 			{
@@ -1841,67 +2039,6 @@ public static class MediaFrameIO
 		{
 		}
 		return (w: 0, h: 0);
-	}
-
-	public static int MaxEncodableFps(int w, int h)
-	{
-		if (w <= 0 || h <= 0)
-		{
-			return 0;
-		}
-		MediaCodec mediaCodec = null;
-		try
-		{
-			mediaCodec = MediaCodec.CreateEncoderByType("video/avc");
-			MediaCodecInfo.VideoCapabilities videoCapabilities = mediaCodec?.CodecInfo?.GetCapabilitiesForType("video/avc")?.VideoCapabilities;
-			if (videoCapabilities == null)
-			{
-				return 0;
-			}
-			try
-			{
-				if (!videoCapabilities.IsSizeSupported(w, h))
-				{
-					return 0;
-				}
-			}
-			catch
-			{
-			}
-			int[] array = new int[11]
-			{
-				480, 300, 240, 200, 120, 100, 60, 50, 30, 25,
-				24
-			};
-			foreach (int num in array)
-			{
-				try
-				{
-					if (videoCapabilities.AreSizeAndRateSupported(w, h, num))
-					{
-						return num;
-					}
-				}
-				catch
-				{
-				}
-			}
-			return 0;
-		}
-		catch
-		{
-			return 0;
-		}
-		finally
-		{
-			try
-			{
-				mediaCodec?.Release();
-			}
-			catch
-			{
-			}
-		}
 	}
 
 	public static async Task<List<long>> ExtractFramesAsync(string videoPath, string frameDir, double? fpsHint, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int pctBase = 0, int pctRange = 30)
@@ -2111,8 +2248,41 @@ public static class MediaFrameIO
 		});
 	}
 
+	private static unsafe void PackImage(Android.Media.Image image, int w, int h, byte[] target)
+	{
+		var planes = image.GetPlanes();
+		if (planes.Length < 3) throw new InvalidOperationException("解码器缺少 YUV 平面");
+		int offset = 0;
+		for (int i = 0; i < 3; i++)
+		{
+			var p = planes[i];
+			using var buffer = p.Buffer;
+			int width = i == 0 ? w : w / 2, height = i == 0 ? h : h / 2;
+			var address = buffer.IsDirect ? buffer.GetDirectBufferAddress() : IntPtr.Zero;
+			if (address != IntPtr.Zero)
+			{
+				var data = new ReadOnlySpan<byte>((byte*)address + buffer.Position(), buffer.Remaining());
+				PlaneLayout.Pack(data, p.RowStride, p.PixelStride, width, height, target.AsSpan(offset));
+			}
+			else
+			{
+				int length = buffer.Remaining();
+				var temp = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+				try
+				{
+					buffer.Get(temp, 0, length);
+					PlaneLayout.Pack(temp.AsSpan(0, length), p.RowStride, p.PixelStride, width, height, target.AsSpan(offset));
+				}
+				finally { System.Buffers.ArrayPool<byte>.Shared.Return(temp); }
+			}
+			offset += width * height;
+		}
+	}
+
 	private unsafe static void Yuv420ToBgra(Android.Media.Image image, SKBitmap bmp, int w, int h, ColorMat m)
 	{
+		if (bmp.GetPixels() == IntPtr.Zero || bmp.RowBytes != (long)w * 4 || bmp.Height != h)
+			throw new InvalidOperationException("无法分配连续解码缓冲");
 		Android.Media.Image.Plane[] planes = image.GetPlanes();
 		Android.Media.Image.Plane plane = planes[0];
 		Android.Media.Image.Plane plane2 = planes[1];
@@ -2123,12 +2293,35 @@ public static class MediaFrameIO
 		int pixelStride2 = plane2.PixelStride;
 		int rowStride3 = plane3.RowStride;
 		int pixelStride3 = plane3.PixelStride;
-		ByteBuffer buffer = plane.Buffer;
-		ByteBuffer buffer2 = plane2.Buffer;
-		ByteBuffer buffer3 = plane3.Buffer;
+		using ByteBuffer buffer = plane.Buffer;
+		using ByteBuffer buffer2 = plane2.Buffer;
+		using ByteBuffer buffer3 = plane3.Buffer;
 		int num = buffer.Remaining();
 		int num2 = buffer2.Remaining();
 		int num3 = buffer3.Remaining();
+		// MediaCodec owns these direct planes until Image.Close. Row workers
+		// join synchronously, so the three JNI copies are unnecessary.
+		if (buffer.IsDirect && buffer2.IsDirect && buffer3.IsDirect)
+		{
+			nint ya = buffer.GetDirectBufferAddress(), ua = buffer2.GetDirectBufferAddress(), va = buffer3.GetDirectBufferAddress();
+			if (ya != 0 && ua != 0 && va != 0 && rowStride > 0 && rowStride2 > 0 && rowStride3 > 0 &&
+				pixelStride > 0 && pixelStride2 > 0 && pixelStride3 > 0 &&
+				(long)rowStride * h + (long)w * pixelStride <= int.MaxValue &&
+				(long)rowStride2 * h + (long)w * pixelStride2 <= int.MaxValue &&
+				(long)rowStride3 * h + (long)w * pixelStride3 <= int.MaxValue)
+			{
+				YuvRowsDispatch(ya + buffer.Position(), ua + buffer2.Position(), va + buffer3.Position(), bmp.GetPixels(),
+					w, h, rowStride, pixelStride, rowStride2, pixelStride2, rowStride3, pixelStride3, num, num2, num3, m, ConvParallel);
+				GC.KeepAlive(planes);
+				return;
+			}
+		}
+		if (rowStride <= 0 || rowStride2 <= 0 || rowStride3 <= 0 ||
+			pixelStride <= 0 || pixelStride2 <= 0 || pixelStride3 <= 0 ||
+			(long)rowStride * h + (long)w * pixelStride > int.MaxValue ||
+			(long)rowStride2 * h + (long)w * pixelStride2 > int.MaxValue ||
+			(long)rowStride3 * h + (long)w * pixelStride3 > int.MaxValue)
+			throw new InvalidOperationException("YUV 平面步幅异常");
 		byte[] array = _yPlane;
 		if (array == null || array.Length < num)
 		{
@@ -2222,6 +2415,7 @@ public static class MediaFrameIO
 			}
 			bufferInfo.Set(0, num7, num6, MediaCodecBufferFlags.None);
 			muxer.WriteSampleData(audioTrackIndex, byteBuffer, bufferInfo);
+			JobMetrics.Audio();
 			if (num4 < 0)
 			{
 				num4 = num6;
@@ -2292,74 +2486,321 @@ public static class MediaFrameIO
 		return bitmap2;
 	}
 
-	private static int PickColorFormat(MediaCodec encoder, out bool semiPlanar)
+	private sealed class VideoEncoderCapability
 	{
-		semiPlanar = true;
-		try
-		{
-			IList<int> list = (encoder.CodecInfo?.GetCapabilitiesForType("video/avc"))?.ColorFormats;
-			if (list != null && list.Count > 0)
-			{
-				foreach (int item in list)
-				{
-					if (item == 21)
-					{
-						return 21;
-					}
-				}
-				foreach (int item2 in list)
-				{
-					if (item2 == 19)
-					{
-						semiPlanar = false;
-						return 19;
-					}
-				}
-				AppDebug.Log("⚠ 编码器上报的颜色格式里没有 NV12(21)/I420(19)(支持列表 [" + string.Join(",", list) + "]),改由候选链逐一试(含软件编码器)");
-			}
-		}
-		catch (Exception ex)
-		{
-			AppDebug.Log("查询编码器颜色格式失败,按 NV12(21) 尝试: " + ex.Message);
-		}
-		return 21;
+		internal string Name = "";
+		internal string Mime = "video/avc";
+
+		internal bool Software;
+
+		internal int[] Formats = new int[] { 21, 19 };
+
+		internal MediaCodecInfo.VideoCapabilities? Video;
 	}
 
-	private static string? FindSoftwareAvcEncoder()
+	private static readonly object _videoCapsLock = new object();
+
+	private static List<VideoEncoderCapability>? _videoCaps;
+
+	private static List<VideoEncoderCapability> GetVideoEncoderCapabilities()
 	{
+		lock (_videoCapsLock)
+		{
+			if (_videoCaps != null)
+			{
+				return _videoCaps;
+			}
+			// Prefer hardware; retain both Android software codecs before using the
+			// bundled low-delay HEVC path for unsupported output geometries.
+			_videoCaps = QueryVideoEncoderCapabilities("video/avc")
+				.Concat(QueryVideoEncoderCapabilities("video/hevc"))
+				.OrderBy(c => c.Software).ToList();
+			return _videoCaps;
+		}
+	}
+
+	private static List<VideoEncoderCapability> QueryVideoEncoderCapabilities(string mime)
+	{
+		List<VideoEncoderCapability> list = new List<VideoEncoderCapability>();
 		try
 		{
-			foreach (MediaCodecInfo item in AllCodecInfos())
+			foreach (MediaCodecInfo? info in AllCodecInfos())
 			{
-				if (item == null || !item.IsEncoder)
+				if (info == null || !info.IsEncoder)
 				{
 					continue;
 				}
-				string text = item.Name ?? "";
-				if (!text.Contains("google", StringComparison.OrdinalIgnoreCase) && !text.StartsWith("c2.android", StringComparison.OrdinalIgnoreCase))
+				string name;
+				try
+				{
+					name = info.Name ?? "";
+				}
+				catch
 				{
 					continue;
 				}
-				string[] supportedTypes = item.GetSupportedTypes();
-				if (supportedTypes == null)
+				bool hasMime = false;
+				try
 				{
-					continue;
-				}
-				string[] array = supportedTypes;
-				for (int i = 0; i < array.Length; i++)
-				{
-					if (string.Equals(array[i], "video/avc", StringComparison.OrdinalIgnoreCase))
+					string[]? types = info.GetSupportedTypes();
+					if (types != null)
 					{
-						return text;
+						foreach (string type in types)
+						{
+							if (string.Equals(type, mime, StringComparison.OrdinalIgnoreCase))
+							{
+								hasMime = true;
+								break;
+							}
+						}
 					}
 				}
+				catch
+				{
+					continue;
+				}
+				if (!hasMime)
+				{
+					continue;
+				}
+				MediaCodecInfo.VideoCapabilities? video = null;
+				int[] formats = new int[] { 21, 19 };
+				bool formatsKnown = false;
+				try
+				{
+					MediaCodecInfo.CodecCapabilities? caps = info.GetCapabilitiesForType(mime);
+					if (caps != null)
+					{
+						video = caps.VideoCapabilities;
+						IList<int>? colorFormats = caps.ColorFormats;
+						if (colorFormats != null && colorFormats.Count > 0)
+						{
+							formatsKnown = true;
+							bool hasNv12 = false;
+							bool hasI420 = false;
+							foreach (int format in colorFormats)
+							{
+								if (format == 21)
+								{
+									hasNv12 = true;
+								}
+								else if (format == 19)
+								{
+									hasI420 = true;
+								}
+							}
+							List<int> ordered = new List<int>(2);
+							if (hasNv12)
+							{
+								ordered.Add(21);
+							}
+							if (hasI420)
+							{
+								ordered.Add(19);
+							}
+							formats = ordered.ToArray();
+						}
+					}
+				}
+				catch
+				{
+				}
+				if (formatsKnown && formats.Length == 0)
+				{
+					continue;
+				}
+				list.Add(new VideoEncoderCapability
+				{
+					Name = name,
+					Mime = mime,
+					Software = IsSoftwareVideoEncoder(info, name),
+					Formats = formats,
+					Video = video
+				});
 			}
 		}
 		catch (Exception ex)
 		{
-			AppDebug.Log("查找软件编码器失败: " + ex.Message);
+			AppDebug.Log("查询视频编码器能力失败: " + ex.GetType().Name + ": " + ex.Message.Split('\n')[0]);
 		}
-		return null;
+		if (list.Count > 1)
+		{
+			List<VideoEncoderCapability> orderedList = new List<VideoEncoderCapability>(list.Count);
+			foreach (VideoEncoderCapability item in list)
+			{
+				if (!item.Software)
+				{
+					orderedList.Add(item);
+				}
+			}
+			foreach (VideoEncoderCapability item2 in list)
+			{
+				if (item2.Software)
+				{
+					orderedList.Add(item2);
+				}
+			}
+			return orderedList;
+		}
+		return list;
+	}
+
+	private static bool IsSoftwareVideoEncoder(MediaCodecInfo info, string name)
+	{
+		if (OperatingSystem.IsAndroidVersionAtLeast(29))
+		{
+			try
+			{
+				if (info.IsSoftwareOnly)
+				{
+					return true;
+				}
+				if (info.IsHardwareAccelerated)
+				{
+					return false;
+				}
+			}
+			catch
+			{
+			}
+		}
+		return name.Contains("google", StringComparison.OrdinalIgnoreCase) || name.StartsWith("c2.android", StringComparison.OrdinalIgnoreCase);
+	}
+
+	private static bool SupportsVideoSize(VideoEncoderCapability cap, int w, int h, int fps)
+	{
+		if (w <= 0 || h <= 0 || fps <= 0)
+		{
+			return false;
+		}
+		MediaCodecInfo.VideoCapabilities? video = cap.Video;
+		if (video == null)
+		{
+			return false;
+		}
+		try
+		{
+			return video.AreSizeAndRateSupported(w, h, fps);
+		}
+		catch
+		{
+			try
+			{
+				return video.IsSizeSupported(w, h);
+			}
+			catch
+			{
+				return false;
+			}
+		}
+	}
+
+	/// <summary>提前快照本机 AVC/HEVC byte-buffer 编码器能力(硬件优先);返回的检查器可反复调用,不再枚举编码器列表。</summary>
+	internal static Func<int,int,bool>? CreateVideoSizeCheck(int fps)
+	{
+		int checkedFps = Math.Max(1, fps);
+		List<VideoEncoderCapability> caps = GetVideoEncoderCapabilities();
+		bool anyVideo = false;
+		for (int i = 0; i < caps.Count; i++)
+		{
+			if (caps[i].Video != null)
+			{
+				anyVideo = true;
+				break;
+			}
+		}
+		if (!anyVideo)
+		{
+			return null;
+		}
+		return (int w, int h) =>
+		{
+			for (int j = 0; j < caps.Count; j++)
+			{
+				VideoEncoderCapability cap = caps[j];
+				if (cap.Video != null && SupportsVideoSize(cap, w, h, checkedFps))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+	}
+
+	// A negative capabilities table need not mean a real Configure will fail.
+	// Probe only the requested geometry, never every step in the size search.
+	private static readonly object ProbeGate = new();
+	private static (string Name, string Mime, int W, int H) _probed;
+	private static bool WasProbed(VideoEncoderCapability cap, int w, int h)
+	{
+		lock (ProbeGate) return _probed == (cap.Name, cap.Mime, w, h);
+	}
+
+	internal static bool TryRequestedSize(int w, int h)
+	{
+		foreach (var cap in GetVideoEncoderCapabilities())
+		{
+			if (WasProbed(cap, w, h)) return true;
+			if (cap.Software || cap.Formats.Length == 0) continue;
+			MediaCodec? codec = null;
+			try
+			{
+				using var format = MediaFormat.CreateVideoFormat(cap.Mime, w, h);
+				format.SetInteger("color-format", cap.Formats[0]);
+				format.SetInteger("frame-rate", 24);
+				format.SetInteger("bitrate", 8000000);
+				format.SetInteger("i-frame-interval", 1);
+				codec = MediaCodec.CreateByCodecName(cap.Name);
+				codec.Configure(format, null, null, MediaCodecConfigFlags.Encode);
+				codec.Start();
+				lock (ProbeGate) _probed = (cap.Name, cap.Mime, w, h);
+				return true;
+			}
+			catch (Exception ex) { AppDebug.LogD($"尺寸实测 {cap.Name} {w}×{h}: {ex.Message}"); }
+			finally
+			{
+				try { codec?.Stop(); } catch { }
+				try { codec?.Release(); } catch { }
+				codec?.Dispose();
+			}
+		}
+		return false;
+	}
+
+	private static string DescribeEncoderName(MediaCodec? encoder)
+	{
+		if (encoder == null)
+		{
+			return "?";
+		}
+		try
+		{
+			return encoder.CodecInfo?.Name ?? "?";
+		}
+		catch
+		{
+			return "?";
+		}
+	}
+
+	private static string DescribeEncoderColorFormats(MediaCodec? encoder, string mime)
+	{
+		if (encoder == null)
+		{
+			return "?";
+		}
+		try
+		{
+			MediaCodecInfo.CodecCapabilities codecCapabilities = encoder.CodecInfo?.GetCapabilitiesForType(mime);
+			if (codecCapabilities?.ColorFormats != null)
+			{
+				return string.Join(",", codecCapabilities.ColorFormats);
+			}
+		}
+		catch
+		{
+		}
+		return "?";
 	}
 
 	private static IEnumerable<MediaCodecInfo?> AllCodecInfos()
@@ -2386,6 +2827,36 @@ public static class MediaFrameIO
 		}
 	}
 
+	// Read the video track first. If the container omits its bitrate, use the
+	// file average less any known audio rates. Never trust a tag above the whole file.
+	internal static int SourceBitrate(string path, double duration)
+	{
+		if (!double.IsFinite(duration) || duration <= 0) return 0;
+		try
+		{
+			double total = new FileInfo(path).Length * 8d / duration;
+			long video = 0, audio = 0;
+			using var extractor = new MediaExtractor();
+			try
+			{
+				extractor.SetDataSource(path);
+				for (int i = 0; i < extractor.TrackCount; i++)
+				{
+					using var format = extractor.GetTrackFormat(i);
+					if (!format.ContainsKey("bitrate")) continue;
+					string mime = format.GetString("mime") ?? "";
+					int rate = Math.Max(0, format.GetInteger("bitrate"));
+					if (mime.StartsWith("video/") && video == 0) video = rate;
+					if (mime.StartsWith("audio/")) audio += rate;
+				}
+			}
+			catch (Exception ex) { AppDebug.LogD("未读到原片轨道码率 " + ex.Message); }
+			finally { extractor.Release(); }
+			return (int)Math.Clamp(video > 0 ? Math.Min(total, video) : total - audio, 0, int.MaxValue);
+		}
+		catch { return 0; }
+	}
+
 	public static int TargetBitrate(int w, int h, int fps, bool high)
 	{
 		return TargetBitrate((long)w * (long)h, fps, high);
@@ -2393,8 +2864,17 @@ public static class MediaFrameIO
 
 	public static int TargetBitrate(long px, int fps, bool high)
 	{
-		double num = (high ? 0.14 : 0.07);
-		return (int)Math.Clamp((double)px * (double)Math.Max(1, fps) * num, 2000000.0, 60000000.0);
+		return TargetBitrate(px, fps, VideoExportQuality.FromLegacy(high));
+	}
+
+	public static int TargetBitrate(int w, int h, int fps, int quality)
+	{
+		return TargetBitrate((long)w * (long)h, fps, quality);
+	}
+
+	public static int TargetBitrate(long px, int fps, int quality)
+	{
+		return VideoExportQuality.TargetBitrate(px, fps, quality);
 	}
 
 	internal static byte[] SkiaToPlanar420(SKBitmap bmp)
@@ -2431,7 +2911,7 @@ public static class MediaFrameIO
 			return "颜色往返自检失败: " + ex.GetType().Name + " " + ex.Message;
 		}
 	}
-	internal unsafe static void PlanarToBgra(byte[] yuv, int off, SKBitmap bmp, int w, int h)
+	internal unsafe static void PlanarToBgra(byte[] yuv, int off, SKBitmap bmp, int w, int h, ColorMat? matrix = null)
 	{
 		int num = w * h;
 		int num2 = num / 4;
@@ -2442,7 +2922,7 @@ public static class MediaFrameIO
 		fixed (byte* ptr = yuv)
 		{
 			byte* ptr2 = ptr + off;
-			YuvRowsDispatch((nint)ptr2, (nint)(ptr2 + num), (nint)(ptr2 + num + num2), bmp.GetPixels(), w, h, w, 1, w / 2, 1, w / 2, 1, num, num2, num2, ColorMat.Default, ConvParallel);
+			YuvRowsDispatch((nint)ptr2, (nint)(ptr2 + num), (nint)(ptr2 + num + num2), bmp.GetPixels(), w, h, w, 1, w / 2, 1, w / 2, 1, num, num2, num2, matrix ?? ColorMat.Default, ConvParallel);
 		}
 	}
 
@@ -2473,6 +2953,12 @@ public static class MediaFrameIO
 		int num = width * height;
 		int num3 = num * 3 / 2;
 		byte[] array = ((reuse != null && reuse.Length == num3) ? reuse : new byte[num3]);
+		if (bmp.ColorType == SKColorType.Bgra8888 && bmp.RowBytes == width * 4)
+		{
+			Yuv420FromPixels(null, array, width, height, semiPlanar, m, ConvParallel, bmp.GetPixels());
+			GC.KeepAlive(bmp);
+			return array;
+		}
 		int[] array2 = RentPixelScratch(num);
 		int rowBytes = bmp.RowBytes;
 		if (rowBytes == width * 4)
@@ -2526,7 +3012,7 @@ public static class MediaFrameIO
 		return (_pixelScratch = new int[length]);
 	}
 
-	private static void Yuv420FromPixels(int[] pixels, byte[] yuv, int w, int h, bool semiPlanar, ColorMat m, bool parallel)
+	private static unsafe void Yuv420FromPixels(int[]? pixels, byte[] yuv, int w, int h, bool semiPlanar, ColorMat m, bool parallel, nint direct = 0)
 	{
 		int frameSize = w * h;
 		int yr = m.Yr;
@@ -2546,7 +3032,7 @@ public static class MediaFrameIO
 				int num = i * w;
 				for (int j = 0; j < w; j++)
 				{
-					int num2 = pixels[num + j];
+					int num2 = direct != 0 ? ((int*)direct)[num + j] : pixels[num + j];
 					int num3 = (num2 >> 16) & 0xFF;
 					int num4 = (num2 >> 8) & 0xFF;
 					int num5 = num2 & 0xFF;
@@ -2569,7 +3055,8 @@ public static class MediaFrameIO
 				for (int l = 0; l < pairs; l++)
 				{
 					int num12 = l * 2;
-					int num13 = pixels[num11 + Math.Min(num12 + 1, w - 1)];
+					int at = num11 + Math.Min(num12 + 1, w - 1);
+					int num13 = direct != 0 ? ((int*)direct)[at] : pixels[at];
 					int num14 = (num13 >> 16) & 0xFF;
 					int num15 = (num13 >> 8) & 0xFF;
 					int num16 = num13 & 0xFF;
@@ -2606,8 +3093,8 @@ public static class MediaFrameIO
 				{
 					return (Text: _parallelVerifiedText + "（本进程已校验通过，后续作业直接复用）", Passed: true);
 				}
-				int num = 1920;
-				int num2 = 1080;
+				int num = 640;
+				int num2 = 360;
 				Random random = new Random(20260914);
 				int num3 = num * num2;
 				int num4 = num / 2 * (num2 / 2);

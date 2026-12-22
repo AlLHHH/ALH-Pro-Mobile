@@ -29,7 +29,7 @@ namespace ALHProMobile;
 ///   · 旧任务身份不匹配时不会误停新任务；WakeLock 只在当前活跃会话成功进入前台后获取，
 ///     并在停止请求/OnDestroy/TryStop 时释放，防止泄漏。
 /// </summary>
-[Service(Name = "com.alhhh.alhpro.JobForegroundService", Exported = false, ForegroundServiceType = ForegroundService.TypeSpecialUse, Label = "ALH Pro 处理任务")]
+[Service(Name = "com.alhhh.alhpro.JobForegroundService", Exported = false, Label = "ALH Pro 处理任务")]
 public class JobForegroundService : Service
 {
 	public const string ChannelId = "alh_pro_job";
@@ -131,6 +131,7 @@ public class JobForegroundService : Service
 				InForegroundState = false;
 				LastFailure = "没能进入前台态:" + reason;
 			}
+			JobHost.Acknowledge(session, reason);
 			AppDebug.Log("⚠ 前台服务未能进入前台状态:后台可能被系统冻结,请保持应用在前台。" + reason);
 			return StartCommandResult.NotSticky;
 		}
@@ -163,8 +164,9 @@ public class JobForegroundService : Service
 
 		if (active)
 		{
-			AppDebug.LogD("[保活] 前台服务已进入前台态");
+			AppDebug.LogD("[保活] 前台服务已进入前台态 " + (OperatingSystem.IsAndroidVersionAtLeast(35) ? "mediaProcessing" : OperatingSystem.IsAndroidVersionAtLeast(34) ? "specialUse" : "兼容模式"));
 			AcquireWakeLock();
+			JobHost.Acknowledge(session, null);
 		}
 		else if (stopNow)
 		{
@@ -202,7 +204,13 @@ public class JobForegroundService : Service
 		error = null;
 		try
 		{
-			if (OperatingSystem.IsAndroidVersionAtLeast(34))
+			if (OperatingSystem.IsAndroidVersionAtLeast(35))
+			{
+				// ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING, added in SDK 35.
+				// Never bypass a media-processing timeout by switching to specialUse.
+				StartForeground(NotificationId, notification, (ForegroundService)0x2000);
+			}
+			else if (OperatingSystem.IsAndroidVersionAtLeast(34))
 			{
 				StartForeground(NotificationId, notification, ForegroundService.TypeSpecialUse);
 			}
@@ -223,7 +231,7 @@ public class JobForegroundService : Service
 	{
 		try
 		{
-			return MakeNotification(this, null, -1, -1L, -1L);
+			return MakeNotification(this, null);
 		}
 		catch (Exception ex)
 		{
@@ -250,8 +258,7 @@ public class JobForegroundService : Service
 			return new NotificationCompat.Builder(this, ChannelId)
 				.SetForegroundServiceBehavior(NotificationCompat.ForegroundServiceImmediate)
 				.SetSmallIcon(JobNotificationIcons.FallbackSmallIconResId)
-				.SetContentTitle(title)
-				.SetContentText("准备中…")
+				.SetContentTitle(ALHProMobile.Services.CompactNotification.Activity(title) + " 准备中")
 				.SetOngoing(true)
 				.SetOnlyAlertOnce(true)
 				.SetShowWhen(false)
@@ -269,8 +276,8 @@ public class JobForegroundService : Service
 	public void OnTimeout(int startId)
 	{
 		if (startId != _lastStartId) return;
-		long session = Interlocked.Read(ref _desiredSession);
-		try { JobHost.StopFromNotification(session); }
+		long session = Interlocked.Read(ref _promotedSession);
+		try { JobHost.StopOnTimeout(session); }
 		finally
 		{
 			StopForSession(session);
@@ -370,6 +377,7 @@ public class JobForegroundService : Service
 				{
 					return;
 				}
+				if (JobPause.Paused) return;
 				PowerManager.WakeLock? existing = _wl;
 				if (existing != null && existing.IsHeld)
 				{
@@ -381,7 +389,7 @@ public class JobForegroundService : Service
 					AppDebug.Log("⚠ 拿不到 PowerManager,灭屏后处理可能被挂起");
 					return;
 				}
-				PowerManager.WakeLock? wakeLock = powerManager.NewWakeLock(WakeLockFlags.LocationModeGpsDisabledWhenScreenOff, "alh:job");
+				PowerManager.WakeLock? wakeLock = powerManager.NewWakeLock(WakeLockFlags.Partial, "alh:job");
 				if (wakeLock == null)
 				{
 					AppDebug.Log("⚠ WakeLock 建不起来,灭屏后处理会被挂起");
@@ -390,7 +398,7 @@ public class JobForegroundService : Service
 				wakeLock.SetReferenceCounted(false);
 				_wl = wakeLock;
 				wakeLock.Acquire();
-				AppDebug.LogD("[保活] 已持 Partial WakeLock(灭屏也继续算)");
+				AppDebug.LogD("[保活] 已持 Partial WakeLock(降低熄屏挂起风险)");
 			}
 		}
 		catch (Exception ex)
@@ -575,7 +583,7 @@ public class JobForegroundService : Service
 		self?.TryStopIfNoDemand();
 	}
 
-	public static void Update(string stateText, int pct, long cur, long max)
+	public static void Update(string stateText, long owner)
 	{
 		JobForegroundService? self;
 		bool ready;
@@ -587,7 +595,7 @@ public class JobForegroundService : Service
 				NoteFailureLocked("服务未挂载,通知刷新被丢弃");
 				return;
 			}
-			ready = self._promoted && InForegroundState && _desiredSession != 0L && self._promotedSession == _desiredSession;
+			ready = (owner == 0 || owner == _desiredSession) && self._promoted && InForegroundState && _desiredSession != 0L && self._promotedSession == _desiredSession;
 		}
 		if (!ready)
 		{
@@ -605,7 +613,7 @@ public class JobForegroundService : Service
 				}
 				return;
 			}
-			manager.Notify(NotificationId, MakeNotification(self, stateText, pct, cur, max));
+			manager.Notify(NotificationId, MakeNotification(self, stateText));
 			lock (Gate)
 			{
 				NotifyCalls++;
@@ -661,41 +669,23 @@ public class JobForegroundService : Service
 		}
 	}
 
-	private static Notification MakeNotification(Context ctx, string? stateText, int pct, long cur, long max)
+	private static Notification MakeNotification(Context ctx, string? stateText)
 	{
-		int num;
-		int num2;
-		bool flag;
-		if (cur >= 0 && max > 0)
-		{
-			num = (int)Math.Min(max, 2147483647L);
-			num2 = (int)Math.Clamp(cur, 0L, num);
-			flag = false;
-		}
-		else if (pct >= 0)
-		{
-			num = 100;
-			num2 = Math.Clamp(pct, 0, 100);
-			flag = false;
-		}
-		else
-		{
-			num = 100;
-			num2 = 0;
-			flag = true;
-		}
-		string text = $"刷新 {DateTime.Now:HH:mm:ss}";
-		string contentText = ((stateText == null) ? "准备中…" : stateText);
-		NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, "alh_pro_job").SetSmallIcon(JobNotificationIcons.GetSmallIconResId(ctx)).SetContentTitle(_title).SetContentText(contentText)
+		string line = stateText ?? ALHProMobile.Services.CompactNotification.Activity(_title) + " 准备中";
+		NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, "alh_pro_job")
+			.SetSmallIcon(JobNotificationIcons.GetSmallIconResId(ctx))
+			.SetContentTitle(line)
 			.SetForegroundServiceBehavior(NotificationCompat.ForegroundServiceImmediate)
-			.SetSubText((stateText == null) ? "" : text)
 			.SetOngoing(true)
 			.SetOnlyAlertOnce(true)
-			.SetShowWhen(false)
-			.SetProgress(num, num2, flag);
+			.SetShowWhen(false);
 		try
 		{
+			#if FLUTTER_UI
+			Intent intent = ctx.PackageManager.GetLaunchIntentForPackage(ctx.PackageName).AddFlags(ActivityFlags.SingleTop);
+#else
 			Intent intent = new Intent(ctx, Class.FromType(typeof(MainActivity))).SetFlags(ActivityFlags.NewTask | ActivityFlags.SingleTop);
+#endif
 			builder.SetContentIntent(PendingIntent.GetActivity(ctx, 0, intent, PendingIntentFlags.Immutable));
 			long session = Interlocked.Read(ref _desiredSession);
 			if (session != 0)
@@ -703,21 +693,6 @@ public class JobForegroundService : Service
 				var stop = new Intent(ctx, typeof(StopJobReceiver)).PutExtra(ExtraSession, session);
 				builder.AddAction(JobNotificationIcons.FallbackSmallIconResId, "停止",
 					PendingIntent.GetBroadcast(ctx, unchecked((int)session), stop, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent));
-			}
-		}
-		catch
-		{
-		}
-		try
-		{
-			// 旧实现直接 BitmapFactory.DecodeResource("appicon","mipmap")：API 26+ 命中
-			// adaptive-icon XML 返回 null，且静态一次性标志把失败永久锁死。
-			// 现由 JobNotificationIcons 先取专属 PNG 大图标，缺失/失败时用 Drawable 渲染兜底；
-			// 成功结果按任务缓存复用，失败不写缓存、下次刷新自动重试。失败只少大图标，不影响通知本身。
-			Bitmap? largeIcon = JobNotificationIcons.GetLargeIcon(ctx);
-			if (largeIcon != null)
-			{
-				builder.SetLargeIcon(largeIcon);
 			}
 		}
 		catch

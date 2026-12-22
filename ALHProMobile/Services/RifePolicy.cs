@@ -1,0 +1,103 @@
+using System;
+
+namespace ALHProMobile.Services;
+
+internal enum RifeBackend { Half, Full, Cpu }
+
+internal static class RifePolicy
+{
+    // Half-res-flow + full-res-original-warp target: keep up to 2.1 MP / long side 1920 at full
+    // resolution (flow estimator runs at 1/2 inside the .param). Larger sources are pre-scaled
+    // preserving aspect ratio instead of the legacy 960x540-style whole-image shrink.
+    internal const long HalfResFlowMaxPixels = 2_100_000;
+
+    internal const int HalfResFlowMaxSide = 1920;
+
+    // Avoid a periodic loss of detail between source and interpolated frames.
+    // Small sources retain full-resolution flow. Never silently switch the fast preset.
+    internal static bool PreferDetail(int w, int h, int quality, long? available)
+    {
+        if (quality != 0 || !Environment.Is64BitProcess || w <= 0 || h <= 0) return false;
+        var normal = Plan(w, h, quality);
+        if (normal.W == w && normal.H == h) return false;
+        var flow = Plan(w, h, quality, true);
+        long allowance = checked((long)w * h * 12 + (32L << 20));
+        return flow.W >= normal.W && flow.H >= normal.H &&
+            (flow.W > normal.W || flow.H > normal.H) &&
+            (available.HasValue ? flow.Budget + allowance <= available.Value : flow.Budget <= normal.Budget);
+    }
+
+    internal static (int W, int H) TimestepSize(int w, int h, bool halfResFlow) =>
+        halfResFlow ? (w / 2, h / 2) : (w, h);
+
+    internal static bool ReleaseAfterJob(long budget) => budget >= (768L << 20);
+
+    internal static RifeBackend Next(RifeBackend backend) => backend switch
+    {
+        RifeBackend.Half => RifeBackend.Full,
+        RifeBackend.Full => RifeBackend.Cpu,
+        _ => throw new InvalidOperationException("CPU 已是最后一个补帧后端")
+    };
+
+    // Budget the larger alignment even when the initial call uses 32.
+    internal static (int W, int H, long Budget) Plan(int width, int height, int quality)
+    {
+        if (width < 1 || height < 1 || width > 16384 || height > 16384)
+            throw new InvalidOperationException("RIFE 源尺寸无效或过大");
+        long pixels = (long)width * height;
+        // A 1920×1088 RIFE 4.13 CPU run reached 3,014,124 KiB RSS on the 4 GiB AVD.
+        // Limit even the "standard" preset and allow room for a full precision retry.
+        long limit = !Environment.Is64BitProcess ? 196_608 : quality == 1 ? 320_000 : 600_000;
+        int divisor = quality == 1 || pixels > 2_200_000 ? 2 : 1;
+        int w = width, h = height;
+        if (divisor > 1 || Padded() > limit || Math.Max(w, h) > 2048)
+        {
+            divisor = Math.Max(2, divisor);
+            do
+            {
+                w = Math.Max(32, (width / divisor) & ~1);
+                h = Math.Max(32, (height / divisor) & ~1);
+                divisor++;
+            } while (Padded() > limit || Math.Max(w, h) > 2048);
+        }
+        // Source window, conversion and codec buffers, both inputs, output,
+        // ncnn feature maps and Vulkan staging. Estimate, not a device guarantee.
+        return (w, h, checked(pixels * 32 + Padded() * 2048 + (96L << 20)));
+
+        long Padded() => (long)((w + 63) & ~63) * ((h + 63) & ~63);
+
+    }
+
+    /// <summary>
+    /// halfResFlow=false 时与旧 Plan 完全一致（零回归）；
+    /// halfResFlow=true 时保留/预缩到全分辨率原图 Warp 目标（上限 2.1 MP / 长边 1920），
+    /// 卷积工作区按半分辨率（1/4 面积）估算内存预算。
+    /// </summary>
+    internal static (int W, int H, long Budget) Plan(int width, int height, int quality, bool halfResFlow)
+    {
+        if (!halfResFlow)
+            return Plan(width, height, quality);
+        if (width < 1 || height < 1 || width > 16384 || height > 16384)
+            throw new InvalidOperationException("RIFE 源尺寸无效或过大");
+        long pixels = (long)width * height;
+        long maxPixels = !Environment.Is64BitProcess ? 196_608 : HalfResFlowMaxPixels;
+        int w = width, h = height;
+        if ((long)w * h > maxPixels || Math.Max(w, h) > HalfResFlowMaxSide)
+        {
+            double scale = Math.Sqrt((double)maxPixels / (double)pixels);
+            double sideScale = (double)HalfResFlowMaxSide / (double)Math.Max(width, height);
+            if (sideScale < scale)
+                scale = sideScale;
+            w = Math.Max(32, (int)Math.Floor(width * scale) & ~1);
+            h = Math.Max(32, (int)Math.Floor(height * scale) & ~1);
+            while (((long)w * h > maxPixels || Math.Max(w, h) > HalfResFlowMaxSide) && !(w == 32 && h == 32))
+            {
+                w = Math.Max(32, (w - 2) & ~1);
+                h = Math.Max(32, (h - 2) & ~1);
+            }
+        }
+        long paddedFull = (long)((w + 63) & ~63) * ((h + 63) & ~63);
+        long budget = checked(pixels * 32 + (paddedFull / 4) * 2048 + (96L << 20));
+        return (w, h, budget);
+    }
+}

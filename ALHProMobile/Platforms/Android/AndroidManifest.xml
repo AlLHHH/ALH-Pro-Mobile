@@ -5,6 +5,7 @@
   <uses-permission android:name="android.permission.WAKE_LOCK" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROCESSING" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
   <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
@@ -23,7 +24,7 @@
                android:roundIcon="@mipmap/appicon_round"
                android:supportsRtl="true"
                android:label="ALH Pro">
-    <service android:name="com.alhhh.alhpro.JobForegroundService" android:exported="false" android:foregroundServiceType="specialUse">
+    <service android:name="com.alhhh.alhpro.JobForegroundService" android:exported="false" android:foregroundServiceType="@integer/job_fg_types">
       <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
               android:value="video and image processing" />
     </service>

@@ -1,20 +1,67 @@
 using Android.App;
 using Android.Content;
+using System.Threading;
 
 namespace ALHProMobile.Services;
 
+internal sealed class MemoryBudgetException(string message) : InvalidOperationException(message);
+
 internal static class MemoryGuard
 {
-	// Native heaps do not count towards the managed heap limit. Leave the system low-memory reserve untouched.
-	internal static void Require(long estimate, string stage)
-	{
-		var manager = Android.App.Application.Context.GetSystemService(Context.ActivityService) as ActivityManager;
-		if (manager == null) return;
-		using var info = new ActivityManager.MemoryInfo();
-		manager.GetMemoryInfo(info);
-		long available = info.AvailMem - info.Threshold;
-		if (info.LowMemory || (info.AvailMem > 0 && available < estimate) ||
-			(!Environment.Is64BitProcess && estimate > (640L << 20)))
-			throw new InvalidOperationException($"{stage}预计需要 {estimate >> 20} MB，当前内存不足，请降低分辨率或关闭其他应用");
-	}
+    private static readonly object Gate = new();
+    private static long stamp, trimUntil;
+    private static long? usable;
+    private static int trimming;
+
+    internal static bool TrimRequested => Environment.TickCount64 < Interlocked.Read(ref trimUntil);
+
+    // Only sample ActivityManager periodically on the hot path. Admission checks always refresh.
+    internal static long? AvailableBytes(bool refresh = true)
+    {
+        lock (Gate)
+        {
+            long now = Environment.TickCount64;
+            if (!refresh && stamp != 0 && now - stamp < 500) return usable;
+            stamp = now;
+            usable = null;
+            try
+            {
+                var manager = Android.App.Application.Context.GetSystemService(Context.ActivityService) as ActivityManager;
+                if (manager == null) return null;
+                using var info = new ActivityManager.MemoryInfo();
+                manager.GetMemoryInfo(info);
+                usable = InferenceMemoryPolicy.Usable(info.AvailMem, info.Threshold, info.LowMemory, info.TotalMem);
+            }
+            catch (Exception) { /* Memory telemetry is optional on some ROMs. */ }
+            return usable;
+        }
+    }
+
+    internal static void NotifyTrim(int level)
+    {
+        if (!InferenceMemoryPolicy.TrimRequested(level)) return;
+        Interlocked.Exchange(ref trimUntil, Environment.TickCount64 + 15000);
+        if (Interlocked.Exchange(ref trimming, 1) != 0) return;
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                AvailableBytes();
+                VideoService.TrimIdleInference();
+            }
+            finally { Volatile.Write(ref trimming, 0); }
+        });
+    }
+
+    internal static bool Constrained => InferenceMemoryPolicy.Constrained(AvailableBytes(false), TrimRequested);
+
+    internal static bool CanPipeline(long estimate) =>
+        (Environment.Is64BitProcess || estimate <= (640L << 20)) &&
+        InferenceMemoryPolicy.CanPipeline(AvailableBytes(false), TrimRequested, estimate);
+
+    internal static void Require(long estimate, string stage, bool refresh = true)
+    {
+        if (AvailableBytes(refresh) < estimate || (!Environment.Is64BitProcess && estimate > (640L << 20)))
+            throw new MemoryBudgetException($"{stage}预计需要 {estimate >> 20} MB，当前内存不足，请降低分辨率或关闭其他应用");
+    }
 }

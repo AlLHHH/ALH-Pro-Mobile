@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- ALH Pro 浅色主题资源（与 DesignV2 浅色 Token 对齐）。 -->
+    <color name="alh_app_bg">#F7F7F7</color>
+    <color name="alh_splash_bg">#F5F6F8</color>
+    <color name="alh_color_primary">#000000</color>
+    <color name="alh_color_accent">#000000</color>
+</resources>

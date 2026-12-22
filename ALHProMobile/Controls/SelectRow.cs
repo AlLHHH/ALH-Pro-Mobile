@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using ALHProMobile.Resources.Styles;
 using Microsoft.Maui;
 using Microsoft.Maui.Controls;
 using Microsoft.Maui.Controls.Shapes;
@@ -8,24 +9,23 @@ using Microsoft.Maui.Graphics;
 namespace ALHProMobile.Controls;
 
 /// <summary>
-/// 一行「标签 + 当前值 + ›」的只读选择行，用于替代原生 Picker 的丑陋弹窗入口。
-/// 点击只负责触发 <see cref="Tapped"/>，具体弹出什么由调用方决定。
+/// 一行「标签 + 当前值 + ›」的 只读选择行（双主题动态响应 + 弹簧按压反馈）。
 /// </summary>
 public class SelectRow : ContentView
 {
 	public const string ChevronStyleId = "ALHSelectRowChevron";
 
-	private const double RowHeight = 52.0;
+	private const double RowHeight = 48.0;
 
 	private const double RowRadius = 12.0;
 
-	private const double RowInset = 14.0;
+	private const double RowInset = 0.0;
 
 	private const double DisabledOpacity = 0.45;
 
-	private const double PressScale = 0.985;
+	private const double PressScale = 0.98;
 
-	private const double PressOpacity = 0.8;
+	private const double PressOpacity = 0.85;
 
 	private readonly Label _titleLabel;
 
@@ -58,38 +58,20 @@ public class SelectRow : ContentView
 
 	public string Title
 	{
-		get
-		{
-			return (string)GetValue(TitleProperty) ?? string.Empty;
-		}
-		set
-		{
-			SetValue(TitleProperty, value);
-		}
+		get => (string)GetValue(TitleProperty) ?? string.Empty;
+		set => SetValue(TitleProperty, value);
 	}
 
 	public string ValueText
 	{
-		get
-		{
-			return (string)GetValue(ValueTextProperty) ?? string.Empty;
-		}
-		set
-		{
-			SetValue(ValueTextProperty, value);
-		}
+		get => (string)GetValue(ValueTextProperty) ?? string.Empty;
+		set => SetValue(ValueTextProperty, value);
 	}
 
 	public bool IsRowEnabled
 	{
-		get
-		{
-			return (bool)GetValue(IsRowEnabledProperty);
-		}
-		set
-		{
-			SetValue(IsRowEnabledProperty, value);
-		}
+		get => (bool)GetValue(IsRowEnabledProperty);
+		set => SetValue(IsRowEnabledProperty, value);
 	}
 
 	public event EventHandler? Tapped;
@@ -100,29 +82,33 @@ public class SelectRow : ContentView
 		{
 			Text = string.Empty,
 			FontSize = 14.0,
-			TextColor = Theme("TextPrimary", "#F2F3F5"),
-			MaxLines = 1,
-			LineBreakMode = LineBreakMode.TailTruncation,
+			TextColor = Theme("TextPrimary", DesignV2.TextPrimaryHex),
+			MaxLines = 2,
+			LineBreakMode = LineBreakMode.WordWrap,
 			VerticalOptions = LayoutOptions.Center,
 			VerticalTextAlignment = TextAlignment.Center
 		};
+		DesignV2.BindText(_titleLabel, "TextPrimary");
+
 		_valueLabel = new Label
 		{
 			Text = string.Empty,
 			FontSize = 13.5,
-			TextColor = Theme("TextTertiary", "#8A9099"),
-			MaxLines = 1,
-			LineBreakMode = LineBreakMode.TailTruncation,
+			TextColor = Theme("TextTertiary", DesignV2.TextTertiaryHex),
+			MaxLines = 2,
+			LineBreakMode = LineBreakMode.WordWrap,
 			HorizontalTextAlignment = TextAlignment.End,
 			VerticalOptions = LayoutOptions.Center,
 			VerticalTextAlignment = TextAlignment.Center
 		};
+		DesignV2.BindText(_valueLabel, "TextTertiary");
+
 		_chevron = new Label
 		{
 			StyleId = ChevronStyleId,
 			Text = "›",
 			FontSize = 16.0,
-			TextColor = Theme("TextQuaternary", "#68707A"),
+			TextColor = Theme("TextQuaternary", DesignV2.TextQuaternaryHex),
 			MaxLines = 1,
 			LineBreakMode = LineBreakMode.NoWrap,
 			LineHeight = 1.0,
@@ -130,10 +116,12 @@ public class SelectRow : ContentView
 			VerticalOptions = LayoutOptions.Center,
 			VerticalTextAlignment = TextAlignment.Center
 		};
+		DesignV2.BindText(_chevron, "TextQuaternary");
+
 		Grid grid = new Grid
 		{
 			ColumnSpacing = 8.0,
-			Padding = new Thickness(RowInset, 0.0)
+			Padding = new Thickness(RowInset, 6.0)
 		};
 		grid.ColumnDefinitions.Add(new ColumnDefinition(GridLength.Star));
 		grid.ColumnDefinitions.Add(new ColumnDefinition(new GridLength(1.6, GridUnitType.Star)));
@@ -144,20 +132,22 @@ public class SelectRow : ContentView
 		Grid.SetColumn(_titleLabel, 0);
 		Grid.SetColumn(_valueLabel, 1);
 		Grid.SetColumn(_chevron, 2);
+
 		_frame = new Border
 		{
-			BackgroundColor = Theme("Surface2", "#202226"),
-			Stroke = Theme("HairlineSoft", "#26292E"),
-			StrokeThickness = 1.0,
+			BackgroundColor = Colors.Transparent,
+			Stroke = new SolidColorBrush(Colors.Transparent),
+			StrokeThickness = 0.0,
 			StrokeShape = new RoundRectangle
 			{
 				CornerRadius = new CornerRadius(RowRadius)
 			},
 			Padding = new Thickness(0.0),
-			HeightRequest = RowHeight,
+			MinimumHeightRequest = RowHeight,
 			Content = grid
 		};
-		HeightRequest = RowHeight;
+
+		MinimumHeightRequest = RowHeight;
 		HorizontalOptions = LayoutOptions.Fill;
 		VerticalOptions = LayoutOptions.Center;
 		Content = _frame;
@@ -216,18 +206,20 @@ public class SelectRow : ContentView
 
 	private async void PlayPressFeedback()
 	{
-		// 快速连点时旧动画被 Cancel 后仍会走到各自的 finally；用版本号确保只有最后一次
-		// 动画负责把 Opacity/Scale 复位，避免两次动画互相踩状态造成闪烁或停在半透明。
+		if (SpringMotion.IsReducedMotion())
+		{
+			return;
+		}
 		int version = ++_pressVersion;
 		try
 		{
 			this.CancelAnimations();
-			await Task.WhenAll(this.ScaleTo(PressScale, 70u, Easing.CubicOut), this.FadeTo(PressOpacity, 70u, Easing.CubicOut));
+			await Task.WhenAll(this.ScaleTo(PressScale, SpringMotion.PressDownMs, Easing.CubicOut), this.FadeTo(PressOpacity, SpringMotion.PressDownMs, Easing.CubicOut));
 			if (version != _pressVersion)
 			{
 				return;
 			}
-			await Task.WhenAll(this.ScaleTo(1.0, 110u, Easing.CubicOut), this.FadeTo(1.0, 110u, Easing.CubicOut));
+			await Task.WhenAll(this.ScaleTo(1.0, SpringMotion.PressReleaseMs, SpringMotion.SpringSnappy), this.FadeTo(1.0, 220u, Easing.CubicOut));
 		}
 		catch
 		{
@@ -246,7 +238,7 @@ public class SelectRow : ContentView
 	{
 		try
 		{
-			ResourceDictionary resources = Application.Current?.Resources;
+			ResourceDictionary? resources = Application.Current?.Resources;
 			if (resources != null && resources.TryGetValue(key, out object value) && value is Color color)
 			{
 				return color;

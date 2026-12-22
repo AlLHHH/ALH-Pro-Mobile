@@ -1,4 +1,5 @@
 using System;
+using System.Numerics;
 
 namespace ALHProMobile.Services;
 
@@ -80,12 +81,45 @@ public static class GpuQualify
 		return false;
 	}
 
-	public static string? Inspect(float[]? x)
+	internal static bool NormalTile(ReadOnlySpan<float> values)
 	{
-		if (x == null || x.Length == 0)
+		int width = Vector<float>.Count, i = 0;
+		var lo = new Vector<float>(float.PositiveInfinity);
+		var hi = new Vector<float>(float.NegativeInfinity);
+		var limit = new Vector<float>(2f);
+		for (; i <= values.Length - width; i += width)
+		{
+			var block = new Vector<float>(values.Slice(i, width));
+			if (!Vector.LessThanOrEqualAll(Vector.Abs(block), limit)) return false;
+			lo = Vector.Min(lo, block);
+			hi = Vector.Max(hi, block);
+		}
+		float min = float.PositiveInfinity, max = float.NegativeInfinity;
+		for (int k = 0; k < width; k++)
+		{
+			min = Math.Min(min, lo[k]);
+			max = Math.Max(max, hi[k]);
+		}
+		for (; i < values.Length; i++)
+		{
+			float v = values[i];
+			if (!(Math.Abs(v) <= 2f)) return false;
+			min = Math.Min(min, v);
+			max = Math.Max(max, v);
+		}
+		return min < max;
+	}
+
+	public static string? Inspect(float[]? x) => InspectTile(x.AsSpan());
+
+	internal static string? InspectTile(ReadOnlySpan<float> x)
+	{
+		if (x.IsEmpty)
 		{
 			return "没有数据";
 		}
+		// Preserve detailed scalar diagnostics on all exceptional values.
+		if (Vector.IsHardwareAccelerated && x.Length >= 128 && NormalTile(x)) return null;
 		float num = x[0];
 		float num2 = x[0];
 		float num3 = x[0];
@@ -135,6 +169,53 @@ public static class GpuQualify
 		if (num2 < -2f || num3 > 2f)
 		{
 			return $"数值超出正常范围(最小 {num2:0.####} 最大 {num3:0.####},应在 0~1)";
+		}
+		return null;
+	}
+
+	/// <summary>
+	/// Real-CUGAN 残差输出检查：必须有限、非全 0、范围 [-2,2]；允许整片同一非零常量
+	/// （纯色输入时残差可能近似常量）。不能把残差直接当图像用 Inspect 的“同值即坏”判定。
+	/// </summary>
+	public static string? InspectResidual(float[]? x)
+	{
+		if (x == null || x.Length == 0)
+		{
+			return "残差没有数据";
+		}
+		float min = x[0];
+		float max = x[0];
+		int bad = 0;
+		int nonZero = 0;
+		for (int i = 0; i < x.Length; i++)
+		{
+			float v = x[i];
+			if (float.IsNaN(v) || float.IsInfinity(v))
+			{
+				bad++;
+				continue;
+			}
+			if (v != 0f)
+			{
+				nonZero++;
+			}
+			if (i > 0)
+			{
+				if (v < min) min = v;
+				if (v > max) max = v;
+			}
+		}
+		if (bad > 0)
+		{
+			return $"残差出现无效数值(NaN/Inf){bad}/{x.Length} 个";
+		}
+		if (nonZero == 0)
+		{
+			return "残差整片全是 0(模型没有产出残差内容)";
+		}
+		if (min < -2f || max > 2f)
+		{
+			return $"残差超出正常范围(最小 {min:0.####} 最大 {max:0.####},应在 -2~2)";
 		}
 		return null;
 	}

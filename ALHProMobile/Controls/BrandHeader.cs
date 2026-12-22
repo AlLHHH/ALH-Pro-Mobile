@@ -12,25 +12,37 @@ namespace ALHProMobile.Controls;
 
 /// <summary>
 /// 主标签页统一品牌页头：仅「AP 徽标 + ALH Pro」，整行可点按打开官网。
-/// 视觉、无障碍语义、轻按压反馈与防重复触发集中在同一处，页面只传入既有控件与宿主 Page；
-/// 独立二级页（如启动协议页）不套用本页头，保留自己的返回/协议布局。
+/// 支持浅/深双主题自动换肤与弹性按压反馈。
 /// </summary>
 public static class BrandHeader
 {
 	public const string Title = "ALH Pro";
 	public const double IconSize = 28.0;
-	public const double IconInnerSize = 26.0;
+	public const double IconInnerSize = 21.0;
 	public const double IconCornerRadius = 7.0;
 	public const double IconBorderThickness = 1.0;
-	/// <summary>纯黑 AP 图标在深黑 #0E0F11 页底上的 1dp 暗灰细描边，清晰界定左边界并与下方卡片左沿齐平。</summary>
-	public const string IconBorderHex = "#2C3038";
+	public const string IconBorderHex = "#303030";
 	public static readonly Color IconBorderColor = Color.FromArgb(IconBorderHex);
 	public const string IconFrameStyleId = "ALHBrandHeaderIconFrame";
 	public const string TitleStyleId = "ALHBrandHeaderTitle";
-	public const double Spacing = 8.0;
+	public const double Spacing = 10.0;
 	public const double MinTouchHeight = 44.0;
 	public const string AccessibilityDescription = "ALH Pro 官网，点按打开";
 	public const string AccessibilityHint = "在浏览器中打开 ALH Pro 官网";
+
+	// A separate auto-sized title row keeps scrolling content clear of the status bar.
+	public static void FloatOver(Grid root, VerticalStackLayout header, ScrollView scroll, VerticalStackLayout body)
+	{
+		root.RowSpacing = 0;
+		header.Padding = new Thickness(DesignV2.Space16, 0);
+		Grid.SetRow(header, 0);
+		Grid.SetRow(scroll, 1);
+		Grid.SetRowSpan(scroll, 1);
+		var p = body.Padding;
+		// Keep interactive content above the navigation bar. Android handles the system inset separately.
+		scroll.Margin = new Thickness(0, 0, 0, DesignV2.NavHeight + DesignV2.NavBottomGap + DesignV2.Space8);
+		body.Padding = new Thickness(p.Left, 4, p.Right, DesignV2.Space8);
+	}
 
 	public static void Configure(HorizontalStackLayout row, Image icon, Label label, Page owner)
 	{
@@ -45,7 +57,6 @@ public static class BrandHeader
 		row.HorizontalOptions = LayoutOptions.Fill;
 		row.VerticalOptions = LayoutOptions.Center;
 		row.BackgroundColor = Colors.Transparent;
-		// 页面模板可能先挂了旧手势/标记：统一清掉，保证只保留这里的一组品牌手势与语义。
 		row.GestureRecognizers.Clear();
 
 		Border iconFrame = null;
@@ -77,7 +88,7 @@ public static class BrandHeader
 			iconFrame.WidthRequest = IconSize;
 			iconFrame.HeightRequest = IconSize;
 			iconFrame.BackgroundColor = Colors.Black;
-			iconFrame.Stroke = new SolidColorBrush(IconBorderColor);
+			DesignV2.BindStroke(iconFrame, "BrandIconBorder");
 			iconFrame.StrokeThickness = IconBorderThickness;
 			iconFrame.StrokeShape = new RoundRectangle
 			{
@@ -95,7 +106,7 @@ public static class BrandHeader
 			label.Text = Title;
 			label.FontSize = DesignV2.FontNav;
 			label.FontAttributes = FontAttributes.Bold;
-			label.TextColor = DesignV2.TextPrimary;
+			DesignV2.BindText(label, "TextPrimary");
 			label.VerticalOptions = LayoutOptions.Center;
 			label.VerticalTextAlignment = TextAlignment.Center;
 			label.LineHeight = 1.0;
@@ -103,8 +114,6 @@ public static class BrandHeader
 			label.InputTransparent = true;
 		}
 
-		// 确保容器里严格按 [iconFrame(含 icon), label] 顺序挂载且不重复：
-		// UpscalePage / VideoJobPageBase 传入空 row，SettingsPage 可能已先手动 Add，这里统一收口。
 		int expectedCount = (iconFrame != null ? 1 : 0) + (label != null ? 1 : 0);
 		bool childrenMatched = row.Children.Count == expectedCount;
 		if (childrenMatched)
@@ -154,7 +163,6 @@ public static class BrandHeader
 			}
 			catch
 			{
-				// AppLinks 已捕获浏览器/弹窗异常；这里只守护 async void 事件边界，避免双击或页面销毁时崩溃。
 			}
 			finally
 			{
@@ -168,6 +176,10 @@ public static class BrandHeader
 	{
 		try
 		{
+			if (SpringMotion.IsReducedMotion())
+			{
+				return;
+			}
 			row.CancelAnimations();
 			_ = AnimatePressFeedbackAsync(row);
 		}
@@ -180,8 +192,8 @@ public static class BrandHeader
 	{
 		try
 		{
-			await row.ScaleTo(0.97, 70, Easing.CubicOut);
-			await row.ScaleTo(1.0, 110, Easing.CubicOut);
+			await row.ScaleTo(0.985, SpringMotion.PressDownMs, Easing.CubicOut);
+			await row.ScaleTo(1.0, SpringMotion.PressReleaseMs, SpringMotion.SpringSnappy);
 		}
 		catch
 		{

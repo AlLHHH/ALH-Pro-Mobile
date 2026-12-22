@@ -2,7 +2,6 @@ using System;
 using System.CodeDom.Compiler;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,7 +15,6 @@ using Microsoft.Maui.Controls;
 using Microsoft.Maui.Controls.Internals;
 using Microsoft.Maui.Controls.Shapes;
 using Microsoft.Maui.Controls.Xaml;
-using Microsoft.Maui.Controls.Xaml.Internals;
 using Microsoft.Maui.Devices;
 using Microsoft.Maui.Graphics;
 using Microsoft.Maui.Storage;
@@ -35,7 +33,7 @@ public class SettingsPage : ContentPage
 
 	private char _logFilter = 'A';
 
-	private bool _winResumedHooked;
+	private Microsoft.Maui.Controls.Window? _batteryWindow;
 
 	private int _busyUiPending;
 
@@ -48,6 +46,8 @@ public class SettingsPage : ContentPage
 	private bool _cleaning;
 
 	private int _cacheLabelSeq;
+
+	private bool _themeHooked;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Border BusyBanner;
@@ -63,24 +63,28 @@ public class SettingsPage : ContentPage
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Label BatteryStatusLabel;
+	private Button _batteryRequest;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private Grid GpuRow;
+	private VerticalStackLayout BackendBlock;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private CheckBox GpuAccelCheck;
+	private PillGroup BackendPills;
+
+	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
+	private PillGroup ThemePills;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Grid KeepRow;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private CheckBox KeepScreenCheck;
+	private Switch KeepScreenCheck;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Grid ShowLogRow;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
-	private CheckBox ShowLogCheck;
+	private Switch ShowLogCheck;
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
 	private Slider PerfGearSlider;
@@ -173,15 +177,25 @@ public class SettingsPage : ContentPage
 
 	private Image SponsorInlineImg;
 
-	/// <summary>
-	/// 官方赞赏码原图位于 Resources/Images/zanshang.jpg（同时作为 AndroidAsset 映射到 assets/zanshang.jpg 供保存相册）。
-	/// 若未来某些派生构建未包含该图，将此开关置为 false 即可自动隐藏图片卡片并回退到「爱发电主页」。
-	/// </summary>
+	private Border _logPanel;
+	private Border _infoPanel;
+	private ScrollView _mainScroll;
+
 	private const bool SponsorImageAvailable = true;
+
+	private const double PageMargin = 16.0;
+
+	private const double CardPadding = DV.CardInset;
+
+	private const double CardSpacing = 12.0;
+
+	private const double CardRadius = 18.0;
+
+	private const double RowMinHeight = 48.0;
 
 	private (VisualElement Row, VisualElement Ctl)[] LockRows => new(VisualElement, VisualElement)[5]
 	{
-		(GpuRow, GpuAccelCheck),
+		(BackendBlock, BackendPills),
 		(KeepRow, KeepScreenCheck),
 		(ShowLogRow, ShowLogCheck),
 		(StoreBtnRow, CleanCacheBtn),
@@ -192,7 +206,7 @@ public class SettingsPage : ContentPage
 	{
 		InitializeComponent();
 		ApplySponsorAssetFallback();
-		VersionLabel.Text = "v" + AppInfo.Current.VersionString;
+		VersionLabel.Text = AppInfo.Current.VersionString;
 		RefreshRows();
 		UpdateLogFileLabel();
 		UpdateCacheLabel();
@@ -207,17 +221,30 @@ public class SettingsPage : ContentPage
 		catch
 		{
 		}
+		HookThemeRefresh();
+	}
+
+	private void HookThemeRefresh()
+	{
+		if (_themeHooked) return;
+		_themeHooked = true;
+		DV.TrackPage(this, static page =>
+		{
+			page.UpdatePerfGearUi(AppSettings.PerfGear);
+			page.PaintLogFilters();
+		});
 	}
 
 	private void RefreshRows()
 	{
 		_rowsRefreshed = true;
-		KeepScreenCheck.IsChecked = AppSettings.KeepScreenOn;
-		ShowLogCheck.IsChecked = AppSettings.ShowLogPanel;
+		KeepScreenCheck.IsToggled = AppSettings.KeepScreenOn;
+		ShowLogCheck.IsToggled = AppSettings.ShowLogPanel;
 		int perfGear = AppSettings.PerfGear;
 		PerfGearSlider.Value = perfGear;
 		UpdatePerfGearUi(perfGear);
-		GpuAccelCheck.IsChecked = AppSettings.GpuAccelerate;
+		BackendPills.Select((int)AppSettings.InferenceBackend);
+		ThemePills.Select((int)AppSettings.ThemeMode);
 		DeviceInfoLabel.Text = DeviceSummary();
 		_rowsRefreshed = false;
 		RefreshBusyUi();
@@ -260,7 +287,6 @@ public class SettingsPage : ContentPage
 
 	private void JobStateChanged()
 	{
-		// 处理期间 JobHost.Report 每报一次进度就会触发 Changed；只保留一个待执行刷新，避免设置页空转占主线程。
 		if (Interlocked.Exchange(ref _busyUiPending, 1) != 0)
 		{
 			return;
@@ -285,20 +311,29 @@ public class SettingsPage : ContentPage
 		UpdateLogFileLabel();
 		UpdateCacheLabel();
 		RefreshBatteryRow();
-		if (!_winResumedHooked && base.Window != null)
+		if (_batteryWindow == null && Window != null)
 		{
-			_winResumedHooked = true;
-			base.Window.Resumed += delegate
-			{
-				RefreshBatteryRow();
-			};
+			_batteryWindow = Window;
+			_batteryWindow.Activated += BatteryWindowActivated;
 		}
 		JobHost.Changed += JobStateChanged;
 		ApplyBusyUi();
+		DV.RefreshCardShadows(this, DV.IsDarkTheme);
+		if (_mainScroll != null)
+		{
+			SpringMotion.AnimateTabEnter(_mainScroll, SpringMotion.LastTabDirection);
+		}
 	}
+
+	private void BatteryWindowActivated(object? sender, EventArgs e) => RefreshBatteryRow();
 
 	protected override void OnDisappearing()
 	{
+		if (_batteryWindow != null)
+		{
+			_batteryWindow.Activated -= BatteryWindowActivated;
+			_batteryWindow = null;
+		}
 		JobHost.Changed -= JobStateChanged;
 		base.OnDisappearing();
 	}
@@ -333,6 +368,10 @@ public class SettingsPage : ContentPage
 
 	private async void DeviceInfo_Tapped(object sender, TappedEventArgs e)
 	{
+		if (sender is VisualElement ve)
+		{
+			_ = SpringMotion.PlayTapBounceAsync(ve, 0.98);
+		}
 		string message;
 		try
 		{
@@ -349,10 +388,10 @@ public class SettingsPage : ContentPage
 	{
 		var (title, text) = (((sender as Button)?.CommandParameter as string) ?? "") switch
 		{
-			"ai" => ("GPU 加速", "开启后,超分与补帧都在 GPU 上运行,速度明显快于只用 CPU。\n\n机型不满足、或这一趟算出的结果不正确时,会停下并说明原因,不会悄悄改用 CPU 把手机占死。\n\n关掉本项即为只用 CPU:兼容性最好,速度最慢。"), 
-			"keep" => ("处理期间保持亮屏", "处理时不自动息屏。息屏会被系统限制后台算力甚至暂停任务 —— 视频、大图动辄几十分钟,建议保持开启。"), 
-			"speed" => ("性能调整", "选择应用退到后台时(被其他应用覆盖或锁屏)让出多少算力。三档都不影响前台:前台以及分屏 / 小窗任何时候都以最高速度运行。\n\n· 保守:转入后台后主动让路,以保证其他应用流畅运行为先;处理耗时会增加。\n· 均衡(默认):按机身散热的余量自动决定,余量充足时不降速。\n· 全速:前后台都以最高速度运行,以尽快完成为先;机身温度与耗电会相应升高。\n\n为什么要让路:持续满载会让系统触发降频,处理速度反而逐渐下降;长期高温也影响电池寿命。适度让路能让机身温度与处理速度都更稳定。\n\n修改立即生效,正在运行的任务自下一帧起按新档位。"), 
-			_ => ("说明", "该设置项的详细说明暂缺。"), 
+			"ai" => ("推理后端", "自动（默认）：超分与补帧分别在首次运行时于 320×320 探针上实测 GPU(Vulkan) 与 CPU 耗时，GPU 比 CPU 快 20% 以上才选 GPU，结果会落盘缓存；异常会自动安全回退 CPU。\n\nGPU (Vulkan)：手动优先使用 GPU，跳过“GPU 较慢自动改 CPU”的速度比门槛；仍保留半精度→全精度数值对拍，设备没有 Vulkan 设备或数值异常时会安全回退 CPU 并写入日志，驱动异常仍可能中断任务。\n\nCPU：固定使用 CPU，跳过 Vulkan 探测与驱动初始化。\n\nALH Frame 始终使用 CPU，不受这项影响。"),
+			"keep" => ("处理期间保持亮屏", "应用在前台处理时防止屏幕自动熄灭。手动锁屏后，前台服务和唤醒锁会尽量维持任务运行。系统仍可能限制后台活动或因内存不足结束进程。\n\n小米 HyperOS 可将应用省电策略设为无限制。一加、OPPO 和 vivo 可检查后台活动或后台高耗电权限。如系统提供自启动和最近任务加锁，可按需开启。具体名称随系统版本变化。"),
+			"speed" => ("性能调整", "保守和均衡会根据系统报告的热状态，在超分分块或补帧之间短暂等待，降温后恢复。保守档在后台额外让出算力。全速档关闭应用温控，系统仍可降频。所有档位都保留内存保护。"),
+			_ => ("说明", "该设置项的详细说明暂缺。"),
 		};
 		ShowInfo(title, text);
 	}
@@ -361,7 +400,7 @@ public class SettingsPage : ContentPage
 	{
 		InfoTitleLabel.Text = title;
 		InfoBodyLabel.Text = text;
-		InfoOverlay.IsVisible = true;
+		SpringMotion.ShowOverlaySpring(InfoOverlay, _infoPanel);
 		if (InfoScroll.Content != null)
 		{
 			InfoScroll.ScrollToAsync(0.0, 0.0, animated: false);
@@ -380,19 +419,47 @@ public class SettingsPage : ContentPage
 
 	private void LicenseBtn_Clicked(object sender, EventArgs e)
 	{
-		ShowInfo("开源许可", "ALH Pro 的所有处理都在本机完成,不上传任何数据。本应用包含下列第三方开源组件,按各自的上游许可证分发:\n\n运行时与图形\n· .NET MAUI — MIT License\n· SkiaSharp — MIT License\n· ncnn — BSD-3-Clause License\n\nAI 模型与算法\n· Real-ESRGAN(超分)— BSD-3-Clause License\n· RIFE(视频补帧)— MIT License\n· ALH-Frame v4.3(光流补帧)— Apache License 2.0\n\n系统能力\n· 视频解码 / 编码:Android MediaCodec · MediaExtractor · MediaMuxer\n\n上述项目的版权归各自作者所有。");
+		ShowInfo("开源许可", "ALH Pro 在本机处理图片和视频。本应用包含下列第三方开源组件与模型,按各自的上游许可证分发:\n\n运行时与图形\n· .NET MAUI — MIT License\n· SkiaSharp — MIT License\n· ncnn — BSD-3-Clause License\n\nAI 模型与算法\n· Real-ESRGAN(超分模型 animevideov3 / general-x4v3)— BSD-3-Clause License\n· 4xLSDIRCompactR3(超分模型 lsdir_compact_r3_x4)— CC-BY-4.0 License（作者 Philip Hofmann / Phhofm/models；由上游权重转换为 ncnn 格式；许可链接 https://creativecommons.org/licenses/by/4.0/ ，全文见随附 THIRD_PARTY_NOTICES.md 与 LICENSES/CC-BY-4.0.txt）\n· Real-CUGAN(超分模型 up4x-denoise3x)— MIT License（Real-CUGAN Copyright (c) 2022 bilibili；realcugan-ncnn-vulkan Copyright (c) 2019 nihui；由上游权重转换为 ncnn 格式；MIT 全文见随附 THIRD_PARTY_NOTICES.md）\n· RIFE(视频补帧)— MIT License\n  - TNTwise/rife-ncnn-vulkan（rife-v4.13-lite 模型与 Vulkan 参考实现）Copyright (c) 2020 nihui; MIT License\n  - Practical-RIFE（hzwer/Practical-RIFE）Copyright (c) 2021 hzwer; MIT License\n  - nihui/rife-ncnn-vulkan（算法与 rife.Warp 着色器）Copyright (c) 2020 nihui; MIT License\n  - 本应用的 rife413_flownet.{param,bin} 来自 TNTwise/rife-ncnn-vulkan 的 MIT rife-v4.13-lite 模型；rife413_halfresflow.param 为同一权重派生的半分辨率光流图；librifewarp.so 的 Vulkan rife.Warp 移植自上述 MIT 实现。\n· ALH-Frame v5.0(光流补帧)— Apache License 2.0\n\n系统能力\n· 视频解码 / 编码:Android MediaCodec · MediaExtractor · MediaMuxer\n\n上述项目的版权归各自作者所有；完整许可文本、归属与修改说明见随附 THIRD_PARTY_NOTICES.md。");
 	}
 
-	private async void GpuAccelCheck_Changed(object sender, CheckedChangedEventArgs e)
+	private void BackendPills_SelectionChanged()
 	{
-		AppSettings.GpuAccelerate = e.Value;
-		if (e.Value && !_rowsRefreshed)
+		if (_rowsRefreshed)
 		{
-			await DisplayAlert("已开启 GPU 加速", "超分与补帧都会优先走 GPU。\n\n· 补帧先试半精度,不过就自动退到全精度再判一次,两档都不过才停 —— 日志里会写清是哪一档没过。\n\n· 每帧推理后会扫一遍数值,坏帧不会进成片。\n\n关掉本开关会改用 CPU:一帧几十秒,视频任务基本跑不完。", "知道了");
+			return;
 		}
+		int idx = Math.Clamp(BackendPills.SelectedIndex, 0, 2);
+		InferenceBackendMode mode = (InferenceBackendMode)idx;
+		if (AppSettings.InferenceBackend == mode)
+		{
+			return;
+		}
+		AppSettings.InferenceBackend = mode;
+		AppDebug.LogAction("设置:推理后端 → " + AppSettings.InferenceBackendName(mode));
 	}
 
-	private void KeepScreenCheck_Changed(object sender, CheckedChangedEventArgs e)
+	private void ThemePills_SelectionChanged()
+	{
+		if (_rowsRefreshed)
+		{
+			return;
+		}
+		int idx = Math.Clamp(ThemePills.SelectedIndex, 0, 2);
+		AppThemeMode mode = idx switch
+		{
+			1 => AppThemeMode.Light,
+			2 => AppThemeMode.Dark,
+			_ => AppThemeMode.System,
+		};
+		if (AppSettings.ThemeMode == mode)
+		{
+			return;
+		}
+		AppSettings.ThemeMode = mode;
+		AppDebug.LogAction("设置:主题 → " + AppSettings.ThemeModeName(mode));
+	}
+
+	private void KeepScreenCheck_Toggled(object sender, ToggledEventArgs e)
 	{
 		if (!_rowsRefreshed)
 		{
@@ -400,7 +467,7 @@ public class SettingsPage : ContentPage
 		}
 	}
 
-	private void ShowLogCheck_Changed(object sender, CheckedChangedEventArgs e)
+	private void ShowLogCheck_Toggled(object sender, ToggledEventArgs e)
 	{
 		if (!_rowsRefreshed)
 		{
@@ -447,8 +514,8 @@ public class SettingsPage : ContentPage
 
 	private void UpdatePerfGearUi(int gear)
 	{
-		Color color = DV.Primary;
-		Color color2 = DV.TextTertiary;
+		Color color = DV.CurPrimary;
+		Color color2 = DV.CurTextTertiary;
 		Gear1Label.TextColor = ((gear == 1) ? color : color2);
 		Gear2Label.TextColor = ((gear == 2) ? color : color2);
 		Gear3Label.TextColor = ((gear == 3) ? color : color2);
@@ -458,9 +525,9 @@ public class SettingsPage : ContentPage
 		Label perfGearHint = PerfGearHint;
 		perfGearHint.Text = gear switch
 		{
-			1 => "前台保持最高速度;转入后台后主动大幅降低占用,以保证其他应用流畅运行为先,处理耗时相应增加", 
-			3 => "前台与后台均保持最高速度运行,以尽快完成为先;机身温度与耗电会相应升高", 
-			_ => "前台保持最高速度;后台在机身温度升高时适度降低占用,处理速度与系统流畅度兼顾", 
+			1 => "常温前台满速，后台稍慢，过热时主动降速",
+			3 => "关闭应用温控，系统仍可能降频",
+			_ => "常温前后台满速，过热时适当降速",
 		};
 	}
 
@@ -482,13 +549,9 @@ public class SettingsPage : ContentPage
 		}
 		double num = DeviceDisplay.Current.MainDisplayInfo.Height / DeviceDisplay.Current.MainDisplayInfo.Density;
 		SponsorCard.MaximumHeightRequest = Math.Max(300.0, num - 120.0);
-		SponsorOverlay.IsVisible = true;
+		SpringMotion.ShowOverlaySpring(SponsorOverlay, SponsorCard);
 	}
 
-	/// <summary>
-	/// 无真实赞赏码原件时的安全兜底:不显示破图,收藏图卡片的白色空框也一并隐藏,
-	/// 弹层只留文字说明与「爱发电主页」真实入口。有原件(SponsorImageAvailable=true)时什么也不做。
-	/// </summary>
 	private void ApplySponsorAssetFallback()
 	{
 		if (SponsorImageAvailable)
@@ -574,7 +637,6 @@ public class SettingsPage : ContentPage
 		}
 		try
 		{
-			// 扫目录/删残留放到后台线程，避免文件多时点一下卡住整页；期间按钮置灰防重入。
 			(int removed, long usedBytes) = await Task.Run(delegate
 			{
 				int num = Cleanup.CleanCache(null);
@@ -616,7 +678,6 @@ public class SettingsPage : ContentPage
 
 	private void UpdateCacheLabel()
 	{
-		// 视频临时目录里可能有成百上千帧，递归统计放后台，并带上序号：旧的统计结果回来时不能覆盖新值。
 		int seq = Interlocked.Increment(ref _cacheLabelSeq);
 		try
 		{
@@ -653,7 +714,7 @@ public class SettingsPage : ContentPage
 
 	private async void ResetBtn_Clicked(object sender, EventArgs e)
 	{
-		if (await DisplayAlert("恢复默认设置", "将全部设置项恢复为出厂默认,包括:GPU 加速、处理期间保持亮屏、性能调整、补帧质量档、AI 结果直接送编码器;超分档位在各处理页上,同样会回到默认。\n\n其中「GPU 加速」的默认是开启,「性能调整」的默认是均衡档。\n\n日志、缓存与内置模型不受影响。\n\n是否确认恢复默认?", "恢复默认", "取消"))
+		if (await DisplayAlert("恢复默认设置", "将全部设置项恢复为出厂默认,包括:主题、推理后端、处理期间保持亮屏、性能调整、补帧质量档、视频超分并行解码与编码;超分档位在各处理页上,同样会回到默认。\n\n其中「主题」的默认是跟随系统,「推理后端」的默认是自动(首次实测择快并缓存),「性能调整」的默认是均衡档。\n\n日志、缓存与内置模型不受影响。\n\n是否确认恢复默认?", "恢复默认", "取消"))
 		{
 			AppSettings.ResetToDefaults();
 			RefreshRows();
@@ -679,7 +740,7 @@ public class SettingsPage : ContentPage
 			string text = ((fileBytes >= 1048576) ? $"{(double)fileBytes / 1048576.0:0.0} MB" : $"{fileBytes / 1024} KB");
 			string initError = AppDebug.InitError;
 			string text2 = ((initError != null) ? (" · ⚠ 无法写入:" + initError) : "");
-			LogFileLabel.Text = "日志已保存至本地 · " + text + "(超过 30 MB 时自动删除最早的 20 MB)" + text2;
+			LogFileLabel.Text = "本地日志 · " + text + text2;
 		}
 		catch
 		{
@@ -715,7 +776,6 @@ public class SettingsPage : ContentPage
 		}
 		try
 		{
-			// 读 2000 行日志尾 + 环境信息是磁盘/文本重活：移到后台线程，期间按钮给出“读取中…”反馈并防重入。
 			string text = await Task.Run(BuildDiagnosticText);
 			_logAll = text ?? "";
 			_logFilter = 'A';
@@ -732,7 +792,7 @@ public class SettingsPage : ContentPage
 			{
 				LogPathLabel.Text = "";
 			}
-			LogOverlay.IsVisible = true;
+			SpringMotion.ShowOverlaySpring(LogOverlay, _logPanel);
 			await ScrollLogToEndAsync();
 		}
 		catch (Exception ex)
@@ -763,52 +823,19 @@ public class SettingsPage : ContentPage
 		try
 		{
 			stringBuilder.AppendLine("========== ALH Pro 诊断详情 ==========");
-			StringBuilder stringBuilder2 = stringBuilder;
-			StringBuilder stringBuilder3 = stringBuilder2;
-			StringBuilder.AppendInterpolatedStringHandler handler = new StringBuilder.AppendInterpolatedStringHandler(6, 1, stringBuilder2);
-			handler.AppendLiteral("生成时间: ");
-			handler.AppendFormatted(DateTime.Now, "yyyy-MM-dd HH:mm:ss.fff");
-			stringBuilder3.AppendLine(ref handler);
+			stringBuilder.AppendLine($"生成时间: {DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}");
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("---------- 最近错误 ----------");
-			try
-			{
-				stringBuilder.AppendLine(AppDebug.RecentErrorsText());
-			}
-			catch
-			{
-				stringBuilder.AppendLine("(读取失败)");
-			}
+			try { stringBuilder.AppendLine(AppDebug.RecentErrorsText()); } catch { stringBuilder.AppendLine("(读取失败)"); }
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("---------- 最近操作 ----------");
-			try
-			{
-				stringBuilder.AppendLine(AppDebug.RecentActionsText());
-			}
-			catch
-			{
-				stringBuilder.AppendLine("(读取失败)");
-			}
+			try { stringBuilder.AppendLine(AppDebug.RecentActionsText()); } catch { stringBuilder.AppendLine("(读取失败)"); }
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("---------- 环境 ----------");
-			try
-			{
-				stringBuilder.AppendLine(AppDebug.EnvironmentBlock());
-			}
-			catch
-			{
-				stringBuilder.AppendLine("(环境信息读取失败)");
-			}
+			try { stringBuilder.AppendLine(AppDebug.EnvironmentBlock()); } catch { stringBuilder.AppendLine("(环境信息读取失败)"); }
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("---------- 当前设置 ----------");
-			try
-			{
-				stringBuilder.AppendLine(AppSettings.SnapshotText());
-			}
-			catch
-			{
-				stringBuilder.AppendLine("(设置读取失败)");
-			}
+			try { stringBuilder.AppendLine(AppSettings.SnapshotText()); } catch { stringBuilder.AppendLine("(设置读取失败)"); }
 			stringBuilder.AppendLine();
 			stringBuilder.AppendLine("---------- 日志(文件尾部 2000 行) ----------");
 			string text = AppDebug.ReadFileTail(2000);
@@ -820,21 +847,7 @@ public class SettingsPage : ContentPage
 		}
 		catch (Exception ex)
 		{
-			try
-			{
-				StringBuilder stringBuilder2 = stringBuilder;
-				StringBuilder stringBuilder4 = stringBuilder2;
-				StringBuilder.AppendInterpolatedStringHandler handler = new StringBuilder.AppendInterpolatedStringHandler(12, 2, stringBuilder2);
-				handler.AppendLiteral("(生成详情失败: ");
-				handler.AppendFormatted(ex.GetType().Name);
-				handler.AppendLiteral(": ");
-				handler.AppendFormatted(ex.Message);
-				handler.AppendLiteral(")");
-				stringBuilder4.AppendLine(ref handler);
-			}
-			catch
-			{
-			}
+			try { stringBuilder.AppendLine($"(生成详情失败: {ex.GetType().Name}: {ex.Message})"); } catch { }
 		}
 		return stringBuilder.ToString();
 	}
@@ -844,7 +857,7 @@ public class SettingsPage : ContentPage
 		_logFilter = FilterOf(sender as Button);
 		PaintLogFilters();
 		RenderLogDetail();
-		ScrollLogToEndAsync();
+		_ = ScrollLogToEndAsync();
 	}
 
 	private static char FilterOf(Button? b)
@@ -863,12 +876,16 @@ public class SettingsPage : ContentPage
 
 	private void PaintLogFilters()
 	{
+		if (LogFilterAllBtn == null || LogFilterErrBtn == null || LogFilterOpBtn == null)
+		{
+			return;
+		}
 		Button[] array = new Button[3] { LogFilterAllBtn, LogFilterErrBtn, LogFilterOpBtn };
 		foreach (Button obj in array)
 		{
 			bool flag = FilterOf(obj) == _logFilter;
-			obj.TextColor = (flag ? DV.Primary : DV.TextSecondary);
-			obj.BorderColor = (flag ? DV.Primary : DV.Hairline);
+			obj.TextColor = (flag ? DV.CurPrimary : DV.CurTextSecondary);
+			obj.BorderColor = (flag ? DV.CurPrimary : DV.CurHairlineSoft);
 			obj.FontAttributes = (flag ? FontAttributes.Bold : FontAttributes.None);
 		}
 	}
@@ -918,11 +935,12 @@ public class SettingsPage : ContentPage
 		try
 		{
 			bool flag = JobHost.IsBatteryExempt();
-			BatteryCard.IsVisible = !flag;
-			if (!flag)
-			{
-				BatteryStatusLabel.Text = "灭屏或切到后台后,系统可能把处理掐断。加入白名单即可解除这一限制。";
-			}
+			BatteryCard.IsVisible = true;
+			_batteryRequest.IsVisible = !flag;
+			BatteryStatusLabel.Text = flag
+				? "已获电池优化豁免。若仍中断，请在应用详情中检查省电策略。"
+				: "申请豁免可减少熄屏中断。也可在应用详情中允许后台活动。";
+			BatteryStatusLabel.Text += "\n" + AppDebug.ExitSummary;
 		}
 		catch
 		{
@@ -973,10 +991,10 @@ public class SettingsPage : ContentPage
 		}
 		try
 		{
+			if (!await DisplayAlert("分享日志", "日志可能包含设备信息、文件名和路径。请先确认没有敏感信息，并只分享给可信的人。", "继续分享", "取消")) return;
 			string logPath = AppDebug.LogPath;
 			string text = $"ALHPro-日志-{AppInfo.Current.VersionString}-{DateTime.Now:yyyyMMdd-HHmmss}.log";
 			string text2 = System.IO.Path.Combine(FileSystem.CacheDirectory, text);
-			// 日志文件最大 30MB，Flush + Copy 放后台，避免点“分享”时主线程卡顿。
 			bool copied = await Task.Run(delegate
 			{
 				AppDebug.Flush();
@@ -1051,7 +1069,6 @@ public class SettingsPage : ContentPage
 			string text = LogDetailView.Text ?? "";
 			if (text.Length == 0 || !text.StartsWith("========== ALH Pro 诊断详情", StringComparison.Ordinal))
 			{
-				// 复用已生成好的详情（不再在 UI 线程同步读 2000 行）；确实没有时才后台重新拼一份。
 				if (_logAll.StartsWith("========== ALH Pro 诊断详情", StringComparison.Ordinal))
 				{
 					text = _logAll;
@@ -1064,7 +1081,7 @@ public class SettingsPage : ContentPage
 			if (text.Length > 0)
 			{
 				await Clipboard.Default.SetTextAsync(text);
-				await DisplayAlert("已复制", $"诊断信息已复制到剪贴板(共 {text.Split('\n').Length} 行)。\n" + "内容包含:设备与环境信息、当前设置项、最近 2000 行日志,可直接发送给开发者用于问题定位。", "确定");
+				await DisplayAlert("已复制", $"诊断信息已复制到剪贴板(共 {text.Split('\n').Length} 行)。\n" + "内容包含设备信息、设置和最近的日志。发送前请检查文件名、路径等敏感信息。", "确定");
 			}
 			else
 			{
@@ -1099,8 +1116,9 @@ public class SettingsPage : ContentPage
 	[MemberNotNull("DeviceInfoLabel")]
 	[MemberNotNull("BatteryCard")]
 	[MemberNotNull("BatteryStatusLabel")]
-	[MemberNotNull("GpuRow")]
-	[MemberNotNull("GpuAccelCheck")]
+	[MemberNotNull("BackendBlock")]
+	[MemberNotNull("BackendPills")]
+	[MemberNotNull("ThemePills")]
 	[MemberNotNull("KeepRow")]
 	[MemberNotNull("KeepScreenCheck")]
 	[MemberNotNull("ShowLogRow")]
@@ -1139,29 +1157,24 @@ public class SettingsPage : ContentPage
 		NameScope nameScope = new NameScope();
 		NameScope.SetNameScope(this, nameScope);
 
-		// ---- 页面级样式：key 全部保留（页面 StaticResource 仍可解析），只把属性升到 Design V2 ----
 		Style sectionStyle = new Style(typeof(Label));
 		sectionStyle.Setters.Add(new Setter { Property = Label.FontSizeProperty, Value = 13.0 });
 		sectionStyle.Setters.Add(new Setter { Property = Label.FontAttributesProperty, Value = FontAttributes.Bold });
-		sectionStyle.Setters.Add(new Setter { Property = Label.TextColorProperty, Value = DV.TextSecondary });
 		Resources.Add("SectionTitle", sectionStyle);
 
 		Style subStyle = new Style(typeof(Label));
 		subStyle.Setters.Add(new Setter { Property = Label.FontSizeProperty, Value = 12.0 });
 		subStyle.Setters.Add(new Setter { Property = Label.FontAttributesProperty, Value = FontAttributes.Bold });
-		subStyle.Setters.Add(new Setter { Property = Label.TextColorProperty, Value = DV.TextTertiary });
 		Resources.Add("SubTitle", subStyle);
 
 		Style rowStyle = new Style(typeof(Label));
 		rowStyle.Setters.Add(new Setter { Property = Label.FontSizeProperty, Value = 14.0 });
-		rowStyle.Setters.Add(new Setter { Property = Label.TextColorProperty, Value = DV.TextPrimary });
 		rowStyle.Setters.Add(new Setter { Property = View.VerticalOptionsProperty, Value = LayoutOptions.Center });
 		rowStyle.Setters.Add(new Setter { Property = Label.LineBreakModeProperty, Value = LineBreakMode.TailTruncation });
 		Resources.Add("RowLabel", rowStyle);
 
 		Style hintStyle = new Style(typeof(Label));
 		hintStyle.Setters.Add(new Setter { Property = Label.FontSizeProperty, Value = 12.0 });
-		hintStyle.Setters.Add(new Setter { Property = Label.TextColorProperty, Value = DV.TextTertiary });
 		hintStyle.Setters.Add(new Setter { Property = Label.LineBreakModeProperty, Value = LineBreakMode.WordWrap });
 		hintStyle.Setters.Add(new Setter { Property = Label.MaxLinesProperty, Value = 3 });
 		hintStyle.Setters.Add(new Setter { Property = Label.LineHeightProperty, Value = 1.4 });
@@ -1177,57 +1190,55 @@ public class SettingsPage : ContentPage
 		helpStyle.Setters.Add(new Setter { Property = VisualElement.MinimumHeightRequestProperty, Value = 32.0 });
 		helpStyle.Setters.Add(new Setter { Property = Button.PaddingProperty, Value = new Thickness(0.0) });
 		helpStyle.Setters.Add(new Setter { Property = Button.CornerRadiusProperty, Value = 16 });
-		helpStyle.Setters.Add(new Setter { Property = VisualElement.BackgroundColorProperty, Value = DV.Surface2 });
-		helpStyle.Setters.Add(new Setter { Property = Button.TextColorProperty, Value = DV.TextTertiary });
 		helpStyle.Setters.Add(new Setter { Property = Button.BorderWidthProperty, Value = 0.0 });
 		helpStyle.Setters.Add(new Setter { Property = View.VerticalOptionsProperty, Value = LayoutOptions.Center });
 		helpStyle.Setters.Add(new Setter { Property = View.HorizontalOptionsProperty, Value = LayoutOptions.Center });
 		Resources.Add("HelpBtn", helpStyle);
 
-		// 常规操作 = BtnSecondary（Surface2 + 1px Hairline）；破坏性操作 = BtnDanger（软底红字）。
 		Resources.Add("ActionBtn", DV.CreateSecondaryButtonStyle());
 		Resources.Add("DangerActionBtn", DV.CreateDangerButtonStyle());
 		Resources.Add("ValueBtn", DV.CreateSecondaryButtonStyle());
 		Resources.Add("ToggleBtn", DV.CreateGhostButtonStyle());
 
-		Style actionStyle = (Style)Resources["ActionBtn"];
-		Style dangerStyle = (Style)Resources["DangerActionBtn"];
-		Style primaryStyle = DV.CreatePrimaryButtonStyle();
+		// ---- 统一辅助工厂（全部走 DynamicResource 双主题响应） ----
+		Label MakeRowLabel(string text)
+		{
+			Label l = new Label { Text = text, Style = rowStyle };
+			DV.BindText(l, "TextPrimary");
+			return l;
+		}
 
-		// ---- 构造辅助：卡片 / 行 / 分隔线 / 按钮 ----
+		Label MakeHintLabel(string text)
+		{
+			Label l = new Label { Text = text, Style = hintStyle };
+			DV.BindText(l, "TextTertiary");
+			return l;
+		}
+
 		static Border SurfaceCard()
 		{
-			return new Border
+			Border card = new Border
 			{
-				BackgroundColor = DV.Surface1,
-				Stroke = new SolidColorBrush(Colors.Transparent),
-				StrokeThickness = 0.0,
-				StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusLarge) },
-				Padding = new Thickness(0.0, 6.0, 0.0, 8.0),
-				Margin = new Thickness(16.0, 0.0, 16.0, 0.0)
+				Padding = new Thickness(CardPadding, DV.Space16),
+				Margin = new Thickness(0.0)
 			};
+			DV.BindCardTheme(card, CardRadius);
+			return card;
 		}
 
 		VerticalStackLayout CardBody(Border card, string title)
 		{
 			VerticalStackLayout body = new VerticalStackLayout { Spacing = 0.0 };
-			if (!string.IsNullOrEmpty(title))
-			{
-				body.Children.Add(new Label
-				{
-					Text = title,
-					Style = sectionStyle,
-					Margin = new Thickness(16.0, 10.0, 16.0, 4.0)
-				});
-			}
 			card.Content = body;
 			return body;
 		}
 
+		static Label SectionHeader(string text) => DV.CreateSectionHeader(text);
+
 		static BoxView Divider()
 		{
 			BoxView line = DV.MakeHairline();
-			line.Margin = new Thickness(16.0, 0.0, 16.0, 0.0);
+			line.Margin = new Thickness(0.0);
 			return line;
 		}
 
@@ -1236,9 +1247,9 @@ public class SettingsPage : ContentPage
 			Grid row = new Grid
 			{
 				ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Auto)),
-				ColumnSpacing = 10.0,
-				Padding = new Thickness(16.0, 0.0, 16.0, 0.0),
-				MinimumHeightRequest = DV.HeightRow
+				ColumnSpacing = 8.0,
+				Padding = new Thickness(0.0),
+				MinimumHeightRequest = RowMinHeight
 			};
 			row.Children.Add(label);
 			Grid.SetColumn(control, 1);
@@ -1252,7 +1263,7 @@ public class SettingsPage : ContentPage
 			block.Children.Add(main);
 			if (hint != null)
 			{
-				hint.Margin = new Thickness(16.0, 0.0, 16.0, 12.0);
+				hint.Margin = new Thickness(0.0, 0.0, 0.0, 12.0);
 				block.Children.Add(hint);
 			}
 			return block;
@@ -1260,27 +1271,28 @@ public class SettingsPage : ContentPage
 
 		static Border OverlayPanel()
 		{
-			return new Border
+			Border panel = new Border
 			{
-				BackgroundColor = DV.Surface1,
-				Stroke = new SolidColorBrush(Colors.Transparent),
-				StrokeThickness = 0.0,
-				StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusSheet) },
 				Padding = new Thickness(20.0, 18.0),
 				Margin = new Thickness(2.0),
 				VerticalOptions = LayoutOptions.Fill
 			};
+			DV.BindCardTheme(panel, DV.RadiusSheet);
+			return panel;
 		}
 
 		Button HelpBtn(string key)
 		{
 			Button btn = new Button { Style = (Style)Resources["HelpBtn"], StyleId = "ALHCircleHelpBtn", CommandParameter = key };
+			DV.BindBg(btn, "Surface2");
+			btn.SetValue(DV.TextThemeKeyProperty, "TextTertiary");
+			btn.TextColor = DV.CurTextTertiary;
 			btn.SetValue(SemanticProperties.DescriptionProperty, key switch
 			{
-				"ai" => "GPU 加速说明", 
-				"keep" => "处理期间保持亮屏说明", 
-				"speed" => "性能调整说明", 
-				_ => "说明", 
+				"ai" => "推理后端/GPU 加速说明",
+				"keep" => "处理期间保持亮屏说明",
+				"speed" => "性能调整说明",
+				_ => "说明",
 			});
 			btn.SetValue(SemanticProperties.HintProperty, "打开这条设置的详细说明");
 			btn.Clicked += HelpBtn_Clicked;
@@ -1290,22 +1302,22 @@ public class SettingsPage : ContentPage
 
 		Button ActionBtn(string text)
 		{
-			Button btn = new Button { Text = text, Style = actionStyle };
-			DV.AttachPressFeedback(btn);
+			Button btn = new Button { Text = text };
+			DV.ApplySecondaryButton(btn);
 			return btn;
 		}
 
 		Button DangerBtn(string text)
 		{
-			Button btn = new Button { Text = text, Style = dangerStyle };
-			DV.AttachPressFeedback(btn);
+			Button btn = new Button { Text = text };
+			DV.ApplyDangerButton(btn);
 			return btn;
 		}
 
 		Button PrimaryBtn(string text)
 		{
-			Button btn = new Button { Text = text, Style = primaryStyle };
-			DV.AttachPressFeedback(btn);
+			Button btn = new Button { Text = text };
+			DV.ApplyPrimaryButton(btn);
 			return btn;
 		}
 
@@ -1315,35 +1327,34 @@ public class SettingsPage : ContentPage
 			{
 				Text = text,
 				FontSize = DV.FontCaption,
-				HeightRequest = 32.0,
-				Padding = new Thickness(14.0, 0.0),
+				MinimumHeightRequest = 44.0,
+				Padding = new Thickness(4.0, 6.0),
 				CornerRadius = (int)DV.RadiusSmall,
-				BackgroundColor = DV.Surface2,
-				BorderColor = DV.Hairline,
-				BorderWidth = 1.0,
-				TextColor = DV.TextSecondary
+				BorderWidth = 1.0
 			};
+			btn.SetDynamicResource(VisualElement.BackgroundColorProperty, "Surface2");
+			btn.SetDynamicResource(Button.BorderColorProperty, "HairlineSoft");
+			btn.SetDynamicResource(Button.TextColorProperty, "TextSecondary");
 			DV.AttachPressFeedback(btn);
 			return btn;
 		}
 
 		// ---- 页面骨架 ----
 		Title = "设置";
-		BackgroundColor = DV.AppBg;
+		DV.BindBg(this, "AppBg");
 		Shell.SetNavBarIsVisible(this, false);
 
 		Grid root = new Grid
 		{
 			RowDefinitions = new RowDefinitionCollection(new RowDefinition(GridLength.Auto), new RowDefinition(GridLength.Star)),
-			RowSpacing = 10.0,
-			BackgroundColor = DV.AppBg
+			RowSpacing = 8.0
 		};
+		DV.BindBg(root, "AppBg");
 
-		// ---- 页头：仅统一品牌「AP 徽标 + ALH Pro」，整行点按打开官网（不再显示页面名/副标题） ----
-		// Padding.Top 与图片放大/视频补帧/视频超分三页统一为 12dp，切换 4 个主 Tab 顶栏 0 像素跳动。
+		// ---- 顶栏：固定 AP + ALH Pro，与前 3 页 0px 跳动 ----
 		VerticalStackLayout header = new VerticalStackLayout
 		{
-			Padding = new Thickness(16.0, 12.0, 16.0, 0.0)
+			Padding = new Thickness(PageMargin, 12.0, PageMargin, 0.0)
 		};
 
 		HorizontalStackLayout brandRow = new HorizontalStackLayout();
@@ -1354,146 +1365,113 @@ public class SettingsPage : ContentPage
 		BrandHeader.Configure(brandRow, brandIcon, brandLabel, this);
 		header.Children.Add(brandRow);
 
-		// ---- 滚动内容 ----
+		// ---- 滚动内容（贯通到底部液态玻璃悬空条后方，底部留足防遮挡） ----
 		ScrollView scroll = new ScrollView { VerticalScrollBarVisibility = ScrollBarVisibility.Never };
+		_mainScroll = scroll;
 		VerticalStackLayout content = new VerticalStackLayout
 		{
-			Spacing = 12.0,
-			Padding = new Thickness(0.0, 2.0, 0.0, 28.0)
+			Spacing = CardSpacing,
+			Padding = new Thickness(PageMargin, 4.0, PageMargin, DV.FloatingBarBottomPadding)
 		};
 
 		BusyBanner = new Border
 		{
 			IsVisible = false,
-			BackgroundColor = DV.Surface2,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
-			Padding = new Thickness(14.0, 10.0),
-			Margin = new Thickness(16.0, 0.0, 16.0, 0.0)
+			Padding = new Thickness(PageMargin, 12.0),
+			Margin = new Thickness(0.0)
 		};
+		DV.BindSubBlockTheme(BusyBanner, DV.RadiusMedium);
 		BusyBannerText = new Label
 		{
 			Text = "",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextSecondary,
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.4
 		};
+		BusyBannerText.SetDynamicResource(Label.TextColorProperty, "TextSecondary");
 		BusyBanner.Content = BusyBannerText;
 		content.Children.Add(BusyBanner);
 
-		// ===== 卡片 1：赞赏支持（置顶展示无损赞赏码 + 保存/爱发电入口） =====
-		Border sponsorTopCard = SurfaceCard();
-		VerticalStackLayout sponsorTopBody = CardBody(sponsorTopCard, "赞赏支持");
-		content.Children.Add(sponsorTopCard);
+		// ===== 外观 =====
+		content.Children.Add(SectionHeader("外观"));
+		Border themeCard = SurfaceCard();
+		VerticalStackLayout themeBody = CardBody(themeCard, "外观");
+		content.Children.Add(themeCard);
 
-		sponsorTopBody.Children.Add(new Label
-		{
-			Text = "完全免费、无广告、纯本地运行，不上传任何数据。\n若它帮到了你，欢迎自愿支持后续更新与维护。",
-			FontSize = DV.FontCaption,
-			TextColor = DV.TextSecondary,
-			HorizontalTextAlignment = TextAlignment.Center,
-			LineBreakMode = LineBreakMode.WordWrap,
-			LineHeight = 1.45,
-			Margin = new Thickness(16.0, 4.0, 16.0, 0.0)
-		});
+		Label themeTitle = MakeRowLabel("主题");
+		themeTitle.FontSize = DV.FontLabel;
+		themeTitle.FontAttributes = FontAttributes.Bold;
+		DV.BindText(themeTitle, "TextSecondary");
 
-		SponsorInlineImg = new Image
+		ThemePills = new PillGroup
 		{
-			Source = SponsorImageAvailable ? ImageSource.FromFile("zanshang.jpg") : null,
-			WidthRequest = 188.0,
-			HeightRequest = 188.0,
-			Aspect = Aspect.AspectFit,
-			HorizontalOptions = LayoutOptions.Center,
-			VerticalOptions = LayoutOptions.Center,
-			InputTransparent = true
+			HorizontalOptions = LayoutOptions.Fill,
+			Margin = new Thickness(0.0, 6.0, 0.0, 0.0)
 		};
-		SponsorInlineCard = new Border
-		{
-			BackgroundColor = Colors.White,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(14.0) },
-			Padding = new Thickness(10.0),
-			HorizontalOptions = LayoutOptions.Center,
-			Margin = new Thickness(16.0, 10.0, 16.0, 6.0),
-			IsVisible = SponsorImageAvailable,
-			Content = SponsorInlineImg
-		};
-		SponsorInlineCard.SetValue(SemanticProperties.DescriptionProperty, "官方赞赏码");
-		SponsorInlineCard.SetValue(SemanticProperties.HintProperty, "点按可放大查看赞赏码与自愿支持声明");
-		TapGestureRecognizer sponsorInlineTap = new TapGestureRecognizer();
-		sponsorInlineTap.Tapped += SponsorBtn_Clicked;
-		SponsorInlineCard.GestureRecognizers.Add(sponsorInlineTap);
-		sponsorTopBody.Children.Add(SponsorInlineCard);
+		ThemePills.SetOptions(new string[3] { "跟随系统", "浅色", "深色" });
+		ThemePills.SelectionChanged += ThemePills_SelectionChanged;
+		themeBody.Children.Add(themeTitle);
+		themeBody.Children.Add(ThemePills);
 
-		sponsorTopBody.Children.Add(new Label
-		{
-			Text = SponsorImageAvailable ? "点按赞赏码可放大查看，完全自愿且与功能无关" : "赞赏码未随包提供，可通过下方入口自愿支持作者",
-			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
-			HorizontalTextAlignment = TextAlignment.Center,
-			LineBreakMode = LineBreakMode.WordWrap,
-			Margin = new Thickness(16.0, 0.0, 16.0, 4.0)
-		});
-
-		Grid sponsorTopActions = new Grid
-		{
-			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
-			ColumnSpacing = 10.0,
-			Padding = new Thickness(16.0, 8.0, 16.0, 8.0)
-		};
-		Button topSaveSponsorBtn = ActionBtn("保存赞赏码");
-		topSaveSponsorBtn.Clicked += SponsorSave_Clicked;
-		sponsorTopActions.Children.Add(topSaveSponsorBtn);
-		Button topIfdianBtn = PrimaryBtn("爱发电主页");
-		topIfdianBtn.HeightRequest = DV.HeightButtonSm;
-		topIfdianBtn.FontSize = DV.FontButtonSm;
-		topIfdianBtn.Clicked += SponsorIfdian_Clicked;
-		Grid.SetColumn(topIfdianBtn, 1);
-		sponsorTopActions.Children.Add(topIfdianBtn);
-		sponsorTopBody.Children.Add(sponsorTopActions);
-
-		// ===== 卡片 2：性能与加速 =====
+		// ===== 性能与加速 =====
+		content.Children.Add(SectionHeader("性能与加速"));
 		Border perfCard = SurfaceCard();
 		VerticalStackLayout perfBody = CardBody(perfCard, "性能与加速");
 		content.Children.Add(perfCard);
 
-		GpuAccelCheck = new CheckBox { IsChecked = true, Color = DV.Primary, VerticalOptions = LayoutOptions.Center };
-		GpuAccelCheck.CheckedChanged += GpuAccelCheck_Changed;
-		GpuRow = SettingRow(new Label { Text = "GPU 加速", Style = rowStyle }, GpuAccelCheck);
-		Button gpuHelp = HelpBtn("ai");
-		Grid.SetColumn(gpuHelp, 2);
-		GpuRow.Children.Add(gpuHelp);
-		perfBody.Children.Add(Block(GpuRow, new Label
+		BackendBlock = new VerticalStackLayout { Spacing = 6.0 };
+		Grid backendHeader = new Grid
 		{
-			Text = "用于超分与 RIFE 补帧，设备不支持时回退 CPU。ALH Frame 使用 CPU。",
-			Style = hintStyle
-		}));
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0, 6.0, 0.0, 0.0),
+			MinimumHeightRequest = RowMinHeight
+		};
+		backendHeader.Children.Add(MakeRowLabel("推理后端"));
+		Button backendHelp = HelpBtn("ai");
+		Grid.SetColumn(backendHelp, 1);
+		backendHeader.Children.Add(backendHelp);
+		BackendBlock.Children.Add(backendHeader);
+
+		BackendPills = new PillGroup
+		{
+			HorizontalOptions = LayoutOptions.Fill,
+			Margin = new Thickness(0.0, 0.0, 0.0, 12.0)
+		};
+		BackendPills.SetOptions(new string[3] { "自动", "GPU", "CPU" });
+		BackendPills.SelectionChanged += BackendPills_SelectionChanged;
+		BackendBlock.Children.Add(BackendPills);
+		perfBody.Children.Add(BackendBlock);
 		perfBody.Children.Add(Divider());
 
-		KeepScreenCheck = new CheckBox { IsChecked = true, Color = DV.Primary, VerticalOptions = LayoutOptions.Center };
-		KeepScreenCheck.CheckedChanged += KeepScreenCheck_Changed;
-		KeepRow = SettingRow(new Label { Text = "处理期间保持亮屏", Style = rowStyle }, KeepScreenCheck);
+		KeepScreenCheck = new Switch
+		{
+			IsToggled = true,
+			HeightRequest = RowMinHeight,
+			MinimumHeightRequest = RowMinHeight,
+			WidthRequest = 56.0,
+			MinimumWidthRequest = 56.0,
+			HorizontalOptions = LayoutOptions.End,
+			VerticalOptions = LayoutOptions.Center
+		};
+		KeepScreenCheck.SetValue(SemanticProperties.DescriptionProperty, "处理期间保持亮屏");
+		KeepScreenCheck.SetValue(SemanticProperties.HintProperty, "左右滑动或点按切换开关");
+		KeepScreenCheck.Toggled += KeepScreenCheck_Toggled;
+		KeepRow = SettingRow(MakeRowLabel("处理期间保持亮屏"), KeepScreenCheck);
 		Button keepHelp = HelpBtn("keep");
 		Grid.SetColumn(keepHelp, 2);
 		KeepRow.Children.Add(keepHelp);
-		perfBody.Children.Add(Block(KeepRow, new Label
-		{
-			Text = "避免息屏后系统降频,长任务建议保持开启。",
-			Style = hintStyle
-		}));
+		perfBody.Children.Add(KeepRow);
 		perfBody.Children.Add(Divider());
 
-		// 性能调整：标题行 + 滑杆 + 三档标签 + 说明
 		Grid perfGearRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
-			ColumnSpacing = 10.0,
-			Padding = new Thickness(16.0, 12.0, 16.0, 0.0)
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0, 12.0, 0.0, 0.0),
+			MinimumHeightRequest = RowMinHeight
 		};
-		perfGearRow.Children.Add(new Label { Text = "性能调整", Style = rowStyle });
+		perfGearRow.Children.Add(MakeRowLabel("性能调整"));
 		Button speedHelp = HelpBtn("speed");
 		Grid.SetColumn(speedHelp, 1);
 		perfGearRow.Children.Add(speedHelp);
@@ -1503,150 +1481,140 @@ public class SettingsPage : ContentPage
 			Minimum = 1.0,
 			Maximum = 3.0,
 			Value = 2.0,
-			MinimumTrackColor = DV.Primary,
-			MaximumTrackColor = DV.Surface3,
-			ThumbColor = DV.TextPrimary,
-			Margin = new Thickness(12.0, 0.0, 12.0, 0.0),
+			Margin = new Thickness(0.0),
 			HeightRequest = 32.0
 		};
+		PerfGearSlider.SetDynamicResource(Slider.MinimumTrackColorProperty, "Primary");
+		PerfGearSlider.SetDynamicResource(Slider.MaximumTrackColorProperty, "Surface3");
+		PerfGearSlider.SetDynamicResource(Slider.ThumbColorProperty, "Primary");
 		PerfGearSlider.ValueChanged += PerfGearSlider_Changed;
 		PerfGearSlider.DragCompleted += PerfGearSlider_DragCompleted;
 
 		Grid gearRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
-			Margin = new Thickness(18.0, 0.0, 18.0, 0.0)
+			Margin = new Thickness(6.0, 0.0, 6.0, 0.0)
 		};
-		Gear1Label = new Label { Text = "保守", FontSize = DV.FontCaption, TextColor = DV.TextTertiary, HorizontalTextAlignment = TextAlignment.Start };
-		Gear2Label = new Label { Text = "均衡", FontSize = DV.FontCaption, TextColor = DV.TextTertiary, HorizontalTextAlignment = TextAlignment.Center };
-		Gear3Label = new Label { Text = "全速", FontSize = DV.FontCaption, TextColor = DV.TextTertiary, HorizontalTextAlignment = TextAlignment.End };
+		Gear1Label = new Label { Text = "保守", FontSize = DV.FontCaption, HorizontalTextAlignment = TextAlignment.Start };
+		Gear2Label = new Label { Text = "均衡", FontSize = DV.FontCaption, HorizontalTextAlignment = TextAlignment.Center };
+		Gear3Label = new Label { Text = "全速", FontSize = DV.FontCaption, HorizontalTextAlignment = TextAlignment.End };
 		gearRow.Children.Add(Gear1Label);
 		Grid.SetColumn(Gear2Label, 1);
 		gearRow.Children.Add(Gear2Label);
 		Grid.SetColumn(Gear3Label, 2);
 		gearRow.Children.Add(Gear3Label);
 
-		PerfGearHint = new Label
-		{
-			Text = "前台满速;后台按机身温度适度让路",
-			Style = hintStyle,
-			Margin = new Thickness(16.0, 2.0, 16.0, 12.0)
-		};
+		PerfGearHint = MakeHintLabel("");
+		PerfGearHint.IsVisible = false;
 
 		VerticalStackLayout perfGearBlock = new VerticalStackLayout { Spacing = 4.0 };
 		perfGearBlock.Children.Add(perfGearRow);
 		perfGearBlock.Children.Add(PerfGearSlider);
 		perfGearBlock.Children.Add(gearRow);
-		perfGearBlock.Children.Add(PerfGearHint);
 		perfBody.Children.Add(perfGearBlock);
 
-		// 后台限制提示（仅在未加入白名单时出现）
 		BatteryStatusLabel = new Label
 		{
 			Text = "",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextSecondary,
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.4
 		};
-		Button batteryBtn = new Button
-		{
-			Text = "不再限制后台",
-			FontSize = DV.FontCaption,
-			HeightRequest = 36.0,
-			Padding = new Thickness(14.0, 0.0),
-			CornerRadius = (int)DV.RadiusSmall,
-			BackgroundColor = Colors.Transparent,
-			BorderColor = DV.Warning,
-			BorderWidth = 1.0,
-			TextColor = DV.Warning,
-			HorizontalOptions = LayoutOptions.Start
-		};
+		DV.BindText(BatteryStatusLabel, "TextSecondary");
+
+		Button batteryBtn = _batteryRequest = ActionBtn("不再限制后台");
+		batteryBtn.FontSize = DV.FontLabel;
 		batteryBtn.Clicked += BatteryBtn_Clicked;
-		DV.AttachPressFeedback(batteryBtn);
 
 		VerticalStackLayout batteryBody = new VerticalStackLayout { Spacing = 6.0 };
-		batteryBody.Children.Add(new Label
+		Label batteryHead = new Label
 		{
-			Text = "后台运行受限",
+			Text = "后台运行",
 			FontSize = DV.FontLabel,
-			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.Warning
-		});
+			FontAttributes = FontAttributes.Bold
+		};
+		DV.BindText(batteryHead, "Warning");
+		batteryBody.Children.Add(batteryHead);
 		batteryBody.Children.Add(BatteryStatusLabel);
-		batteryBody.Children.Add(batteryBtn);
+
+		Button details = ActionBtn("应用详情");
+		details.FontSize = DV.FontLabel;
+		details.Clicked += async (_, _) =>
+		{
+			try
+			{
+				var context = Android.App.Application.Context;
+				using var intent = new Android.Content.Intent(Android.Provider.Settings.ActionApplicationDetailsSettings,
+					Android.Net.Uri.Parse("package:" + context.PackageName));
+				context.StartActivity(intent.AddFlags(Android.Content.ActivityFlags.NewTask));
+			}
+			catch
+			{
+				await DisplayAlert("应用详情", "请在系统设置中打开 ALH Pro 的应用详情，检查电池或省电策略。", "确定");
+			}
+		};
+		var actions = new Grid
+		{
+			ColumnSpacing = DV.Space8,
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star))
+		};
+		Grid.SetColumn(details, 1);
+		actions.Children.Add(batteryBtn);
+		actions.Children.Add(details);
+		batteryBody.Children.Add(actions);
 
 		BatteryCard = new Border
 		{
 			IsVisible = false,
-			BackgroundColor = DV.WithAlpha(DV.Warning, 0.12),
 			Stroke = new SolidColorBrush(Colors.Transparent),
 			StrokeThickness = 0.0,
 			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
-			Padding = new Thickness(14.0, 12.0),
-			Margin = new Thickness(16.0, 0.0, 16.0, 14.0),
+			Padding = new Thickness(PageMargin, 12.0),
+			Margin = new Thickness(0.0, 12.0, 0.0, 0.0),
 			Content = batteryBody
 		};
+		DV.BindBg(BatteryCard, "WarningSoft");
 		perfBody.Children.Add(BatteryCard);
 
-		// ===== 卡片 3：存储与日志 =====
+		// ===== 存储与日志 =====
+		content.Children.Add(SectionHeader("日志与存储"));
 		Border storeCard = SurfaceCard();
 		VerticalStackLayout storeBody = CardBody(storeCard, "存储与日志");
 		content.Children.Add(storeCard);
 
-		Grid cacheRow = new Grid
-		{
-			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
-			ColumnSpacing = 10.0,
-			Padding = new Thickness(16.0, 0.0, 16.0, 0.0),
-			MinimumHeightRequest = 52.0
-		};
-		cacheRow.Children.Add(new Label { Text = "缓存占用", Style = rowStyle });
-		CacheSizeLabel = new Label
-		{
-			Text = "—",
-			FontSize = DV.FontBody,
-			TextColor = DV.TextTertiary,
-			VerticalOptions = LayoutOptions.Center
-		};
-		Grid.SetColumn(CacheSizeLabel, 1);
-		cacheRow.Children.Add(CacheSizeLabel);
-		storeBody.Children.Add(cacheRow);
-
-		storeBody.Children.Add(new Label
+		Label logSubTitle = new Label
 		{
 			Text = "运行日志",
 			Style = subStyle,
-			Margin = new Thickness(16.0, 12.0, 16.0, 6.0)
-		});
+			Margin = new Thickness(0.0, 0.0, 0.0, 8.0)
+		};
+		DV.BindText(logSubTitle, "TextTertiary");
+		storeBody.Children.Add(logSubTitle);
 
 		LogView = new Label
 		{
 			Text = "暂无日志",
 			FontSize = 11.5,
-			TextColor = DV.TextTertiary,
 			FontFamily = "monospace",
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.35,
 			MaxLines = 4
 		};
+		DV.BindText(LogView, "TextTertiary");
 		Border logPreview = new Border
 		{
-			BackgroundColor = DV.Surface2,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
 			Padding = new Thickness(12.0, 10.0),
-			Margin = new Thickness(16.0, 0.0, 16.0, 8.0),
+			Margin = new Thickness(0.0, 0.0, 0.0, 12.0),
 			Content = LogView
 		};
+		DV.BindSubBlockTheme(logPreview, DV.RadiusMedium);
 		storeBody.Children.Add(logPreview);
 
 		Grid logActions = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
 			ColumnSpacing = 8.0,
-			Padding = new Thickness(16.0, 0.0, 16.0, 8.0)
+			Padding = new Thickness(0.0, 0.0, 0.0, 8.0)
 		};
 		Button refreshLogBtn = ActionBtn("刷新");
 		refreshLogBtn.Clicked += RefreshLogBtn_Clicked;
@@ -1661,32 +1629,54 @@ public class SettingsPage : ContentPage
 		logActions.Children.Add(logDetailBtn);
 		storeBody.Children.Add(logActions);
 
-		LogFileLabel = new Label
-		{
-			Text = "",
-			Style = hintStyle,
-			Margin = new Thickness(16.0, 0.0, 16.0, 12.0)
-		};
+		LogFileLabel = MakeHintLabel("");
+		LogFileLabel.Margin = new Thickness(0.0, 0.0, 0.0, 12.0);
 		storeBody.Children.Add(LogFileLabel);
 
 		storeBody.Children.Add(Divider());
 
-		ShowLogCheck = new CheckBox { IsChecked = true, Color = DV.Primary, VerticalOptions = LayoutOptions.Center };
-		ShowLogCheck.CheckedChanged += ShowLogCheck_Changed;
-		ShowLogRow = SettingRow(new Label { Text = "显示运行日志", Style = rowStyle }, ShowLogCheck);
-		storeBody.Children.Add(Block(ShowLogRow, new Label
+		ShowLogCheck = new Switch
 		{
-			Text = "在处理页底部显示实时日志;关闭后仍会写入本地日志文件。",
-			Style = hintStyle
-		}));
+			IsToggled = true,
+			HeightRequest = RowMinHeight,
+			MinimumHeightRequest = RowMinHeight,
+			WidthRequest = 56.0,
+			MinimumWidthRequest = 56.0,
+			HorizontalOptions = LayoutOptions.End,
+			VerticalOptions = LayoutOptions.Center
+		};
+		ShowLogCheck.SetValue(SemanticProperties.DescriptionProperty, "显示运行日志");
+		ShowLogCheck.SetValue(SemanticProperties.HintProperty, "左右滑动或点按切换开关");
+		ShowLogCheck.Toggled += ShowLogCheck_Toggled;
+		ShowLogRow = SettingRow(MakeRowLabel("显示运行日志"), ShowLogCheck);
+		storeBody.Children.Add(ShowLogRow);
 
 		storeBody.Children.Add(Divider());
+
+		Grid cacheRow = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0),
+			MinimumHeightRequest = RowMinHeight
+		};
+		cacheRow.Children.Add(MakeRowLabel("缓存占用"));
+		CacheSizeLabel = new Label
+		{
+			Text = "—",
+			FontSize = DV.FontBody,
+			VerticalOptions = LayoutOptions.Center
+		};
+		DV.BindText(CacheSizeLabel, "TextTertiary");
+		Grid.SetColumn(CacheSizeLabel, 1);
+		cacheRow.Children.Add(CacheSizeLabel);
+		storeBody.Children.Add(cacheRow);
 
 		StoreBtnRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
-			ColumnSpacing = 10.0,
-			Padding = new Thickness(16.0, 10.0, 16.0, 6.0)
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0, 12.0, 0.0, 0.0)
 		};
 		CleanCacheBtn = DangerBtn("清理缓存");
 		CleanCacheBtn.Clicked += CleanBtn_Clicked;
@@ -1697,43 +1687,112 @@ public class SettingsPage : ContentPage
 		StoreBtnRow.Children.Add(ResetBtn);
 		storeBody.Children.Add(StoreBtnRow);
 
-		storeBody.Children.Add(new Label
-		{
-			Text = "「清理缓存」删除残留临时文件;「恢复默认设置」仅重置设置项,不影响日志、缓存与模型。",
-			Style = hintStyle,
-			Margin = new Thickness(16.0, 0.0, 16.0, 12.0)
-		});
+		// ===== 赞赏支持（展示无损赞赏码 + 保存/爱发电入口） =====
+		content.Children.Add(SectionHeader("赞赏支持"));
+		Border sponsorTopCard = SurfaceCard();
+		VerticalStackLayout sponsorTopBody = CardBody(sponsorTopCard, "赞赏支持");
+		content.Children.Add(sponsorTopCard);
 
-		// ===== 卡片 4：关于与说明 =====
+		Label sponsorDesc = new Label
+		{
+			Text = "免费无广告 · 欢迎自愿支持",
+			FontSize = DV.FontCaption,
+			HorizontalTextAlignment = TextAlignment.Center,
+			Margin = new Thickness(0.0, 0.0, 0.0, 4.0)
+		};
+		DV.BindText(sponsorDesc, "TextSecondary");
+		sponsorTopBody.Children.Add(sponsorDesc);
+
+		SponsorInlineImg = new Image
+		{
+			Source = SponsorImageAvailable ? ImageSource.FromFile("zanshang.jpg") : null,
+			WidthRequest = 160.0,
+			HeightRequest = 160.0,
+			Aspect = Aspect.AspectFit,
+			HorizontalOptions = LayoutOptions.Center,
+			VerticalOptions = LayoutOptions.Center,
+			InputTransparent = true
+		};
+		SponsorInlineCard = new Border
+		{
+			BackgroundColor = Colors.White,
+			StrokeThickness = 1.0,
+			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(14.0) },
+			Padding = new Thickness(8.0),
+			HorizontalOptions = LayoutOptions.Center,
+			Margin = new Thickness(0.0, 12.0, 0.0, 8.0),
+			IsVisible = SponsorImageAvailable,
+			Content = SponsorInlineImg
+		};
+		SponsorInlineCard.SetDynamicResource(Border.StrokeProperty, "CardStrokeBrush");
+		SponsorInlineCard.SetValue(SemanticProperties.DescriptionProperty, "官方赞赏码");
+		SponsorInlineCard.SetValue(SemanticProperties.HintProperty, "点按可放大查看赞赏码与自愿支持声明");
+		TapGestureRecognizer sponsorInlineTap = new TapGestureRecognizer();
+		sponsorInlineTap.Tapped += SponsorBtn_Clicked;
+		SponsorInlineCard.GestureRecognizers.Add(sponsorInlineTap);
+		sponsorTopBody.Children.Add(SponsorInlineCard);
+
+		if (!SponsorImageAvailable)
+		{
+			Label sponsorSub = new Label
+			{
+				Text = "赞赏码未随包提供",
+				FontSize = DV.FontCaption,
+				HorizontalTextAlignment = TextAlignment.Center,
+				Margin = new Thickness(0.0, 0.0, 0.0, 4.0)
+			};
+			DV.BindText(sponsorSub, "TextTertiary");
+			sponsorTopBody.Children.Add(sponsorSub);
+		}
+
+		Grid sponsorTopActions = new Grid
+		{
+			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0, 12.0, 0.0, 0.0)
+		};
+		Button topSaveSponsorBtn = ActionBtn("保存赞赏码");
+		topSaveSponsorBtn.Clicked += SponsorSave_Clicked;
+		sponsorTopActions.Children.Add(topSaveSponsorBtn);
+		Button topIfdianBtn = PrimaryBtn("爱发电主页");
+		topIfdianBtn.HeightRequest = DV.HeightButtonSm;
+		topIfdianBtn.FontSize = DV.FontButtonSm;
+		topIfdianBtn.Clicked += SponsorIfdian_Clicked;
+		Grid.SetColumn(topIfdianBtn, 1);
+		sponsorTopActions.Children.Add(topIfdianBtn);
+		sponsorTopBody.Children.Add(sponsorTopActions);
+
+		// ===== 关于与说明 =====
+		content.Children.Add(SectionHeader("关于与说明"));
 		Border aboutCard = SurfaceCard();
 		VerticalStackLayout aboutBody = CardBody(aboutCard, "关于与说明");
 		content.Children.Add(aboutCard);
 
-		// 设备简况从旧页头副标题移到「关于与说明」卡片内，保留查看芯片/内存/性能档的入口，页头只留统一品牌。
 		DeviceInfoLabel = new Label
 		{
 			Text = "读取中…",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
 			MaxLines = 1,
 			LineBreakMode = LineBreakMode.TailTruncation,
 			VerticalOptions = LayoutOptions.Center
 		};
+		DV.BindText(DeviceInfoLabel, "TextTertiary");
+
 		Grid deviceRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
 			ColumnSpacing = 6.0,
-			Padding = new Thickness(16.0, 0.0),
-			MinimumHeightRequest = 44.0
+			Padding = new Thickness(0.0),
+			MinimumHeightRequest = RowMinHeight
 		};
 		deviceRow.Children.Add(DeviceInfoLabel);
 		Label deviceMore = new Label
 		{
 			Text = "详情 ›",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
 			VerticalOptions = LayoutOptions.Center
 		};
+		DV.BindText(deviceMore, "TextTertiary");
 		Grid.SetColumn(deviceMore, 1);
 		deviceRow.Children.Add(deviceMore);
 		deviceRow.SetValue(SemanticProperties.DescriptionProperty, "设备简况");
@@ -1747,18 +1806,19 @@ public class SettingsPage : ContentPage
 		Grid versionRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)),
-			ColumnSpacing = 10.0,
-			Padding = new Thickness(16.0, 0.0, 16.0, 0.0),
-			MinimumHeightRequest = 52.0
+			ColumnSpacing = 8.0,
+			Padding = new Thickness(0.0),
+			MinimumHeightRequest = RowMinHeight
 		};
-		versionRow.Children.Add(new Label { Text = "版本", Style = rowStyle });
+		versionRow.Children.Add(MakeRowLabel("版本"));
 		VersionLabel = new Label
 		{
 			Text = "v1.0",
 			FontSize = DV.FontBody,
-			TextColor = DV.Primary,
+			FontAttributes = FontAttributes.Bold,
 			VerticalOptions = LayoutOptions.Center
 		};
+		DV.BindText(VersionLabel, "Primary");
 		Grid.SetColumn(VersionLabel, 1);
 		versionRow.Children.Add(VersionLabel);
 		aboutBody.Children.Add(versionRow);
@@ -1767,7 +1827,7 @@ public class SettingsPage : ContentPage
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
 			ColumnSpacing = 8.0,
-			Padding = new Thickness(16.0, 8.0, 16.0, 6.0)
+			Padding = new Thickness(0.0, 8.0, 0.0, 0.0)
 		};
 		Button websiteBtn = ActionBtn("官网");
 		websiteBtn.Padding = new Thickness(6.0, 0.0);
@@ -1785,31 +1845,30 @@ public class SettingsPage : ContentPage
 		linksRow.Children.Add(LicenseBtn);
 		aboutBody.Children.Add(linksRow);
 
-		aboutBody.Children.Add(new Label
-		{
-			Text = "全部本地处理,不上传数据;模型内置,无在线下载。",
-			Style = hintStyle,
-			Margin = new Thickness(16.0, 2.0, 16.0, 10.0)
-		});
+		Button agreement = ActionBtn("使用协议与免责声明");
+		agreement.Margin = new Thickness(0, 8, 0, 0);
+		agreement.Clicked += (_, _) => ShowInfo("使用协议与免责声明", DisclaimerPage.AgreementText);
+		aboutBody.Children.Add(agreement);
 
 		scroll.Content = content;
 		Grid.SetRow(scroll, 1);
 		root.Children.Add(scroll);
 		root.Children.Add(header);
+		BrandHeader.FloatOver(root, header, scroll, content);
 
 		// ===== 日志详情弹层 =====
 		LogOverlay = new Grid
 		{
 			IsVisible = false,
-			BackgroundColor = DV.OverlayMask,
-			Padding = new Thickness(18.0)
+			Padding = new Thickness(PageMargin, 28.0, PageMargin, 96.0)
 		};
+		DV.BindBg(LogOverlay, "OverlayMask");
 		Grid.SetRowSpan(LogOverlay, 2);
 		TapGestureRecognizer logOverlayTap = new TapGestureRecognizer();
 		logOverlayTap.Tapped += LogOverlay_Tapped;
 		LogOverlay.GestureRecognizers.Add(logOverlayTap);
 
-		Border logPanel = OverlayPanel();
+		Border logPanel = _logPanel = OverlayPanel();
 		Grid logGrid = new Grid
 		{
 			RowDefinitions = new RowDefinitionCollection(
@@ -1821,21 +1880,22 @@ public class SettingsPage : ContentPage
 				new RowDefinition(GridLength.Auto)),
 			RowSpacing = 10.0
 		};
-		logGrid.Children.Add(new Label
+		Label logTitle = new Label
 		{
 			Text = "日志详情",
 			FontSize = DV.FontTitle,
-			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.TextPrimary
-		});
+			FontAttributes = FontAttributes.Bold
+		};
+		logTitle.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
+		logGrid.Children.Add(logTitle);
 
 		LogPathLabel = new Label
 		{
 			Text = "",
 			FontSize = 11.5,
-			TextColor = DV.TextTertiary,
 			LineBreakMode = LineBreakMode.WordWrap
 		};
+		LogPathLabel.SetDynamicResource(Label.TextColorProperty, "TextTertiary");
 		Grid.SetRow(LogPathLabel, 1);
 		logGrid.Children.Add(LogPathLabel);
 
@@ -1843,33 +1903,27 @@ public class SettingsPage : ContentPage
 		{
 			Text = "",
 			FontSize = 11.0,
-			TextColor = DV.TextSecondary,
 			FontFamily = "monospace",
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.4
 		};
+		LogDetailView.SetDynamicResource(Label.TextColorProperty, "TextSecondary");
 		LogDetailScroll = new ScrollView { MinimumHeightRequest = 96.0, VerticalScrollBarVisibility = ScrollBarVisibility.Never };
 		LogDetailScroll.Content = LogDetailView;
 		Border logDetailPanel = new Border
 		{
-			BackgroundColor = DV.Surface2,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
 			Padding = new Thickness(12.0, 10.0),
 			Content = LogDetailScroll
 		};
+		DV.BindSubBlockTheme(logDetailPanel, DV.RadiusMedium);
 		Grid.SetRow(logDetailPanel, 2);
 		logGrid.Children.Add(logDetailPanel);
 
 		Grid filterRow = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(
-				new ColumnDefinition(GridLength.Auto),
-				new ColumnDefinition(GridLength.Auto),
-				new ColumnDefinition(GridLength.Auto),
-				new ColumnDefinition(GridLength.Star),
-				new ColumnDefinition(GridLength.Auto)),
+				new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star),
+				new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
 			ColumnSpacing = 6.0
 		};
 		LogFilterAllBtn = FilterBtn("全部");
@@ -1885,7 +1939,7 @@ public class SettingsPage : ContentPage
 		filterRow.Children.Add(LogFilterOpBtn);
 		LogBottomBtn = FilterBtn("置底");
 		LogBottomBtn.Clicked += LogBottomBtn_Clicked;
-		Grid.SetColumn(LogBottomBtn, 4);
+		Grid.SetColumn(LogBottomBtn, 3);
 		filterRow.Children.Add(LogBottomBtn);
 		Grid.SetRow(filterRow, 3);
 		logGrid.Children.Add(filterRow);
@@ -1893,9 +1947,11 @@ public class SettingsPage : ContentPage
 		Grid logFooter = new Grid
 		{
 			ColumnDefinitions = new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Star)),
-			ColumnSpacing = 10.0
+			ColumnSpacing = 8.0
 		};
 		Button copyLogBtn = PrimaryBtn("复制");
+		copyLogBtn.HeightRequest = DV.HeightButtonSm;
+		copyLogBtn.FontSize = DV.FontButtonSm;
 		copyLogBtn.Clicked += CopyLogBtn_Clicked;
 		logFooter.Children.Add(copyLogBtn);
 		Button shareLogFooterBtn = ActionBtn("分享");
@@ -1919,19 +1975,19 @@ public class SettingsPage : ContentPage
 		LogOverlay.Children.Add(logPanel);
 		root.Children.Add(LogOverlay);
 
-		// ===== 说明弹层 =====
+		// ===== 说明 / 开源许可弹层 =====
 		InfoOverlay = new Grid
 		{
 			IsVisible = false,
-			BackgroundColor = DV.OverlayMask,
-			Padding = new Thickness(18.0)
+			Padding = new Thickness(PageMargin, 28.0, PageMargin, 96.0)
 		};
+		DV.BindBg(InfoOverlay, "OverlayMask");
 		Grid.SetRowSpan(InfoOverlay, 2);
 		TapGestureRecognizer infoOverlayTap = new TapGestureRecognizer();
 		infoOverlayTap.Tapped += InfoOverlay_Tapped;
 		InfoOverlay.GestureRecognizers.Add(infoOverlayTap);
 
-		Border infoPanel = OverlayPanel();
+		Border infoPanel = _infoPanel = OverlayPanel();
 		Grid infoGrid = new Grid
 		{
 			RowDefinitions = new RowDefinitionCollection(
@@ -1945,30 +2001,27 @@ public class SettingsPage : ContentPage
 			Text = "",
 			FontSize = DV.FontTitle,
 			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.TextPrimary,
 			LineBreakMode = LineBreakMode.WordWrap
 		};
+		DV.BindText(InfoTitleLabel, "TextPrimary");
 		infoGrid.Children.Add(InfoTitleLabel);
 
 		InfoBodyLabel = new Label
 		{
 			Text = "",
 			FontSize = DV.FontBody,
-			TextColor = DV.TextSecondary,
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.5
 		};
+		DV.BindText(InfoBodyLabel, "TextSecondary");
 		InfoScroll = new ScrollView { MinimumHeightRequest = 120.0, VerticalScrollBarVisibility = ScrollBarVisibility.Never };
 		InfoScroll.Content = InfoBodyLabel;
 		Border infoBodyPanel = new Border
 		{
-			BackgroundColor = DV.Surface2,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
-			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
 			Padding = new Thickness(14.0, 12.0),
 			Content = InfoScroll
 		};
+		DV.BindSubBlockTheme(infoBodyPanel, DV.RadiusMedium);
 		Grid.SetRow(infoBodyPanel, 1);
 		infoGrid.Children.Add(infoBodyPanel);
 
@@ -1985,9 +2038,9 @@ public class SettingsPage : ContentPage
 		SponsorOverlay = new Grid
 		{
 			IsVisible = false,
-			BackgroundColor = DV.OverlayMask,
-			Padding = new Thickness(18.0)
+			Padding = new Thickness(PageMargin, 28.0, PageMargin, 96.0)
 		};
+		DV.BindBg(SponsorOverlay, "OverlayMask");
 		Grid.SetRowSpan(SponsorOverlay, 2);
 		TapGestureRecognizer sponsorOverlayTap = new TapGestureRecognizer();
 		sponsorOverlayTap.Tapped += SponsorOverlay_Tapped;
@@ -2011,58 +2064,67 @@ public class SettingsPage : ContentPage
 		Border sponsorImageCard = new Border
 		{
 			BackgroundColor = Colors.White,
-			Stroke = new SolidColorBrush(Colors.Transparent),
-			StrokeThickness = 0.0,
+			StrokeThickness = 1.0,
 			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(DV.RadiusMedium) },
 			Padding = new Thickness(8.0),
 			HorizontalOptions = LayoutOptions.Center,
 			IsVisible = SponsorImageAvailable,
 			Content = SponsorImg
 		};
+		sponsorImageCard.SetDynamicResource(Border.StrokeProperty, "CardStrokeBrush");
 
 		VerticalStackLayout sponsorBody = new VerticalStackLayout { Spacing = 10.0 };
-		sponsorBody.Children.Add(new Label
+		Label spTitle = new Label
 		{
 			Text = "感谢使用 ALH Pro",
 			FontSize = 18.0,
 			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.TextPrimary,
 			HorizontalTextAlignment = TextAlignment.Center
-		});
-		sponsorBody.Children.Add(new Label
+		};
+		spTitle.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
+		sponsorBody.Children.Add(spTitle);
+
+		Label spMsg = new Label
 		{
 			Text = "本软件完全免费,所有处理都在本机完成,不上传任何数据。\n若它对你有帮助,欢迎自愿打赏 —— 你的支持将用于软件的后续更新与维护,也能让作者更持续地投入这个项目。",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextSecondary,
 			HorizontalTextAlignment = TextAlignment.Center,
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.5
-		});
+		};
+		spMsg.SetDynamicResource(Label.TextColorProperty, "TextSecondary");
+		sponsorBody.Children.Add(spMsg);
 		sponsorBody.Children.Add(sponsorImageCard);
-		sponsorBody.Children.Add(new Label
+
+		Label spSub = new Label
 		{
 			Text = SponsorImageAvailable ? "赞赏码 · 完全自愿,与功能无关" : "赞赏码图片未随包提供 · 可通过「爱发电主页」自愿支持作者",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
 			HorizontalTextAlignment = TextAlignment.Center,
 			LineBreakMode = LineBreakMode.WordWrap
-		});
+		};
+		spSub.SetDynamicResource(Label.TextColorProperty, "TextTertiary");
+		sponsorBody.Children.Add(spSub);
 		sponsorBody.Children.Add(Divider());
-		sponsorBody.Children.Add(new Label
+
+		Label spDeclHead = new Label
 		{
 			Text = "声明",
 			FontSize = DV.FontCaption,
-			FontAttributes = FontAttributes.Bold,
-			TextColor = DV.TextPrimary
-		});
-		sponsorBody.Children.Add(new Label
+			FontAttributes = FontAttributes.Bold
+		};
+		spDeclHead.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
+		sponsorBody.Children.Add(spDeclHead);
+
+		Label spDeclBody = new Label
 		{
 			Text = "· 打赏为自愿赠与,不构成任何商品或服务的交易;不会解锁、提升或延长任何功能,未赞助的用户享有完全相同的功能与更新。\n· 打赏不构成对更新时限、功能范围或专属支持的承诺;完成后不支持退款或撤销,不提供发票及其他对价凭证。",
 			FontSize = DV.FontCaption,
-			TextColor = DV.TextTertiary,
 			LineBreakMode = LineBreakMode.WordWrap,
 			LineHeight = 1.5
-		});
+		};
+		spDeclBody.SetDynamicResource(Label.TextColorProperty, "TextTertiary");
+		sponsorBody.Children.Add(spDeclBody);
 
 		ScrollView sponsorScroll = new ScrollView { MinimumHeightRequest = 120.0, VerticalScrollBarVisibility = ScrollBarVisibility.Never };
 		sponsorScroll.Content = sponsorBody;
@@ -2076,6 +2138,8 @@ public class SettingsPage : ContentPage
 			ColumnSpacing = 8.0
 		};
 		Button ifdianBtn = PrimaryBtn("爱发电主页");
+		ifdianBtn.HeightRequest = DV.HeightButtonSm;
+		ifdianBtn.FontSize = DV.FontButtonSm;
 		ifdianBtn.Clicked += SponsorIfdian_Clicked;
 		Grid.SetColumnSpan(ifdianBtn, 2);
 		sponsorFooter.Children.Add(ifdianBtn);
@@ -2097,7 +2161,6 @@ public class SettingsPage : ContentPage
 
 		Content = root;
 
-		// ---- x:Name 语义名注册（与旧 XAML 一致，供运行期查找与回归核对） ----
 		void Name(string name, Element element)
 		{
 			((INameScope)nameScope).RegisterName(name, element);
@@ -2112,8 +2175,9 @@ public class SettingsPage : ContentPage
 		Name("DeviceInfoLabel", DeviceInfoLabel);
 		Name("BatteryCard", BatteryCard);
 		Name("BatteryStatusLabel", BatteryStatusLabel);
-		Name("GpuRow", GpuRow);
-		Name("GpuAccelCheck", GpuAccelCheck);
+		Name("BackendBlock", BackendBlock);
+		Name("BackendPills", BackendPills);
+		Name("ThemePills", ThemePills);
 		Name("KeepRow", KeepRow);
 		Name("KeepScreenCheck", KeepScreenCheck);
 		Name("ShowLogRow", ShowLogRow);

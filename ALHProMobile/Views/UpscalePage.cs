@@ -74,7 +74,10 @@ public class UpscalePage : ContentPage
 		{
 			get
 			{
-				return _statusColor;
+				return _statusColor == DesignV2.TextPrimary ? DesignV2.CurTextPrimary
+					: _statusColor == DesignV2.Danger ? DesignV2.CurDanger
+					: _statusColor == DesignV2.Warning ? DesignV2.CurWarning
+					: DesignV2.CurTextSecondary;
 			}
 			set
 			{
@@ -89,6 +92,8 @@ public class UpscalePage : ContentPage
 		public string? Result { get; set; }
 
 		public event PropertyChangedEventHandler? PropertyChanged;
+
+		internal void RefreshTheme() => OnChanged(nameof(StatusColor));
 
 		private void OnChanged([CallerMemberName] string? name = null)
 		{
@@ -1165,7 +1170,8 @@ public class UpscalePage : ContentPage
 			border.transientNamescope = nameScope346;
 			tapGestureRecognizer.transientNamescope = nameScope346;
 			label3.transientNamescope = nameScope346;
-			grid.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(10.0, 7.0, 6.0, 7.0));
+			grid.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(0.0, 4.0));
+			grid.SetValue(VisualElement.MinimumHeightRequestProperty, 56.0);
 			grid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
 			grid.SetValue(Grid.ColumnSpacingProperty, 12.0);
 			bindingExtension.Path = "Thumb";
@@ -1174,12 +1180,12 @@ public class UpscalePage : ContentPage
 			image.SetValue(VisualElement.WidthRequestProperty, 48.0);
 			image.SetValue(VisualElement.HeightRequestProperty, 48.0);
 			image.SetValue(Image.AspectProperty, Aspect.AspectFill);
-			// 48dp 圆角缩略图：Border 会把内容裁到 StrokeShape 内（r8），列表行高 48+7+7=62dp。
+			// 48dp 圆角缩略图：Border 会把内容裁到 StrokeShape 内，行内左右不再叠加额外缩进。
 			Border thumbFrame = new Border();
 			thumbFrame.SetValue(Grid.ColumnProperty, 0);
 			thumbFrame.SetValue(VisualElement.WidthRequestProperty, 48.0);
 			thumbFrame.SetValue(VisualElement.HeightRequestProperty, 48.0);
-			thumbFrame.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			DesignV2.BindBg(thumbFrame, "Surface2");
 			thumbFrame.SetValue(Border.StrokeThicknessProperty, 0.0);
 			thumbFrame.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 			{
@@ -1195,7 +1201,7 @@ public class UpscalePage : ContentPage
 			BindingBase binding2 = ((IMarkupExtension<BindingBase>)bindingExtension2).ProvideValue((IServiceProvider)null);
 			label.SetBinding(Label.TextProperty, binding2);
 			label.SetValue(Label.FontSizeProperty, 14.0);
-			label.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+			label.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
 			label.SetValue(Label.LineBreakModeProperty, LineBreakMode.TailTruncation);
 			verticalStackLayout.Children.Add(label);
 			bindingExtension3.Path = "Status";
@@ -1209,8 +1215,8 @@ public class UpscalePage : ContentPage
 			verticalStackLayout.Children.Add(label2);
 			grid.Children.Add(verticalStackLayout);
 			border.SetValue(Grid.ColumnProperty, 2);
-			border.SetValue(VisualElement.WidthRequestProperty, 32.0);
-			border.SetValue(VisualElement.HeightRequestProperty, 32.0);
+			border.SetValue(VisualElement.WidthRequestProperty, 48.0);
+			border.SetValue(VisualElement.HeightRequestProperty, 48.0);
 			staticResourceExtension.Key = "CardBorder";
 			XamlServiceProvider xamlServiceProvider = new XamlServiceProvider();
 			Type? typeFromHandle = typeof(IProvideValueTarget);
@@ -1253,8 +1259,9 @@ public class UpscalePage : ContentPage
 			xamlServiceProvider2.Add(typeof(IXmlLineInfoProvider), new XmlLineInfoProvider(new XmlLineInfo(52, 73)));
 			object obj2 = ((IMarkupExtension)staticResourceExtension2).ProvideValue((IServiceProvider)xamlServiceProvider2);
 			border.SetValue(VisualElement.BackgroundColorProperty, (obj2 == null || !typeof(BindingBase).IsAssignableFrom(obj2.GetType())) ? obj2 : obj2);
-			// Design V2：删除键 = 32dp Surface2 圆底 + 白色垃圾桶图标（旧版是“卡片底 + 卡片边”的隐形圆圈）。
-			border.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			// 只显示随主题变化的删除图标，保留完整点击区。
+			border.BackgroundColor = Colors.Transparent;
+			border.Background = Microsoft.Maui.Controls.Brush.Transparent;
 			border.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 			border.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
 			tapGestureRecognizer.Tapped += root.RemoveImage_Tapped;
@@ -1289,7 +1296,7 @@ public class UpscalePage : ContentPage
 			label3.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 			border.SetValue(Border.ContentProperty, label3);
 			border.SetValue(Border.PaddingProperty, new Thickness(0.0));
-			Image delIcon = new Image();
+			Image delIcon = new Image { StyleId = "ALHDeleteIcon" };
 			delIcon.SetValue(Image.SourceProperty, ImageSource.FromFile("icon_delete.png"));
 			delIcon.SetValue(VisualElement.WidthRequestProperty, 20.0);
 			delIcon.SetValue(VisualElement.HeightRequestProperty, 20.0);
@@ -1345,13 +1352,21 @@ public class UpscalePage : ContentPage
 	// 手机端交互状态：选图/开始/停止/导出各自独立上锁，避免异步间隙重入。
 	private const string PickHintDefault = "支持 JPG / PNG / WebP";
 
+	private const string BlurHintDefault = "";
+
 	private Label _pickHint;
+
+	private PillGroup BlurRepairPills;
+
+	private Label _blurHintLabel;
+
+	private int _blurHintSeq;
 
 	private bool _picking;
 
 	private bool _starting;
 
-	private bool _exporting;
+	private bool _exporting => _cts != null && JobHost.Msg.StartsWith("正在保存", StringComparison.Ordinal);
 
 	private bool _cancelPending;
 
@@ -1474,12 +1489,15 @@ public class UpscalePage : ContentPage
 		{
 			ShowHistoryHint();
 		}
-		// Design V2：进场走一次 180ms 的柔和淡入 + 6dp 上移归位（只播一次，
-		// 切标签回来不再重复抖动，也不再用 90ms 半透明闪屏冒充“动效”）。
-		if (!_enterAnimated && Content is VisualElement root)
+		DesignV2.RefreshCardShadows(this, DesignV2.IsDarkTheme);
+		if (!_enterAnimated)
 		{
 			_enterAnimated = true;
-			DesignV2.AnimatePageEnter(root);
+			DesignV2.AnimatePageEnter(ParamScroll as VisualElement ?? Content as VisualElement);
+		}
+		else if (ParamScroll != null)
+		{
+			SpringMotion.AnimateTabEnter(ParamScroll, SpringMotion.LastTabDirection);
 		}
 	}
 
@@ -1492,11 +1510,18 @@ public class UpscalePage : ContentPage
 	public UpscalePage()
 	{
 		InitializeComponent();
+		DesignV2.TrackPage(this, static page => { foreach (var item in page._items) item.RefreshTheme(); });
 		ImageList.ItemsSource = _items;
 		ScalePills.SetOptions(new string[3] { "2x", "3x", "4x" });
 		DenoisePills.SetOptions(new string[4] { "关", "弱", "中", "强" });
 		FmtPills.SetOptions(new string[2] { "PNG", "JPG" });
 		InitModelPills();
+		InitBlurRepairPills();
+		ScalePills.SelectionChanged += delegate
+		{
+			RefreshBlurHintAsync();
+		};
+		SetBlurHintText(BlurHintDefault);
 		SizeChanged += delegate
 		{
 			ApplyListCardHeight();
@@ -1524,12 +1549,118 @@ public class UpscalePage : ContentPage
 
 	private void InitModelPills()
 	{
-		ModelPills.SetOptions(new string[3] { "通用", "动漫", "细节" });
-		ModelPills.Select(Math.Clamp(AppSettings.UpscaleModel, 0, 2));
+		ModelPills.SetOptions(new string[4] { "通用", "动漫", "细节", "高清" });
+		ModelPills.Select(Math.Clamp(AppSettings.UpscaleModel, 0, 3));
 		ModelPills.SelectionChanged += delegate
 		{
 			AppSettings.UpscaleModel = ModelPills.SelectedIndex;
+			RefreshBlurHintAsync();
 		};
+	}
+
+	private void InitBlurRepairPills()
+	{
+		BlurRepairPills.SetOptions(new[] { "自动", "25%", "50%", "75%", "关" });
+		BlurRepairPills.Select(BlurPreScalePolicy.ToPill(AppSettings.BlurRepairModeValue));
+		BlurRepairPills.SelectionChanged += delegate
+		{
+			AppSettings.BlurRepairModeValue = (int)CurrentBlurRepairMode();
+			RefreshBlurHintAsync();
+		};
+	}
+
+	private double CurrentScale()
+	{
+		return ScalePills.SelectedIndex switch
+		{
+			1 => 3.0,
+			2 => 4.0,
+			_ => 2.0,
+		};
+	}
+
+	private BlurRepairMode CurrentBlurRepairMode()
+	{
+		return BlurPreScalePolicy.FromPill(BlurRepairPills.SelectedIndex);
+	}
+
+	private void SetBlurHintText(string text)
+	{
+		try
+		{
+			if (MainThread.IsMainThread)
+			{
+				if (_blurHintLabel != null)
+				{
+					_blurHintLabel.Text = text;
+					_blurHintLabel.IsVisible = !string.IsNullOrWhiteSpace(text);
+				}
+			}
+			else
+			{
+				MainThread.BeginInvokeOnMainThread(delegate
+				{
+					if (_blurHintLabel != null)
+					{
+						_blurHintLabel.Text = text;
+						_blurHintLabel.IsVisible = !string.IsNullOrWhiteSpace(text);
+					}
+				});
+			}
+		}
+		catch
+		{
+		}
+	}
+
+	/// <summary>选图/切换模型/倍率/糊图模式后在后台线程检测 E 并更新提示，不阻塞 UI 主线程。</summary>
+	private async void RefreshBlurHintAsync()
+	{
+		if (_items.Count == 0)
+		{
+			Interlocked.Increment(ref _blurHintSeq);
+			SetBlurHintText(BlurHintDefault);
+			return;
+		}
+		int seq = Interlocked.Increment(ref _blurHintSeq);
+		ImageItem item = _items[_items.Count - 1];
+		double scale = CurrentScale();
+		BlurRepairMode mode = CurrentBlurRepairMode();
+		int modelIndex = Math.Clamp(ModelPills.SelectedIndex, 0, 3);
+		string path = item.Path;
+		try
+		{
+			var result = await Task.Run(delegate
+			{
+				using SkiaSharp.SKBitmap bmp = FrameTools.Decode(path);
+				byte[] gray = UpscaleService.ToGray8(bmp);
+				double edge = BlurPreScalePolicy.EstimateBlurWidth(gray, bmp.Width, bmp.Height);
+				BlurPreScalePlan plan = BlurPreScalePolicy.Plan(bmp.Width, bmp.Height, scale, mode, edge);
+				string advice = "";
+				if (modelIndex == 2 && plan.Severity != BlurSeverity.None)
+				{
+					advice = BlurPreScalePolicy.ModelAdviceFor(plan, BlurModelKind.Lsdir);
+				}
+				return (plan, advice);
+			});
+			if (seq != Volatile.Read(ref _blurHintSeq))
+			{
+				return;
+			}
+			string hint = result.plan.Message;
+			if (!string.IsNullOrEmpty(result.advice))
+			{
+				hint = hint + "\n" + result.advice;
+			}
+			SetBlurHintText(hint);
+		}
+		catch (Exception ex)
+		{
+			if (seq == Volatile.Read(ref _blurHintSeq))
+			{
+				SetBlurHintText("清晰度检测失败: " + ex.GetType().Name);
+			}
+		}
 	}
 
 	private void ShowHistoryHint()
@@ -1584,6 +1715,12 @@ public class UpscalePage : ContentPage
 		{
 			ImageList.IsVisible = false;
 			Placeholder.IsVisible = true;
+			Interlocked.Increment(ref _blurHintSeq);
+			SetBlurHintText(BlurHintDefault);
+		}
+		else
+		{
+			RefreshBlurHintAsync();
 		}
 		ApplyListCardHeight();
 		RestoreRunControls(force: true);
@@ -1593,10 +1730,12 @@ public class UpscalePage : ContentPage
 	{
 		// 列表卡夹在页头与固定操作区之间：矮屏按页面高度收紧上限，给下方参数/日志留出可滚动空间；
 		// 列表内部仍可独立滚动，长列表不会把参数区挤没。
+		// 列表行：上下 4dp + 48dp 缩略图 + 卡片上下各 16dp 内边距，单行 56dp。
 		double pageHeight = Height;
-		double populatedCap = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.26, 124.0, 280.0) : 280.0);
-		double emptyHeight = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.2, 104.0, 132.0) : 132.0);
-		ListCard.HeightRequest = ((_items.Count == 0) ? emptyHeight : Math.Min(populatedCap, 12.0 + 62.0 * (double)_items.Count));
+		double populatedCap = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.28, 144.0, 304.0) : 304.0);
+		double emptyHeight = ((pageHeight > 0.0) ? Math.Clamp(pageHeight * 0.2, 112.0, 140.0) : 140.0);
+		ListCard.IsVisible = _items.Count > 0;
+		ListCard.HeightRequest = ((_items.Count == 0) ? emptyHeight : Math.Min(populatedCap, 32.0 + 56.0 * (double)_items.Count));
 	}
 
 	private void SetPickHint(string text)
@@ -1629,7 +1768,7 @@ public class UpscalePage : ContentPage
 		{
 			IEnumerable<FileResult> enumerable = await FilePicker.Default.PickMultipleAsync(new PickOptions
 			{
-				PickerTitle = "选择要放大的照片(可多选)",
+				PickerTitle = "选择照片",
 				FileTypes = new FilePickerFileType(new Dictionary<DevicePlatform, IEnumerable<string>>
 				{
 					[DevicePlatform.Android] = new string[1] { "image/*" },
@@ -1679,6 +1818,7 @@ public class UpscalePage : ContentPage
 				Placeholder.IsVisible = false;
 				ImageList.IsVisible = true;
 				ApplyListCardHeight();
+				RefreshBlurHintAsync();
 			}
 			if (skipped > 0)
 			{
@@ -1748,6 +1888,8 @@ public class UpscalePage : ContentPage
 			2 => 4, 
 			_ => 2, 
 		};
+		BlurRepairMode blurMode = CurrentBlurRepairMode();
+		int blurModeValue = (int)blurMode;
 		int denoise = DenoisePills.SelectedIndex switch
 		{
 			3 => 3, 
@@ -1808,7 +1950,7 @@ public class UpscalePage : ContentPage
 		{
 		}
 		AppDebug.Log("=== 图片处理开始(参数已锁定) ===");
-		AppDebug.Log($"本次参数: 倍率 {UpscaleService.ScaleLabel(scale)} · 降噪 {denoise} · 清晰度 {clarity} · 锐化 {sharpen} · 钝化蒙版 {unsharp} · 去雾 {dehaze} · 细节 {detail} · 去模糊 {deblur} · 格式 {(jpeg ? "JPG" : "PNG")}");
+		AppDebug.Log($"本次参数: 倍率 {UpscaleService.ScaleLabel(scale)} · 糊图修复 {AppSettings.BlurRepairModeName(blurModeValue)} · 降噪 {denoise} · 清晰度 {clarity} · 锐化 {sharpen} · 钝化蒙版 {unsharp} · 去雾 {dehaze} · 细节 {detail} · 去模糊 {deblur} · 格式 {(jpeg ? "JPG" : "PNG")}");
 		AppDebug.Log($"待处理: {_items.Count} 张");
 		try
 		{
@@ -1829,73 +1971,82 @@ public class UpscalePage : ContentPage
 		Stopwatch sw = (_sw = Stopwatch.StartNew());
 		_eta.Reset();
 		_lastMsg = "准备中…";
-		IDisposable job = null;
+		var inputs = _items.ToArray();
 		bool screenKept = false;
 		int done = 0;
 		int failed = 0;
 		try
 		{
 			await JobHost.EnsureNotifyPermissionAsync();
+			await GallerySaver.PrepareAsync();
+			if (JobHost.Busy) throw new InvalidOperationException("已有任务在处理");
 			ScreenKeeper.Begin();
 			screenKept = true;
 			var source = _cts;
-			job = JobHost.Begin("超分", () => { source.Cancel(); JobPause.Reset(); });
 			int total = _items.Count;
 			_timer = base.Dispatcher.CreateTimer();
 			_timer.Interval = TimeSpan.FromSeconds(1.0);
 			_timer.Tick += delegate
 			{
-				RefreshStatusText();
+				if (_exporting && !_cancelPending) Status.Text = JobHost.Msg;
+				else RefreshStatusText();
 			};
 			_timer.Start();
-			foreach (ImageItem item in _items.ToList())
+			void Post(Action action)
 			{
-				_cts.Token.ThrowIfCancellationRequested();
-				int index = done + failed;
-				var prog = new CoalescedProgress((pct, msg) =>
+				try { MainThread.BeginInvokeOnMainThread(() =>
 				{
-					if (index != done + failed) return;
-					ApplyRunProgress(runId, (index * 100 + Math.Clamp(pct, 0, 100)) / total, $"{index + 1}/{total} · {msg}");
-				});
-				item.Status = "处理中…";
-				item.StatusColor = DesignV2.Warning;
-				string output = System.IO.Path.Combine(FileSystem.CacheDirectory, $"upx_{Guid.NewGuid():N}_{scale:0}x{ext}");
-				try
-				{
-					(int, int) obj3 = await UpscaleService.UpscaleAsync(item.Path, output, scale, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, jpeg, prog, _cts.Token);
-					int item2 = obj3.Item1;
-					int item3 = obj3.Item2;
-					item.Result = output;
-					item.Status = $"完成 {item2}×{item3}";
-					item.StatusColor = DesignV2.TextPrimary;
-					done++;
-				}
-				catch (OperationCanceledException)
-				{
-					throw;
-				}
-				catch (Exception ex2)
-				{
-					failed++;
-					item.Status = "失败 " + AppDebug.FailText(ex2);
-					item.StatusColor = DesignV2.Danger;
-					AppDebug.LogException("图片失败:" + System.IO.Path.GetFileName(item.Path), ex2, 2);
-				}
-				int batchPercent = (done + failed) * 100 / total;
-				ApplyRunProgress(runId, batchPercent, $"已处理 {done + failed}/{total}");
-				AppDebug.LogD($"图片批量进度 {done + failed}/{total} · {batchPercent}%");
-				Status.Text = $"处理中 {done + failed}/{_items.Count}…";
+					try { if (runId == _runSeq) action(); }
+					catch (Exception e) { AppDebug.LogD("图片界面已离开 " + e.Message); }
+				}); } catch (Exception e) { AppDebug.LogD("图片刷新失败 " + e.Message); }
 			}
-			if (_cts.IsCancellationRequested)
+
+			var result = await MediaBatch.Start("图片放大", false, source, async token =>
 			{
-				FinishStatus();
-				Status.Text = "已停止";
-				return;
-			}
-			SetProgressSmooth(1.0);
+				var files = new List<string>();
+				JobMetrics.Stage("图片放大");
+				foreach (ImageItem item in inputs)
+				{
+					token.ThrowIfCancellationRequested();
+					int index = done + failed;
+					JobMetrics.Frame(index + 1);
+					var prog = new CoalescedProgress((pct, msg) =>
+					{
+						if (index != done + failed) return;
+						ApplyRunProgress(runId, (index * 100 + Math.Clamp(pct, 0, 100)) / total, $"{index + 1}/{total} · {msg}");
+					}, (pct, msg) =>
+					{
+						if (index == done + failed && !token.IsCancellationRequested)
+							JobHost.Report(Math.Min(98, (index * 100 + Math.Clamp(pct, 0, 100)) / total), $"{index + 1}/{total} · {msg}");
+					});
+					Post(() => { item.Status = "处理中…"; item.StatusColor = DesignV2.Warning; });
+					string output = System.IO.Path.Combine(FileSystem.CacheDirectory, $"upx_{Guid.NewGuid():N}_{scale:0}x{ext}");
+					try
+					{
+						var size = await UpscaleService.UpscaleAsync(item.Path, output, scale, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, jpeg, prog, token, modelIndex: ModelPills.SelectedIndex, blurRepairMode: blurMode).ConfigureAwait(false);
+						token.ThrowIfCancellationRequested();
+						files.Add(output);
+						done++;
+						Post(() => { item.Result = output; item.Status = $"完成 {size.Item1}×{size.Item2}"; item.StatusColor = DesignV2.TextPrimary; });
+					}
+					catch (OperationCanceledException) { throw; }
+					catch (Exception ex)
+					{
+						failed++;
+						Post(() => { item.Status = "失败 " + AppDebug.FailText(ex); item.StatusColor = DesignV2.Danger; });
+						AppDebug.LogException("图片失败:" + System.IO.Path.GetFileName(item.Path), ex, 2);
+					}
+					int batchPercent = (done + failed) * 100 / total;
+					string status = $"已处理 {done + failed}/{total}";
+					JobHost.Report(Math.Min(98, batchPercent), status);
+					Post(() => ApplyRunProgress(runId, batchPercent, status));
+					AppDebug.LogD($"图片批量进度 {done + failed}/{total} · {batchPercent}%");
+				}
+				return (files, failed, 0);
+			});
 			FinishStatus();
-			Status.Text = ((failed > 0) ? $"⚠ 完成 {done} 张,失败 {failed} 张(原因见日志) · 用时 {sw.Elapsed.TotalSeconds:0} 秒" : $"✅ 完成 {done} 张(用时 {sw.Elapsed.TotalSeconds:0} 秒)");
-			return;
+			Status.Text = result.Message;
+			if (result.Stopped == 0) ShowResult("处理结果", result.Message);
 		}
 		catch (OperationCanceledException)
 		{
@@ -1912,15 +2063,6 @@ public class UpscalePage : ContentPage
 		finally
 		{
 			bool flag = _cts?.IsCancellationRequested ?? false;
-			try
-			{
-				if (done > 0 && !flag) await ShowSavePromptAsync();
-				else StopJobReceiver.NotifyResult(flag ? "图片放大已停止" : "图片放大失败");
-			}
-			finally
-			{
-				job?.Dispose();
-			}
 			if (screenKept)
 			{
 				try
@@ -1995,7 +2137,6 @@ public class UpscalePage : ContentPage
 		RefreshStatusText();
 		AppDebug.Live(string.IsNullOrEmpty(msg) ? null : msg);
 		LogTail.Append(LogScroll, LogLabel);
-		JobHost.Report(pct, msg);
 	}
 
 	private void AbortRunUi()
@@ -2065,13 +2206,17 @@ public class UpscalePage : ContentPage
 
 		private bool _scheduled;
 
-		public CoalescedProgress(Action<int, string> apply)
+		private readonly Action<int, string> _report;
+
+		public CoalescedProgress(Action<int, string> apply, Action<int, string> report)
 		{
 			_apply = apply;
+			_report = report;
 		}
 
 		public void Report((int pct, string msg) value)
 		{
+			_report(value.pct, value.msg);
 			bool schedule = false;
 			lock (_gate)
 			{
@@ -2332,58 +2477,6 @@ public class UpscalePage : ContentPage
 		JobPause.Reset();
 	}
 
-	private async Task ShowSavePromptAsync()
-	{
-		if (_exporting)
-		{
-			return;
-		}
-		List<string> results = (from i in _items
-			where i.Result != null
-			select i.Result).ToList();
-		if (results.Count == 0)
-		{
-			return;
-		}
-		_exporting = true;
-		string summary = Status.Text;
-		try
-		{
-			// 导出期间锁住再次开始/选图，并把“正在保存第几张”反馈到状态栏；避免保存一半又开新一批。
-			StatusBox.IsVisible = true;
-			Status.Text = $"正在保存 {results.Count} 张到相册…";
-			RestoreRunControls(force: true);
-			string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-			int outside = 0;
-			string outsideDir = null;
-			for (int j = 0; j < results.Count; j++)
-			{
-				Status.Text = $"正在保存 {j + 1}/{results.Count} 到相册…";
-				string displayName = "ALHPro_" + ts + ((results.Count > 1) ? $"_{j + 1:00}" : "") + System.IO.Path.GetExtension(results[j]);
-				GallerySaver.SaveResult saveResult = await GallerySaver.SaveImageAsync(results[j], displayName);
-				if (!saveResult.InGallery)
-				{
-					outside++;
-					outsideDir = System.IO.Path.GetDirectoryName(saveResult.Path);
-				}
-			}
-			Status.Text = summary;
-			StopJobReceiver.NotifyResult($"图片放大已保存 {results.Count}/{_items.Count} 张" + (outside > 0 ? $"，其中 {outside} 张在应用目录" : ""));
-			ShowResult("处理完成", $"完成 {results.Count} 张\n" + ((outside == 0) ? "已保存到手机相册" : $"{outside} 张已保存至应用目录(相册不可写或未授予存储权限):\n{outsideDir}"));
-		}
-		catch (Exception ex)
-		{
-			Status.Text = summary;
-			StopJobReceiver.NotifyResult("图片保存失败");
-			ShowResult("处理完成", $"完成 {results.Count} 张\n相册保存失败:{ex.Message.Split('\n')[0]}");
-		}
-		finally
-		{
-			_exporting = false;
-			RestoreRunControls(force: true);
-		}
-	}
-
 	private void ShowResult(string title, string msg)
 	{
 		StopOverlay.IsVisible = false;
@@ -2463,13 +2556,13 @@ public class UpscalePage : ContentPage
 	{
 		try
 		{
-			if (_pickCard == null)
+			if (_pickCard == null || SpringMotion.IsReducedMotion())
 			{
 				return;
 			}
 			_pickCard.CancelAnimations();
-			await _pickCard.ScaleTo(0.98, 90u, Easing.CubicOut);
-			await _pickCard.ScaleTo(1.0, 110u, Easing.CubicOut);
+			await _pickCard.ScaleTo(0.97, 75u, Easing.CubicOut);
+			await _pickCard.ScaleTo(1.0, 220u, SpringMotion.SpringSnappy);
 		}
 		catch
 		{
@@ -2604,22 +2697,29 @@ public class UpscalePage : ContentPage
 			_logSync = true;
 			LogBox.CancelAnimations();
 			LogBox.IsVisible = true;
-			LogBox.Opacity = 0.0;
-			LogBox.TranslationY = -4.0;
-			await Task.WhenAll(LogBox.FadeTo(1.0, 180u, Easing.CubicOut), LogBox.TranslateTo(0.0, 0.0, 180u, Easing.CubicOut));
+			if (!SpringMotion.IsReducedMotion())
+			{
+				LogBox.Opacity = 0.0;
+				LogBox.TranslationY = -8.0;
+				LogBox.Scale = 0.985;
+				await Task.WhenAll(
+					LogBox.FadeTo(1.0, 190u, SpringMotion.EaseOutQuart),
+					LogBox.TranslateTo(0.0, 0.0, 240u, SpringMotion.SpringOut),
+					LogBox.ScaleTo(1.0, 240u, SpringMotion.SpringOut));
+			}
 		}
 		catch
 		{
 		}
 		finally
 		{
-			// 快速连点时只允许最新一次动画收尾，旧动画结束后不能把已重新展开的面板藏回去。
 			if (token == _logAnimToken)
 			{
 				try
 				{
 					LogBox.Opacity = 1.0;
 					LogBox.TranslationY = 0.0;
+					LogBox.Scale = 1.0;
 				}
 				catch
 				{
@@ -2636,7 +2736,10 @@ public class UpscalePage : ContentPage
 		{
 			_logSync = true;
 			LogBox.CancelAnimations();
-			await LogBox.FadeTo(0.0, 140u, Easing.CubicOut);
+			if (!SpringMotion.IsReducedMotion())
+			{
+				await LogBox.FadeTo(0.0, 140u, Easing.CubicOut);
+			}
 		}
 		catch
 		{
@@ -2650,6 +2753,7 @@ public class UpscalePage : ContentPage
 					LogBox.IsVisible = false;
 					LogBox.Opacity = 1.0;
 					LogBox.TranslationY = 0.0;
+					LogBox.Scale = 1.0;
 				}
 				catch
 				{
@@ -2659,7 +2763,7 @@ public class UpscalePage : ContentPage
 		}
 	}
 
-	/// <summary>「更多增强参数 ›」折叠区：180ms 柔和展开/收起（首屏只留 3 条滑杆）。</summary>
+	/// <summary>「更多增强参数 ›」折叠区：物理弹簧柔和展开/收起（首屏只留 3 条滑杆）。</summary>
 	private void ToggleMoreParams_Tapped(object sender, TappedEventArgs e)
 	{
 		_moreParamsExpanded = !_moreParamsExpanded;
@@ -2667,7 +2771,14 @@ public class UpscalePage : ContentPage
 		{
 			if (_moreParamsChevron != null)
 			{
-				_moreParamsChevron.Rotation = (_moreParamsExpanded ? 90 : 0);
+				if (SpringMotion.IsReducedMotion())
+				{
+					_moreParamsChevron.Rotation = (_moreParamsExpanded ? 90 : 0);
+				}
+				else
+				{
+					_ = _moreParamsChevron.RotateTo(_moreParamsExpanded ? 90.0 : 0.0, 200u, SpringMotion.SpringSnappy);
+				}
 			}
 		}
 		catch
@@ -2695,9 +2806,16 @@ public class UpscalePage : ContentPage
 			}
 			_moreParamsPanel.CancelAnimations();
 			_moreParamsPanel.IsVisible = true;
-			_moreParamsPanel.Opacity = 0.0;
-			_moreParamsPanel.TranslationY = -4.0;
-			await Task.WhenAll(_moreParamsPanel.FadeTo(1.0, 180u, Easing.CubicOut), _moreParamsPanel.TranslateTo(0.0, 0.0, 180u, Easing.CubicOut));
+			if (!SpringMotion.IsReducedMotion())
+			{
+				_moreParamsPanel.Opacity = 0.0;
+				_moreParamsPanel.TranslationY = -8.0;
+				_moreParamsPanel.Scale = 0.985;
+				await Task.WhenAll(
+					_moreParamsPanel.FadeTo(1.0, 190u, SpringMotion.EaseOutQuart),
+					_moreParamsPanel.TranslateTo(0.0, 0.0, 240u, SpringMotion.SpringOut),
+					_moreParamsPanel.ScaleTo(1.0, 240u, SpringMotion.SpringOut));
+			}
 		}
 		catch
 		{
@@ -2710,6 +2828,7 @@ public class UpscalePage : ContentPage
 				{
 					_moreParamsPanel.Opacity = 1.0;
 					_moreParamsPanel.TranslationY = 0.0;
+					_moreParamsPanel.Scale = 1.0;
 				}
 				catch
 				{
@@ -2728,14 +2847,16 @@ public class UpscalePage : ContentPage
 				return;
 			}
 			_moreParamsPanel.CancelAnimations();
-			await _moreParamsPanel.FadeTo(0.0, 140u, Easing.CubicOut);
+			if (!SpringMotion.IsReducedMotion())
+			{
+				await _moreParamsPanel.FadeTo(0.0, 140u, Easing.CubicOut);
+			}
 		}
 		catch
 		{
 		}
 		finally
 		{
-			// 旧收起动画不能把刚重新展开的折叠区藏掉。
 			if (token == _moreAnimToken && _moreParamsPanel != null)
 			{
 				try
@@ -2743,6 +2864,7 @@ public class UpscalePage : ContentPage
 					_moreParamsPanel.IsVisible = false;
 					_moreParamsPanel.Opacity = 1.0;
 					_moreParamsPanel.TranslationY = 0.0;
+					_moreParamsPanel.Scale = 1.0;
 				}
 				catch
 				{
@@ -2751,25 +2873,19 @@ public class UpscalePage : ContentPage
 		}
 	}
 
-	/// <summary>弹层柔和淡入（180ms）：替代“啪一下贴上去”的方块。</summary>
+	/// <summary>弹层弹簧浮现。</summary>
 	private static void ShowOverlayFadeIn(VisualElement overlay)
 	{
 		if (overlay == null)
 		{
 			return;
 		}
-		try
+		VisualElement? card = null;
+		if (overlay is Grid g && g.Children.Count > 0 && g.Children[0] is VisualElement child)
 		{
-			overlay.CancelAnimations();
-			overlay.Opacity = 0.0;
-			overlay.IsVisible = true;
-			_ = overlay.FadeTo(1.0, 180u, Easing.CubicOut);
+			card = child;
 		}
-		catch
-		{
-			overlay.Opacity = 1.0;
-			overlay.IsVisible = true;
-		}
+		SpringMotion.ShowOverlaySpring(overlay, card);
 	}
 
 	/// <summary>优先取全局样式字典里的 V2 key（BtnPrimary 等），取不到就用 DesignV2 工厂兜底。</summary>
@@ -2789,45 +2905,50 @@ public class UpscalePage : ContentPage
 		return null;
 	}
 
-	/// <summary>把任意 Border 卡片拉平成 Design V2 的「Surface1 + r16 + 默认无描边」规格。</summary>
+	/// <summary>把任意 Border 卡片升级为 Design V2 大圆角双主题动态卡片（r18 + 1dp 柔边 + 浅色微投影）。</summary>
 	private static void DressAsDv2Card(Border card)
 	{
 		if (card == null)
 		{
 			return;
 		}
-		card.BackgroundColor = DesignV2.Surface1;
-		card.Stroke = new SolidColorBrush(Colors.Transparent);
-		card.StrokeThickness = 0.0;
-		card.StrokeShape = new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(DesignV2.RadiusLarge)
-		};
-		card.Padding = new Thickness(DesignV2.Space16, 14.0);
+		DesignV2.BindCardTheme(card, 18.0);
+		card.Padding = new Thickness(DesignV2.CardInset, DesignV2.Space16);
 	}
 
-	/// <summary>卡片标题：15sp Semibold（用 Bold 近似）+ TextPrimary，是卡内唯一的“亮”层级。</summary>
+	/// <summary>卡片分组标题：13sp Bold + TextSecondary，与卡片左右边缘对齐。</summary>
 	private static Label MakeCardTitle(string text)
 	{
-		return new Label
+		Label lbl = new Label
 		{
 			Text = text,
-			FontSize = 15.0,
+			FontSize = 13.0,
 			FontAttributes = FontAttributes.Bold,
-			TextColor = DesignV2.TextPrimary
+			Margin = new Thickness(0.0)
 		};
+		DesignV2.BindText(lbl, "TextSecondary");
+		return lbl;
 	}
 
-	/// <summary>段落标题：13sp TextSecondary（比内容亮一点点，但不抢主按钮）。</summary>
+	/// <summary>卡外分组标题：复用 DesignV2 统一分组头，左侧与卡片边缘对齐。</summary>
+	private static Label MakeSectionHeader(string text)
+	{
+		return DesignV2.CreateSectionHeader(text, 0.0);
+	}
+
+	/// <summary>段落标题：统一 13sp 半粗体 TextSecondary，卡内清爽不抢视觉。</summary>
 	private static void ApplySectionLabel(Label label)
 	{
 		if (label == null)
 		{
 			return;
 		}
-		label.FontSize = DesignV2.FontLabel;
-		label.TextColor = DesignV2.TextSecondary;
-		label.FontAttributes = FontAttributes.None;
+		label.FontSize = 13.0;
+		label.FontAttributes = FontAttributes.Bold;
+		label.HorizontalOptions = LayoutOptions.Start;
+		label.HorizontalTextAlignment = TextAlignment.Start;
+		label.Margin = new Thickness(0.0);
+		DesignV2.BindText(label, "TextSecondary");
 	}
 
 	[GeneratedCode("Microsoft.Maui.Controls.SourceGen", "1.0.0.0")]
@@ -3280,7 +3401,7 @@ public class UpscalePage : ContentPage
 		verticalStackLayout.SetValue(StackBase.SpacingProperty, 8.0);
 		BrandHeader.Configure(horizontalStackLayout, image, label, upscalePage);
 		verticalStackLayout.Children.Add(horizontalStackLayout);
-		button.SetValue(Button.TextProperty, "选择照片(可多选)");
+		button.SetValue(Button.TextProperty, "选择照片");
 		staticResourceExtension3.Key = "CardBtn";
 		XamlServiceProvider xamlServiceProvider3 = new XamlServiceProvider();
 		Type? typeFromHandle5 = typeof(IProvideValueTarget);
@@ -3347,7 +3468,7 @@ public class UpscalePage : ContentPage
 		border.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
 		verticalStackLayout2.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout2.SetValue(View.HorizontalOptionsProperty, LayoutOptions.Center);
@@ -4107,7 +4228,8 @@ public class UpscalePage : ContentPage
 			border9.transientNamescope = nameScope347;
 			tapGestureRecognizer4.transientNamescope = nameScope347;
 			label17.transientNamescope = nameScope347;
-			grid8.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(10.0, 7.0, 6.0, 7.0));
+			grid8.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(0.0, 4.0));
+			grid8.SetValue(VisualElement.MinimumHeightRequestProperty, 56.0);
 			grid8.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
 			grid8.SetValue(Grid.ColumnSpacingProperty, 12.0);
 			bindingExtension.Path = "Thumb";
@@ -4120,7 +4242,7 @@ public class UpscalePage : ContentPage
 			thumbFrame2.SetValue(Grid.ColumnProperty, 0);
 			thumbFrame2.SetValue(VisualElement.WidthRequestProperty, 48.0);
 			thumbFrame2.SetValue(VisualElement.HeightRequestProperty, 48.0);
-			thumbFrame2.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+			DesignV2.BindBg(thumbFrame2, "Surface2");
 			thumbFrame2.SetValue(Border.StrokeThicknessProperty, 0.0);
 			thumbFrame2.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 			{
@@ -4136,7 +4258,7 @@ public class UpscalePage : ContentPage
 			BindingBase binding2 = ((IMarkupExtension<BindingBase>)bindingExtension2).ProvideValue((IServiceProvider)null);
 			label15.SetBinding(Label.TextProperty, binding2);
 			label15.SetValue(Label.FontSizeProperty, 14.0);
-			label15.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+			label15.SetDynamicResource(Label.TextColorProperty, "TextPrimary");
 			label15.SetValue(Label.LineBreakModeProperty, LineBreakMode.TailTruncation);
 			label15.SetValue(Label.MaxLinesProperty, 1);
 			verticalStackLayout12.Children.Add(label15);
@@ -4152,8 +4274,8 @@ public class UpscalePage : ContentPage
 			verticalStackLayout12.Children.Add(label16);
 			grid8.Children.Add(verticalStackLayout12);
 			border9.SetValue(Grid.ColumnProperty, 2);
-			border9.SetValue(VisualElement.WidthRequestProperty, 44.0);
-			border9.SetValue(VisualElement.HeightRequestProperty, 44.0);
+			border9.SetValue(VisualElement.WidthRequestProperty, 48.0);
+			border9.SetValue(VisualElement.HeightRequestProperty, 48.0);
 			staticResourceExtension42.Key = "CardBorder";
 			XamlServiceProvider xamlServiceProvider7 = new XamlServiceProvider();
 			Type? typeFromHandle13 = typeof(IProvideValueTarget);
@@ -4196,7 +4318,8 @@ public class UpscalePage : ContentPage
 			xamlServiceProvider8.Add(typeof(IXmlLineInfoProvider), new XmlLineInfoProvider(new XmlLineInfo(52, 73)));
 			object obj8 = ((IMarkupExtension)staticResourceExtension43).ProvideValue((IServiceProvider)xamlServiceProvider8);
 			border9.SetValue(VisualElement.BackgroundColorProperty, (obj8 == null || !typeof(BindingBase).IsAssignableFrom(obj8.GetType())) ? obj8 : obj8);
-			border9.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface3);
+			border9.BackgroundColor = Colors.Transparent;
+			border9.Background = Microsoft.Maui.Controls.Brush.Transparent;
 			border9.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 			border9.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
 			border9.SetValue(SemanticProperties.DescriptionProperty, "移除这张照片");
@@ -4234,6 +4357,7 @@ public class UpscalePage : ContentPage
 			border9.SetValue(Border.ContentProperty, label17);
 			border9.SetValue(Border.PaddingProperty, new Thickness(0.0));
 			Image delIcon2 = new Image();
+			delIcon2.StyleId = "ALHDeleteIcon";
 			delIcon2.SetValue(Image.SourceProperty, ImageSource.FromFile("icon_delete.png"));
 			delIcon2.SetValue(VisualElement.WidthRequestProperty, 20.0);
 			delIcon2.SetValue(VisualElement.HeightRequestProperty, 20.0);
@@ -4324,9 +4448,9 @@ public class UpscalePage : ContentPage
 		border2.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border2.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border2.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border2.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout3.SetValue(StackBase.SpacingProperty, 6.0);
 		label3.SetValue(Label.TextProperty, "超分模型");
 		label3.SetValue(Label.FontSizeProperty, 13.0);
@@ -4429,9 +4553,9 @@ public class UpscalePage : ContentPage
 		border3.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border3.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border3.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border3.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout4.SetValue(StackBase.SpacingProperty, 4.0);
 		label5.SetValue(Label.TextProperty, "降噪");
 		label5.SetValue(Label.FontSizeProperty, 13.0);
@@ -4507,9 +4631,9 @@ public class UpscalePage : ContentPage
 		border4.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border4.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border4.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border4.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		verticalStackLayout5.SetValue(StackBase.SpacingProperty, 6.0);
 		label6.SetValue(Label.TextProperty, "增强(可调整)");
 		label6.SetValue(Label.FontSizeProperty, 13.0);
@@ -4596,9 +4720,9 @@ public class UpscalePage : ContentPage
 		border5.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border5.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(16.0, 16.0, 16.0, 16.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border5.SetValue(Border.PaddingProperty, new Thickness(14.0, 10.0));
+		border5.SetValue(Border.PaddingProperty, new Thickness(16.0));
 		grid2.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)));
 		grid2.SetValue(Grid.ColumnSpacingProperty, 10.0);
 		label7.SetValue(Label.TextProperty, "导出格式");
@@ -4677,10 +4801,10 @@ public class UpscalePage : ContentPage
 		border6.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border6.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(12.0, 12.0, 12.0, 12.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border6.SetValue(Border.PaddingProperty, new Thickness(10.0, 6.0));
-		scrollView.SetValue(VisualElement.HeightRequestProperty, 110.0);
+		border6.SetValue(Border.PaddingProperty, new Thickness(16.0));
+		scrollView.SetValue(VisualElement.HeightRequestProperty, 104.0);
 		scrollView.SetValue(ScrollView.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Never);
 		label8.SetValue(Label.TextProperty, "");
 		label8.SetValue(Label.FontSizeProperty, 10.0);
@@ -4968,15 +5092,15 @@ public class UpscalePage : ContentPage
 		border7.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border7.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(20.0, 20.0, 20.0, 20.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border7.SetValue(Border.PaddingProperty, new Thickness(20.0, 18.0));
-		border7.SetValue(View.MarginProperty, new Thickness(24.0));
+		border7.SetValue(Border.PaddingProperty, new Thickness(16.0));
+		border7.SetValue(View.MarginProperty, new Thickness(16.0));
 		border7.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout10.SetValue(StackBase.SpacingProperty, 12.0);
 		label11.SetValue(Label.TextProperty, "真的要停止吗");
-		label11.SetValue(Label.TextColorProperty, Colors.White);
-		label11.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(label11, "TextPrimary");
+		label11.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
 		label11.SetValue(Label.FontAttributesProperty, FontAttributes.Bold);
 		verticalStackLayout10.Children.Add(label11);
 		label12.SetValue(Label.TextProperty, "将会停止处理,并清理这次产生的临时文件。已经做完的部分不会保留。");
@@ -5134,15 +5258,15 @@ public class UpscalePage : ContentPage
 		border8.SetValue(Border.StrokeThicknessProperty, 1.0);
 		border8.SetValue(Border.StrokeShapeProperty, new RoundRectangle
 		{
-			CornerRadius = new CornerRadius(20.0, 20.0, 20.0, 20.0)
+			CornerRadius = new CornerRadius(18.0, 18.0, 18.0, 18.0)
 		});
-		border8.SetValue(Border.PaddingProperty, new Thickness(20.0, 18.0));
-		border8.SetValue(View.MarginProperty, new Thickness(24.0));
+		border8.SetValue(Border.PaddingProperty, new Thickness(16.0));
+		border8.SetValue(View.MarginProperty, new Thickness(16.0));
 		border8.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		verticalStackLayout11.SetValue(StackBase.SpacingProperty, 12.0);
 		label13.SetValue(Label.TextProperty, "");
-		label13.SetValue(Label.TextColorProperty, Colors.White);
-		label13.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(label13, "TextPrimary");
+		label13.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
 		label13.SetValue(Label.FontAttributesProperty, FontAttributes.Bold);
 		verticalStackLayout11.Children.Add(label13);
 		label14.SetValue(Label.TextProperty, "");
@@ -5201,140 +5325,193 @@ public class UpscalePage : ContentPage
 		grid7.Children.Add(grid6);
 
 		// ══════════════════════════════════════════════════════════════════
-		// Design V2 质感收口（Wave 2-A · 图片放大页）
-		// 上面是 XamlC 反编译出的线性 SetValue 序列：控件实例、x:Name 字段、
-		// 事件订阅、数据绑定全部沿用不动；这里只在方法尾部做一次
-		// 「结构重排 + 取色/字号/圆角统一」，改的都是纯视觉属性。
+		// Design V2 极简布局 + 双主题自适应 + 底部悬空条穿透布局
+		// 统一规范：页边距 16 / 卡片内边距 16 / 卡片间距 12 / 圆角 18 / 行高 ≥ 48
 		// ══════════════════════════════════════════════════════════════════
 
-		// —— 1. 页头：品牌页头已在构建时用 BrandHeader.Configure 统一为「AP 徽标 + ALH Pro」并接官网点击，
-		// 这里只保留页面留白与间距，不再堆叠页面大标题/副标题 ——
-		grid7.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(16.0, 12.0, 16.0, 8.0));
-		grid7.SetValue(Grid.RowSpacingProperty, 12.0);
-		verticalStackLayout.SetValue(StackBase.SpacingProperty, 10.0);
+		DesignV2.BindBg(upscalePage, "AppBg");
+		DesignV2.BindBg(grid7, "AppBg");
+		grid7.SetValue(Grid.RowDefinitionsProperty, new RowDefinitionCollection(
+			new RowDefinition(GridLength.Auto),
+			new RowDefinition(GridLength.Star)));
+		grid7.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(0.0));
+		grid7.SetValue(Grid.RowSpacingProperty, 8.0);
 
-		// —— 2. 「选择照片」降权为精致输入卡 ——
-		// PickBtn 这个真实按钮只隐藏外观（IsEnabled 状态机、PickBtn_Clicked 逻辑 100% 不变）。
+		// —— 1. 顶部固定品牌页头（左右 16dp、顶 12dp，与 4 个主 Tab 0px 跳动） ——
+		verticalStackLayout.SetValue(StackBase.SpacingProperty, 0.0);
+		verticalStackLayout.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(16.0, 12.0, 16.0, 0.0));
+
+		// —— 2. 顶部「选择照片」互动大卡片（雾蓝徽章 + 品牌色线稿图标 + 纯格式副标题 + 引导箭头） ——
 		button.SetValue(VisualElement.IsVisibleProperty, false);
 		button.SetValue(VisualElement.HeightRequestProperty, 0.0);
 		Image uploadIcon = new Image();
+		uploadIcon.StyleId = "ALHAccentIcon";
 		uploadIcon.SetValue(Image.SourceProperty, ImageSource.FromFile("icon_upload.png"));
-		uploadIcon.SetValue(VisualElement.WidthRequestProperty, 26.0);
-		uploadIcon.SetValue(VisualElement.HeightRequestProperty, 26.0);
+		uploadIcon.SetValue(VisualElement.WidthRequestProperty, 22.0);
+		uploadIcon.SetValue(VisualElement.HeightRequestProperty, 22.0);
 		uploadIcon.SetValue(Image.AspectProperty, Aspect.AspectFit);
+		uploadIcon.SetValue(View.HorizontalOptionsProperty, LayoutOptions.Center);
 		uploadIcon.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		uploadIcon.SetValue(View.InputTransparentProperty, true);
+		Border uploadBadge = new Border
+		{
+			WidthRequest = 44.0,
+			HeightRequest = 44.0,
+			Padding = new Thickness(0.0),
+			StrokeThickness = 0.0,
+			StrokeShape = new RoundRectangle { CornerRadius = new CornerRadius(14.0) },
+			VerticalOptions = LayoutOptions.Center,
+			HorizontalOptions = LayoutOptions.Start,
+			InputTransparent = true,
+			Content = uploadIcon
+		};
+		DesignV2.BindBg(uploadBadge, "IconBadgeBg");
+
 		Label pickTitle = new Label();
-		pickTitle.SetValue(Label.TextProperty, "选择照片（可多选）");
-		pickTitle.SetValue(Label.FontSizeProperty, 14.5);
-		pickTitle.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+		pickTitle.SetValue(Label.TextProperty, "选择照片");
+		pickTitle.SetValue(Label.FontSizeProperty, 15.0);
+		DesignV2.BindText(pickTitle, "TextPrimary");
 		pickTitle.SetValue(Label.FontAttributesProperty, FontAttributes.Bold);
 		pickTitle.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
 		Label pickHint = new Label();
 		pickHint.SetValue(Label.TextProperty, PickHintDefault);
 		pickHint.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
-		pickHint.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+		DesignV2.BindText(pickHint, "TextTertiary");
 		pickHint.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
 		upscalePage._pickHint = pickHint;
 		VerticalStackLayout pickText = new VerticalStackLayout();
-		pickText.SetValue(StackBase.SpacingProperty, 2.0);
+		pickText.SetValue(StackBase.SpacingProperty, 3.0);
 		pickText.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		pickText.Children.Add(pickTitle);
 		pickText.Children.Add(pickHint);
+
+		Label pickArrow = new Label
+		{
+			Text = "›",
+			FontSize = 20.0,
+			VerticalOptions = LayoutOptions.Center,
+			HorizontalOptions = LayoutOptions.End,
+			InputTransparent = true
+		};
+		DesignV2.BindText(pickArrow, "TextQuaternary");
+
 		Grid pickGrid = new Grid();
-		pickGrid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Auto), new ColumnDefinition(GridLength.Star)));
-		pickGrid.SetValue(Grid.ColumnSpacingProperty, 12.0);
+		pickGrid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(
+			new ColumnDefinition(GridLength.Auto),
+			new ColumnDefinition(GridLength.Star),
+			new ColumnDefinition(GridLength.Auto)));
+		pickGrid.SetValue(Grid.ColumnSpacingProperty, 14.0);
 		pickGrid.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
-		pickGrid.Children.Add(uploadIcon);
+		pickGrid.Children.Add(uploadBadge);
 		Grid.SetColumn(pickText, 1);
 		pickGrid.Children.Add(pickText);
+		Grid.SetColumn(pickArrow, 2);
+		pickGrid.Children.Add(pickArrow);
+
 		Border pickCard = new Border();
 		pickCard.SetValue(VisualElement.MinimumHeightRequestProperty, 80.0);
-		pickCard.SetValue(Border.PaddingProperty, new Thickness(14.0, 12.0));
-		pickCard.SetValue(Border.StrokeShapeProperty, new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(DesignV2.RadiusLarge)
-		});
-		pickCard.SetValue(Border.StrokeThicknessProperty, 1.0);
-		pickCard.SetValue(Border.StrokeProperty, new SolidColorBrush(DesignV2.Hairline));
-		pickCard.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface2);
+		pickCard.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
+		DesignV2.BindCardTheme(pickCard, 18.0);
 		pickCard.SetValue(Border.ContentProperty, pickGrid);
-		pickCard.SetValue(SemanticProperties.DescriptionProperty, "选择照片（可多选）");
+		pickCard.SetValue(SemanticProperties.DescriptionProperty, "选择照片");
 		pickCard.SetValue(SemanticProperties.HintProperty, "打开系统相册选择一张或多张照片");
 		TapGestureRecognizer pickTap = new TapGestureRecognizer();
 		pickTap.Tapped += upscalePage.PickCard_Tapped;
 		pickCard.GestureRecognizers.Add(pickTap);
 		_pickCard = pickCard;
-		verticalStackLayout.Children.Add(pickCard);
 		button.PropertyChanged += upscalePage.PickBtn_PropertyChanged;
 		pickCard.SetValue(VisualElement.OpacityProperty, (button.IsEnabled ? 1.0 : 0.5));
 
-		// —— 3. 照片列表卡：去掉 1px 硬描边，靠 Surface1 层级分层 ——
-		border.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface1);
-		border.SetValue(Border.StrokeProperty, new SolidColorBrush(Colors.Transparent));
-		border.SetValue(Border.StrokeThicknessProperty, 0.0);
-		border.SetValue(Border.PaddingProperty, new Thickness(6.0));
-		border.SetValue(VisualElement.HeightRequestProperty, 132.0);
+		// —— 3. 照片列表卡（空态自动隐藏，不制造冗余大空框；选图后立即展开） ——
+		DesignV2.BindCardTheme(border, 18.0);
+		border.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
+		border.SetValue(VisualElement.IsVisibleProperty, false);
+		border.SetValue(VisualElement.HeightRequestProperty, 120.0);
 		collectionView.SetValue(View.MarginProperty, new Thickness(0.0));
 		collectionView.ItemSizingStrategy = ItemSizingStrategy.MeasureFirstItem;
 		label2.SetValue(Label.TextProperty, "还没有照片\n点上面的「选择照片」开始");
 		label2.SetValue(Label.FontSizeProperty, DesignV2.FontBody);
-		label2.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+		DesignV2.BindText(label2, "TextTertiary");
+		label2.SetValue(Label.LineHeightProperty, 1.45);
+		activityIndicator.SetDynamicResource(ActivityIndicator.ColorProperty, "Primary");
 
-		// —— 4. 参数区：4 张同款框卡 → 2 张语义卡（卡内只用 1px Hairline 分层）——
-		// 卡 1「放大设置」：超分模型 / 输出倍率 / 降噪（降噪从独立卡并入）
+		// —— 4. 参数区：无冗余分隔线卡片 + 统一左标/全宽分段槽 ——
+		// 卡 1「放大设置」：超分模型 / 输出倍率 / 糊图修复 / 降噪（分组标题置卡外，卡内纯靠呼吸留白分层）
 		DressAsDv2Card(border2);
 		verticalStackLayout4.Children.Clear();
 		border3.SetValue(Border.ContentProperty, null);
 		verticalStackLayout3.Children.Clear();
-		verticalStackLayout3.SetValue(StackBase.SpacingProperty, 10.0);
-		verticalStackLayout3.Children.Add(MakeCardTitle("放大设置"));
-		verticalStackLayout3.Children.Add(DesignV2.MakeHairline());
+		verticalStackLayout3.SetValue(StackBase.SpacingProperty, 12.0);
+
+		VerticalStackLayout MakeField(Label fieldTitle, View control, View? extra = null)
+		{
+			ApplySectionLabel(fieldTitle);
+			VerticalStackLayout g = new VerticalStackLayout { Spacing = 6.0 };
+			g.Children.Add(fieldTitle);
+			g.Children.Add(control);
+			if (extra != null) g.Children.Add(extra);
+			return g;
+		}
+
 		label3.SetValue(Label.TextProperty, "超分模型");
-		ApplySectionLabel(label3);
-		verticalStackLayout3.Children.Add(label3);
-		verticalStackLayout3.Children.Add(pillGroup);
-		verticalStackLayout3.Children.Add(DesignV2.MakeHairline());
+		verticalStackLayout3.Children.Add(MakeField(label3, pillGroup));
+
 		label4.SetValue(Label.TextProperty, "输出倍率");
-		ApplySectionLabel(label4);
-		verticalStackLayout3.Children.Add(label4);
-		verticalStackLayout3.Children.Add(pillGroup2);
-		verticalStackLayout3.Children.Add(DesignV2.MakeHairline());
+		verticalStackLayout3.Children.Add(MakeField(label4, pillGroup2));
+
+		Label blurLabel = new Label();
+		blurLabel.SetValue(Label.TextProperty, "糊图修复");
+		PillGroup blurPills = new PillGroup();
+		blurPills.HorizontalOptions = LayoutOptions.Fill;
+		upscalePage.BlurRepairPills = blurPills;
+		Label blurHintLabel = new Label();
+		blurHintLabel.SetValue(Label.TextProperty, BlurHintDefault);
+		blurHintLabel.IsVisible = false;
+		blurHintLabel.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
+		DesignV2.BindText(blurHintLabel, "TextTertiary");
+		blurHintLabel.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
+		blurHintLabel.SetValue(Label.LineHeightProperty, 1.35);
+		blurHintLabel.SetValue(Label.MaxLinesProperty, 4);
+		blurHintLabel.SetValue(View.MarginProperty, new Thickness(0.0, 2.0, 0.0, 0.0));
+		upscalePage._blurHintLabel = blurHintLabel;
+		verticalStackLayout3.Children.Add(MakeField(blurLabel, blurPills, blurHintLabel));
+
 		label5.SetValue(Label.TextProperty, "降噪");
-		ApplySectionLabel(label5);
-		verticalStackLayout3.Children.Add(label5);
-		verticalStackLayout3.Children.Add(pillGroup3);
+		verticalStackLayout3.Children.Add(MakeField(label5, pillGroup3));
 		border2.SetValue(Border.ContentProperty, verticalStackLayout3);
 
-		// 卡 2「画质增强」：前 3 条滑杆常驻 + 「更多增强参数 ›」折叠其余 3 条 + 导出格式
+		// 卡 2「画质增强与导出」：前 3 条滑杆常驻 + 「更多增强参数 ›」弹性折叠 + 统一全宽导出格式
 		DressAsDv2Card(border4);
 		verticalStackLayout5.Children.Clear();
-		verticalStackLayout5.SetValue(StackBase.SpacingProperty, 6.0);
-		verticalStackLayout5.Children.Add(MakeCardTitle("画质增强"));
-		verticalStackLayout5.Children.Add(DesignV2.MakeHairline());
+		verticalStackLayout5.SetValue(StackBase.SpacingProperty, 12.0);
+		SlideRow[] allSliders = new SlideRow[6] { slideRow, slideRow2, slideRow3, slideRow4, slideRow5, slideRow6 };
+		foreach (SlideRow sliderRow in allSliders)
+		{
+			sliderRow.SetValue(VisualElement.MinimumHeightRequestProperty, 48.0);
+		}
 		verticalStackLayout5.Children.Add(slideRow);
 		verticalStackLayout5.Children.Add(slideRow2);
 		verticalStackLayout5.Children.Add(slideRow3);
 		Label moreText = new Label();
 		moreText.SetValue(Label.TextProperty, "更多增强参数");
-		moreText.SetValue(Label.FontSizeProperty, DesignV2.FontLabel);
-		moreText.SetValue(Label.TextColorProperty, DesignV2.TextSecondary);
-		moreText.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
+		ApplySectionLabel(moreText);
 		Label moreChevron = new Label();
 		moreChevron.SetValue(Label.TextProperty, "›");
-		moreChevron.SetValue(Label.FontSizeProperty, 16.0);
-		moreChevron.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+		moreChevron.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(moreChevron, "TextTertiary");
 		moreChevron.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		moreChevron.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
 		Grid moreGrid = new Grid();
 		moreGrid.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
+		moreGrid.SetValue(Grid.ColumnSpacingProperty, 8.0);
 		moreGrid.Children.Add(moreText);
 		Grid.SetColumn(moreChevron, 1);
 		moreGrid.Children.Add(moreChevron);
 		Border moreRow = new Border();
-		moreRow.SetValue(VisualElement.HeightRequestProperty, 44.0);
+		moreRow.SetValue(VisualElement.HeightRequestProperty, 48.0);
+		moreRow.SetValue(VisualElement.MinimumHeightRequestProperty, 48.0);
 		moreRow.SetValue(Border.StrokeThicknessProperty, 0.0);
-		moreRow.SetValue(Border.PaddingProperty, new Thickness(2.0, 8.0));
+		moreRow.SetValue(Border.PaddingProperty, new Thickness(0.0));
 		moreRow.SetValue(VisualElement.BackgroundColorProperty, Colors.Transparent);
 		moreRow.SetValue(Border.ContentProperty, moreGrid);
 		TapGestureRecognizer moreTap = new TapGestureRecognizer();
@@ -5344,7 +5521,7 @@ public class UpscalePage : ContentPage
 		moreRow.SetValue(SemanticProperties.HintProperty, "展开或收起去雾、细节、去模糊三个滑杆");
 		upscalePage._moreToggleRow = moreRow;
 		VerticalStackLayout morePanel = new VerticalStackLayout();
-		morePanel.SetValue(StackBase.SpacingProperty, 2.0);
+		morePanel.SetValue(StackBase.SpacingProperty, 4.0);
 		morePanel.SetValue(VisualElement.IsVisibleProperty, false);
 		morePanel.Children.Add(slideRow4);
 		morePanel.Children.Add(slideRow5);
@@ -5353,47 +5530,42 @@ public class UpscalePage : ContentPage
 		_moreParamsChevron = moreChevron;
 		verticalStackLayout5.Children.Add(moreRow);
 		verticalStackLayout5.Children.Add(morePanel);
-		// 导出格式整行并入卡 2 底部（原来是一张独立空卡）。
+
 		border5.SetValue(Border.ContentProperty, null);
-		grid2.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
+		grid2.Children.Clear();
 		label7.SetValue(Label.TextProperty, "导出格式");
-		ApplySectionLabel(label7);
-		verticalStackLayout5.Children.Add(DesignV2.MakeHairline());
-		verticalStackLayout5.Children.Add(grid2);
+		verticalStackLayout5.Children.Add(MakeField(label7, pillGroup4));
 		border4.SetValue(Border.ContentProperty, verticalStackLayout5);
 
-		// —— 5. 运行日志：默认折叠成一行「运行日志 ›」，点开 120dp ——
-		DressAsDv2Card(border6);
-		border6.SetValue(Border.PaddingProperty, new Thickness(12.0, 8.0));
-		border6.SetValue(VisualElement.HeightRequestProperty, 120.0);
-		border6.SetValue(Border.StrokeShapeProperty, new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(DesignV2.RadiusMedium)
-		});
-		scrollView.SetValue(VisualElement.HeightRequestProperty, 96.0);
+		// —— 5. 运行日志：默认折叠成一行「运行日志 ›」，点开 104dp ——
+		DesignV2.BindCardTheme(border6, 18.0);
+		border6.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
+		border6.SetValue(VisualElement.HeightRequestProperty, 136.0);
+		scrollView.SetValue(VisualElement.HeightRequestProperty, 104.0);
 		label8.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
-		label8.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+		DesignV2.BindText(label8, "TextTertiary");
 		Label logTitle = new Label();
 		logTitle.SetValue(Label.TextProperty, "运行日志");
-		logTitle.SetValue(Label.FontSizeProperty, DesignV2.FontLabel);
-		logTitle.SetValue(Label.TextColorProperty, DesignV2.TextSecondary);
-		logTitle.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
+		ApplySectionLabel(logTitle);
 		Label logChevron = new Label();
 		logChevron.SetValue(Label.TextProperty, "›");
-		logChevron.SetValue(Label.FontSizeProperty, 16.0);
-		logChevron.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
+		logChevron.SetValue(Label.FontSizeProperty, 17.0);
+		DesignV2.BindText(logChevron, "TextTertiary");
 		logChevron.SetValue(View.VerticalOptionsProperty, LayoutOptions.Center);
 		logChevron.SetValue(View.HorizontalOptionsProperty, LayoutOptions.End);
 		Grid logHeader = new Grid();
 		logHeader.SetValue(Grid.ColumnDefinitionsProperty, new ColumnDefinitionCollection(new ColumnDefinition(GridLength.Star), new ColumnDefinition(GridLength.Auto)));
+		logHeader.SetValue(Grid.ColumnSpacingProperty, 8.0);
 		logHeader.Children.Add(logTitle);
 		Grid.SetColumn(logChevron, 1);
 		logHeader.Children.Add(logChevron);
 		Border logToggle = new Border();
-		logToggle.SetValue(VisualElement.HeightRequestProperty, 44.0);
+		logToggle.SetValue(VisualElement.HeightRequestProperty, 48.0);
+		logToggle.SetValue(VisualElement.MinimumHeightRequestProperty, 48.0);
 		logToggle.SetValue(Border.StrokeThicknessProperty, 0.0);
-		logToggle.SetValue(Border.PaddingProperty, new Thickness(4.0, 8.0));
+		logToggle.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, 0.0));
 		logToggle.SetValue(VisualElement.BackgroundColorProperty, Colors.Transparent);
+		logToggle.Shadow = null;
 		logToggle.SetValue(Border.ContentProperty, logHeader);
 		logToggle.SetValue(VisualElement.IsVisibleProperty, false);
 		TapGestureRecognizer logTap = new TapGestureRecognizer();
@@ -5404,79 +5576,76 @@ public class UpscalePage : ContentPage
 		upscalePage.UpdateLogToggleSemantics();
 		border6.PropertyChanged += upscalePage.LogBox_PropertyChanged;
 
-		// —— 6. 重排参数滚动区（删掉 28dp 的 BoxView 假留白，改用规范间距）——
+		// —— 6. 主操作区与进度区（并入统一滚动流，统一避让底部导航） ——
+		verticalStackLayout7.SetValue(StackBase.SpacingProperty, DesignV2.Space8);
+		DesignV2.ApplyPrimaryButton(button2, DesignV2.HeightButton, DesignV2.FontButton);
+		label9.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
+		DesignV2.BindText(label9, "TextTertiary");
+		label9.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
+		label9.SetValue(Label.MaxLinesProperty, 2);
+
+		verticalStackLayout9.SetValue(StackBase.SpacingProperty, DesignV2.Space8);
+		progressBar.SetValue(VisualElement.BackgroundColorProperty, Colors.Transparent);
+		progressBar.SetDynamicResource(ProgressBar.ProgressColorProperty, "Primary");
+		progressBar.SetValue(VisualElement.HeightRequestProperty, 6.0);
+		label10.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
+		DesignV2.BindText(label10, "TextSecondary");
+		label10.SetValue(Label.LineBreakModeProperty, LineBreakMode.WordWrap);
+		label10.SetValue(Label.MaxLinesProperty, 4);
+		DesignV2.ApplySecondaryButton(button3);
+		DesignV2.ApplyDangerButton(button4);
+		grid3.SetValue(Grid.ColumnSpacingProperty, 10.0);
+
+		// 从 grid7 移除旧行并统一编排进 ParamScroll（scrollView2）
+		grid7.Children.Remove(border);
+		grid7.Children.Remove(verticalStackLayout7);
+		grid7.Children.Remove(verticalStackLayout9);
+
+		scrollView2.SetValue(Grid.RowProperty, 1);
+		scrollView2.SetValue(ScrollView.VerticalScrollBarVisibilityProperty, ScrollBarVisibility.Never);
+
 		verticalStackLayout6.Children.Clear();
 		verticalStackLayout6.SetValue(StackBase.SpacingProperty, DesignV2.Space12);
+		verticalStackLayout6.SetValue(Microsoft.Maui.Controls.Layout.PaddingProperty, new Thickness(16.0, 4.0, 16.0, DesignV2.FloatingBarBottomPadding));
+		BrandHeader.FloatOver(grid7, verticalStackLayout, scrollView2, verticalStackLayout6);
+		verticalStackLayout6.Children.Add(pickCard);
+		verticalStackLayout6.Children.Add(border);
+		verticalStackLayout6.Children.Add(MakeSectionHeader("放大设置"));
 		verticalStackLayout6.Children.Add(border2);
+		verticalStackLayout6.Children.Add(MakeSectionHeader("画质增强与导出"));
 		verticalStackLayout6.Children.Add(border4);
+		verticalStackLayout6.Children.Add(verticalStackLayout7);
+		verticalStackLayout6.Children.Add(verticalStackLayout9);
 		verticalStackLayout6.Children.Add(logToggle);
 		verticalStackLayout6.Children.Add(border6);
 		boxView.SetValue(VisualElement.IsVisibleProperty, false);
 		boxView.SetValue(VisualElement.HeightRequestProperty, 0.0);
 
-		// —— 7. 底部主操作区：只有「开始处理」是主色焦点 ——
-		verticalStackLayout7.SetValue(StackBase.SpacingProperty, DesignV2.Space8);
-		button2.SetValue(VisualElement.StyleProperty, TryStyle("BtnPrimary") ?? DesignV2.CreatePrimaryButtonStyle());
-		button2.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButton);
-		button2.SetValue(Button.CornerRadiusProperty, (int)DesignV2.RadiusMedium);
-		button2.SetValue(Button.FontSizeProperty, DesignV2.FontButton);
-		label9.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
-		label9.SetValue(Label.TextColorProperty, DesignV2.TextTertiary);
-		label9.SetValue(Label.MaxLinesProperty, 2);
-		verticalStackLayout9.SetValue(StackBase.SpacingProperty, DesignV2.Space8);
-		progressBar.SetValue(VisualElement.BackgroundColorProperty, Colors.Transparent);
-		progressBar.SetValue(ProgressBar.ProgressColorProperty, DesignV2.Primary);
-		progressBar.SetValue(VisualElement.HeightRequestProperty, 6.0);
-		label10.SetValue(Label.FontSizeProperty, DesignV2.FontCaption);
-		label10.SetValue(Label.TextColorProperty, DesignV2.TextSecondary);
-		label10.SetValue(Label.MaxLinesProperty, 4);
-		button3.SetValue(VisualElement.StyleProperty, TryStyle("BtnSecondary") ?? DesignV2.CreateSecondaryButtonStyle());
-		button3.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButtonSm);
-		button4.SetValue(VisualElement.StyleProperty, TryStyle("BtnDanger") ?? DesignV2.CreateDangerButtonStyle());
-		button4.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButtonSm);
-
-		// —— 8. 弹层改为 Sheet 质感（遮罩 60% 已在 Colors/DesignV2 统一）——
-		border7.SetValue(Border.StrokeShapeProperty, new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(DesignV2.RadiusSheet)
-		});
-		border7.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface1);
-		border7.SetValue(Border.StrokeProperty, new SolidColorBrush(DesignV2.Hairline));
-		border7.SetValue(Border.StrokeThicknessProperty, 1.0);
-		border7.SetValue(Border.PaddingProperty, new Thickness(20.0, 20.0));
+		// —— 7. 弹层统一为双主题卡片质感（遮罩避让悬空条） ——
+		grid5.SetValue(Grid.RowProperty, 0);
+		grid5.SetValue(Grid.RowSpanProperty, 2);
+		DesignV2.BindBg(grid5, "OverlayMask");
+		DesignV2.BindCardTheme(border7, 18.0);
+		border7.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
+		border7.SetValue(View.MarginProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
 		label11.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
-		label11.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+		DesignV2.BindText(label11, "TextPrimary");
 		label12.SetValue(Label.FontSizeProperty, DesignV2.FontBody);
-		label12.SetValue(Label.TextColorProperty, DesignV2.TextSecondary);
-		button5.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButtonSm);
-		button6.SetValue(VisualElement.StyleProperty, TryStyle("BtnDanger") ?? DesignV2.CreateDangerButtonStyle());
-		button6.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButtonSm);
-		button6.SetValue(Button.CornerRadiusProperty, (int)DesignV2.RadiusMedium);
-		button6.SetValue(Button.FontSizeProperty, DesignV2.FontButtonSm);
+		DesignV2.BindText(label12, "TextSecondary");
+		DesignV2.ApplySecondaryButton(button5);
+		DesignV2.ApplyDangerButton(button6);
 
-		border8.SetValue(Border.StrokeShapeProperty, new RoundRectangle
-		{
-			CornerRadius = new CornerRadius(DesignV2.RadiusSheet)
-		});
-		border8.SetValue(VisualElement.BackgroundColorProperty, DesignV2.Surface1);
-		border8.SetValue(Border.StrokeProperty, new SolidColorBrush(DesignV2.Hairline));
-		border8.SetValue(Border.StrokeThicknessProperty, 1.0);
-		border8.SetValue(Border.PaddingProperty, new Thickness(20.0, 20.0));
+		grid6.SetValue(Grid.RowProperty, 0);
+		grid6.SetValue(Grid.RowSpanProperty, 2);
+		DesignV2.BindBg(grid6, "OverlayMask");
+		DesignV2.BindCardTheme(border8, 18.0);
+		border8.SetValue(Border.PaddingProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
+		border8.SetValue(View.MarginProperty, new Thickness(DesignV2.CardInset, DesignV2.Space16));
 		label13.SetValue(Label.FontSizeProperty, DesignV2.FontTitle);
-		label13.SetValue(Label.TextColorProperty, DesignV2.TextPrimary);
+		DesignV2.BindText(label13, "TextPrimary");
 		label14.SetValue(Label.FontSizeProperty, DesignV2.FontBody);
-		label14.SetValue(Label.TextColorProperty, DesignV2.TextSecondary);
-		button7.SetValue(VisualElement.StyleProperty, TryStyle("BtnPrimary") ?? DesignV2.CreatePrimaryButtonStyle());
-		button7.SetValue(VisualElement.HeightRequestProperty, DesignV2.HeightButton);
-		button7.SetValue(Button.CornerRadiusProperty, (int)DesignV2.RadiusMedium);
-
-		// —— 9. 柔和按压反馈（只挂按钮；Border/卡片走各自的 Tap 缩放，避免和页面手势打架）——
-		DesignV2.AttachPressFeedback(button2);
-		DesignV2.AttachPressFeedback(button3);
-		DesignV2.AttachPressFeedback(button4);
-		DesignV2.AttachPressFeedback(button5);
-		DesignV2.AttachPressFeedback(button6);
-		DesignV2.AttachPressFeedback(button7);
+		DesignV2.BindText(label14, "TextSecondary");
+		DesignV2.ApplyPrimaryButton(button7);
 
 		upscalePage.SetValue(ContentPage.ContentProperty, grid7);
 	}

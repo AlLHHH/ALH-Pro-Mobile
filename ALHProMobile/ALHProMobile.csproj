@@ -14,7 +14,7 @@
     <ApplicationTitle>ALH Pro</ApplicationTitle>
     <ApplicationId>com.alhhh.alhpro</ApplicationId>
     <ApplicationDisplayVersion>1.0.0</ApplicationDisplayVersion>
-    <ApplicationVersion>50</ApplicationVersion>
+    <ApplicationVersion>65</ApplicationVersion>
 
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <TargetSdkVersion>34</TargetSdkVersion>
@@ -144,4 +144,5 @@
     <Delete Files="@(_ALHStaleLegacyFlat)" />
   </Target>
 
+  <Import Project="..\flutter_ui\host.targets" Condition="'$(FlutterUI)' == 'true'" />
 </Project>
