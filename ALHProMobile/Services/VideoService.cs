@@ -560,7 +560,7 @@ public static partial class VideoService
 		using var activeRun = new VideoRun();
 		long tTask = Stopwatch.GetTimestamp();
 		JobThrottle.ResetSamples();
-		AppDebug.LogD("开始处理: " + System.IO.Path.GetFileName(input));
+		AppDebug.LogD("开始处理视频");
 		try
 		{
 			AppDebug.LogD("参数快照: " + DescribeOptions(opt));
@@ -570,7 +570,7 @@ public static partial class VideoService
 		}
 		try
 		{
-			AppDebug.LogD("输入文件: " + input + " · " + AppDebug.FileSizeText(input));
+			AppDebug.LogD("输入大小: " + AppDebug.FileSizeText(input));
 		}
 		catch
 		{
@@ -1157,7 +1157,7 @@ public static partial class VideoService
 				catch
 				{
 				}
-				AppDebug.LogD($"输出文件: {output} · {AppDebug.SizeText(num44)} · 平均码率约 {((num45 > 0.0) ? ((double)(num44 * 8) / num45 / 1000000.0) : 0.0):0.##} Mbps");
+				AppDebug.LogD($"输出大小: {AppDebug.SizeText(num44)} · 平均码率约 {((num45 > 0.0) ? ((double)(num44 * 8) / num45 / 1000000.0) : 0.0):0.##} Mbps");
 				if (opt.Interpolate)
 				{
 					double num47 = msInterp / Math.Max(1, emitted);

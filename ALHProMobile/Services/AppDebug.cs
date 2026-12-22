@@ -83,7 +83,7 @@ public static class AppDebug
 		}
 	}
 
-	public static string? InitError => _initError;
+	public static string? InitError => _initError == null ? null : "日志写入失败";
 
 	public static string LiveLine
 	{
@@ -184,7 +184,7 @@ public static class AppDebug
 			{
 			}
 			Append($"===== 应用启动 {value} =====");
-			Append("上次退出: " + LastExitText);
+			if (LogPrivacy.IsSafe(LastExitText)) Append("上次退出: " + LastExitText);
 		}
 		catch
 		{
@@ -237,13 +237,14 @@ public static class AppDebug
 
 	public static void Live(string? text)
 	{
-		_live = text;
+		_live = LogPrivacy.IsSafe(text) ? text : null;
 	}
 
 	public static void Log(string msg, LogTarget target = LogTarget.Ui)
 	{
 		try
 		{
+			if (!LogPrivacy.IsSafe(msg)) return;
 			EnsureInit();
 			if (!FirstLogTime.HasValue)
 			{
@@ -413,7 +414,7 @@ public static class AppDebug
 			}
 			if (text.Length > 0)
 			{
-				LastExitText = $"检测到崩溃报告 {text}({dateTime:MM-dd HH:mm})—— 上次很可能是异常退出" + (flag ? " · 且有尚未展示的崩溃标记" : "");
+				LastExitText = $"检测到崩溃报告({dateTime:MM-dd HH:mm})—— 上次很可能是异常退出" + (flag ? " · 且有尚未展示的崩溃标记" : "");
 			}
 			else if (flag)
 			{
@@ -449,7 +450,7 @@ public static class AppDebug
 				string reason = ExitReason.Label((int)exit.Reason, desc);
 				var date = DateTimeOffset.FromUnixTimeMilliseconds(exit.Timestamp).LocalDateTime;
 				if (interrupted) ExitSummary = $"上次任务中断 {date:MM-dd HH:mm} " + ExitReason.Summary((int)exit.Reason, reason);
-				LastExitText += (interrupted ? " 匹配上次任务 " : " 未关联任务 ") + $"系统最近记录 {date:yyyy-MM-dd HH:mm:ss} pid={exit.Pid} {reason}({(int)exit.Reason}) status={exit.Status} RSS={exit.Rss} KiB PSS={exit.Pss} KiB {desc}";
+				LastExitText += (interrupted ? " 匹配上次任务 " : " 未关联任务 ") + $"系统最近记录 {date:yyyy-MM-dd HH:mm:ss} pid={exit.Pid} {reason}({(int)exit.Reason}) status={exit.Status} RSS={exit.Rss} KiB PSS={exit.Pss} KiB";
 				return;
 			}
 		}
@@ -620,7 +621,8 @@ public static class AppDebug
 					break;
 				}
 			}
-			string item = $"{DateTime.Now:HH:mm:ss} · {where} · {ExText(ex)}" + ((text.Length > 0) ? ("\n    " + text) : "");
+			string item = LogPrivacy.FilterText($"{DateTime.Now:HH:mm:ss} · {where} · {ExText(ex)}" + ((text.Length > 0) ? ("\n    " + text) : ""));
+			if (item.Length == 0) return;
 			lock (_errors)
 			{
 				_errors.Enqueue(item);
@@ -640,10 +642,7 @@ public static class AppDebug
 		try
 		{
 			string text = (what ?? "").Replace("\r", "").Replace("\n", " ").Trim();
-			if (text.Length == 0)
-			{
-				return;
-			}
+			if (!LogPrivacy.IsSafe(text)) return;
 			lock (_actions)
 			{
 				_actions.Enqueue($"{DateTime.Now:HH:mm:ss} · [操作] {text}");
@@ -757,15 +756,7 @@ public static class AppDebug
 		L("内存: " + MemoryText());
 		L("存储: " + StorageText());
 		L("屏幕: " + ScreenText());
-		DefaultInterpolatedStringHandler defaultInterpolatedStringHandler = new DefaultInterpolatedStringHandler(8, 3);
-		defaultInterpolatedStringHandler.AppendLiteral("日志文件: ");
-		defaultInterpolatedStringHandler.AppendFormatted(LogPath);
-		defaultInterpolatedStringHandler.AppendLiteral("(");
-		defaultInterpolatedStringHandler.AppendFormatted(SizeText(FileBytes));
-		defaultInterpolatedStringHandler.AppendLiteral(")");
-		string initError = InitError;
-		defaultInterpolatedStringHandler.AppendFormatted((initError != null) ? (" · ⚠ 初始化异常:" + initError) : "");
-		L(defaultInterpolatedStringHandler.ToStringAndClear());
+		L("日志大小: " + SizeText(FileBytes));
 		return sb.ToString().TrimEnd();
 		void L(string s)
 		{
@@ -963,7 +954,7 @@ public static class AppDebug
 			for (int i = (num2 ? 1 : 0); i < array2.Length; i++)
 			{
 				string text = array2[i].TrimEnd('\r');
-				if (text.Length > 0)
+				if (i + 1 < array2.Length && LogPrivacy.IsStoredRecord(text))
 				{
 					list.Add(text);
 				}
@@ -978,6 +969,13 @@ public static class AppDebug
 		{
 			return "";
 		}
+	}
+
+	public static void ExportLog(Stream destination)
+	{
+		Flush();
+		using var source = File.Open(LogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+		LogPrivacy.Export(source, destination);
 	}
 
 	private static void Append(string line)

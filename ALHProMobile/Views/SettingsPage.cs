@@ -786,7 +786,7 @@ public class SettingsPage : ContentPage
 			{
 				long fileBytes = AppDebug.FileBytes;
 				string value = ((fileBytes >= 1048576) ? $"{(double)fileBytes / 1048576.0:0.0} MB" : $"{fileBytes / 1024} KB");
-				LogPathLabel.Text = $"文件:{AppDebug.LogPath}(当前 {value})";
+				LogPathLabel.Text = $"本地日志 · {value}";
 			}
 			catch
 			{
@@ -849,7 +849,7 @@ public class SettingsPage : ContentPage
 		{
 			try { stringBuilder.AppendLine($"(生成详情失败: {ex.GetType().Name}: {ex.Message})"); } catch { }
 		}
-		return stringBuilder.ToString();
+		return LogPrivacy.FilterText(stringBuilder.ToString());
 	}
 
 	private void LogFilterBtn_Clicked(object sender, EventArgs e)
@@ -991,7 +991,6 @@ public class SettingsPage : ContentPage
 		}
 		try
 		{
-			if (!await DisplayAlert("分享日志", "将分享完整日志，可能包含设备信息、文件名和路径。请确认内容和接收方。", "继续分享", "取消")) return;
 			string logPath = AppDebug.LogPath;
 			string text = $"ALHPro-日志-{AppInfo.Current.VersionString}-{DateTime.Now:yyyyMMdd-HHmmss}.log";
 			string text2 = System.IO.Path.Combine(FileSystem.CacheDirectory, text);
@@ -1002,7 +1001,8 @@ public class SettingsPage : ContentPage
 				{
 					return false;
 				}
-				File.Copy(logPath, text2, overwrite: true);
+				using var destination = File.Create(text2);
+				AppDebug.ExportLog(destination);
 				return true;
 			});
 			if (!copied)
@@ -1010,7 +1010,7 @@ public class SettingsPage : ContentPage
 				await DisplayAlert("分享日志", "还没有日志文件。", "知道了");
 				return;
 			}
-			AppDebug.LogAction("设置页:分享日志(" + text + ")");
+			AppDebug.LogAction("设置页:分享日志");
 			await Share.Default.RequestAsync(new ShareFileRequest
 			{
 				Title = "分享日志",
@@ -1081,7 +1081,7 @@ public class SettingsPage : ContentPage
 			if (text.Length > 0)
 			{
 				await Clipboard.Default.SetTextAsync(text);
-				await DisplayAlert("已复制", $"诊断信息已复制到剪贴板(共 {text.Split('\n').Length} 行)。\n" + "内容包含设备信息、设置和最近的日志。发送前请检查文件名、路径等敏感信息。", "确定");
+				await DisplayAlert("已复制", "诊断信息已复制到剪贴板。", "确定");
 			}
 			else
 			{
@@ -1845,7 +1845,7 @@ public class SettingsPage : ContentPage
 		linksRow.Children.Add(LicenseBtn);
 		aboutBody.Children.Add(linksRow);
 
-		Button community = ActionBtn("免费版 QQ 群　" + DisclaimerPage.OfficialGroup);
+		Button community = ActionBtn("官方Q群　" + DisclaimerPage.OfficialGroup);
 		community.Margin = new Thickness(0, 8, 0, 0);
 		community.Clicked += async (_, _) =>
 		{
@@ -1854,7 +1854,7 @@ public class SettingsPage : ContentPage
 				await Clipboard.Default.SetTextAsync(DisclaimerPage.OfficialGroup);
 				await DisplayAlert("群号已复制", "请在 QQ 中搜索群号 " + DisclaimerPage.OfficialGroup + "。", "知道了");
 			}
-			catch { await DisplayAlert("免费版 QQ 群", DisclaimerPage.OfficialGroup, "关闭"); }
+			catch { await DisplayAlert("官方Q群", DisclaimerPage.OfficialGroup, "关闭"); }
 		};
 		aboutBody.Children.Add(community);
 

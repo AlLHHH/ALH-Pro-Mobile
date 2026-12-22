@@ -103,7 +103,7 @@ public static class CrashCatcher
 		}
 		try
 		{
-			string text = BuildReport(source, ex, extra);
+			string text = LogPrivacy.FilterText(BuildReport(source, ex, extra));
 			string text2 = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
 			try
 			{
@@ -421,7 +421,7 @@ public static class CrashCatcher
 			string text;
 			try
 			{
-				text = File.ReadAllText(pendingMarker);
+				text = LogPrivacy.FilterText(File.ReadAllText(pendingMarker));
 			}
 			catch
 			{

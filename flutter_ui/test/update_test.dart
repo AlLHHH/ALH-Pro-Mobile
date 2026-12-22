@@ -89,6 +89,24 @@ Future<void> tap(WidgetTester t, String label) async {
 }
 
 void main() {
+  testWidgets('log actions go directly to the system without extra dialogs', (
+    t,
+  ) async {
+    final d = UpdateDevice()..muted = true;
+    await launch(t, d);
+    await tap(t, '设置');
+    await t.drag(
+      find.byKey(const PageStorageKey('page-3')),
+      const Offset(0, -880),
+    );
+    await t.pumpAndSettle();
+    for (final action in {'分享日志': 'shareLog', '导出日志': 'export'}.entries) {
+      await tap(t, action.key);
+      expect(find.byType(AlertDialog), findsNothing);
+      expect(d.calls.where((v) => v == action.value), hasLength(1));
+    }
+  });
+
   testWidgets(
     'community QR and clipboard share the official free group number',
     (t) async {
@@ -112,7 +130,14 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('767832870'), findsOneWidget);
       expect(find.text('官方网站'), findsOneWidget);
-      await tap(t, '免费版 QQ 群');
+      await tap(t, '官方Q群');
+      expect(
+        find.descendant(
+          of: find.byType(AlertDialog),
+          matching: find.text('官方Q群'),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.byWidgetPredicate(
           (w) =>
@@ -122,6 +147,8 @@ void main() {
         ),
         findsOneWidget,
       );
+      expect(find.textContaining('请勿在群内'), findsNothing);
+      expect(find.textContaining('完整日志'), findsNothing);
       expect(copied, isNull);
       await tap(t, '复制群号');
       expect(copied, '767832870');

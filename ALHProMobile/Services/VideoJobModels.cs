@@ -349,11 +349,11 @@ public sealed class VideoJobSpec
 			{
 				engine = "引擎参数未知";
 			}
-			return $"输入 {Path.GetFileName(InputPath)} · {InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · {engine} · 输出保持源分辨率与源时间轴";
+			return $"{InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · {engine} · 输出保持源分辨率与源时间轴";
 		}
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.ModelList[Math.Clamp(modelIndex, 0, UpscaleService.ModelList.Length - 1)].Label;
-		return $"输入 {Path.GetFileName(InputPath)} · {UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 原片混合 {SourceMix}% · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
+		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 原片混合 {SourceMix}% · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
 	}
 
 	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>

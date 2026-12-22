@@ -1810,7 +1810,7 @@ public class UpscalePage : ContentPage
 				catch (Exception ex)
 				{
 					skipped++;
-					AppDebug.Log($"⚠ 这张照片没能加入队列({given}): {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
+					AppDebug.Log($"⚠ 这张照片没能加入队列: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
 				}
 			}
 			if (added > 0)
@@ -1962,7 +1962,7 @@ public class UpscalePage : ContentPage
 					AppDebug.Log($"  · …其余 {_items.Count - 50} 张略");
 					break;
 				}
-				AppDebug.Log("  · 输入 " + item5.Name + " · " + AppDebug.FileSizeText(item5.Path));
+				AppDebug.Log("  · 输入大小 " + AppDebug.FileSizeText(item5.Path));
 			}
 		}
 		catch
@@ -2034,7 +2034,7 @@ public class UpscalePage : ContentPage
 					{
 						failed++;
 						Post(() => { item.Status = "失败 " + AppDebug.FailText(ex); item.StatusColor = DesignV2.Danger; });
-						AppDebug.LogException("图片失败:" + System.IO.Path.GetFileName(item.Path), ex, 2);
+						AppDebug.LogException("图片失败", ex, 2);
 					}
 					int batchPercent = (done + failed) * 100 / total;
 					string status = $"已处理 {done + failed}/{total}";

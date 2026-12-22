@@ -4140,7 +4140,7 @@ public abstract class VideoJobPageBase : ContentPage
 				catch (Exception ex)
 				{
 					skipped++;
-					AppDebug.Log($"⚠ 这个文件没能加入队列({given}): {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
+					AppDebug.Log($"⚠ 这个文件没能加入队列: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
 					continue;
 				}
 				_ = Task.Run(async delegate
@@ -4196,7 +4196,7 @@ public abstract class VideoJobPageBase : ContentPage
 					}
 					catch (Exception ex2)
 					{
-						AppDebug.Log($"⚠ 读取视频信息失败({item.Name}): {ex2.GetType().Name}: {ex2.Message.Split('\n')[0]}");
+						AppDebug.Log($"⚠ 读取视频信息失败: {ex2.GetType().Name}: {ex2.Message.Split('\n')[0]}");
 					}
 					finally
 					{

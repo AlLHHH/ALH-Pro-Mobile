@@ -252,7 +252,7 @@ class _StudioState extends State<Studio>
         animationStyle: motionStyle(nav.currentContext!),
         builder: (c) => AlertDialog(
           scrollable: true,
-          title: const Text('免费版 QQ 群'),
+          title: const Text('官方Q群'),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -262,11 +262,9 @@ class _StudioState extends State<Studio>
                   'assets/qrcode_qq.png',
                   width: 232,
                   fit: BoxFit.contain,
-                  semanticLabel: 'ALH Pro 免费版交流群二维码，群号 $group',
+                  semanticLabel: 'ALH Pro 官方Q群二维码，群号 $group',
                 ),
               ),
-              const SizedBox(height: 12),
-              const Hint('在 QQ 中搜索群号或扫码加入。请勿在群内公开个人信息和完整日志。'),
             ],
           ),
           actions: [
@@ -1314,8 +1312,6 @@ class _StudioState extends State<Studio>
                       ListView(
                         padding: const EdgeInsets.all(16),
                         children: [
-                          const Hint('这里只显示近期记录。分享和导出会包含完整日志。'),
-                          const SizedBox(height: 12),
                           SelectableText(text.isEmpty ? '暂无日志' : text),
                         ],
                       ),
@@ -1325,24 +1321,13 @@ class _StudioState extends State<Studio>
               Line(
                 '分享日志',
                 tap: () => guard(() async {
-                  if (await confirm(
-                    '分享日志',
-                    '将发送完整日志，可能包含设备信息、文件名和路径。若需遮盖隐私，请先导出，编辑副本后再自行分享。',
-                    '继续分享',
-                  ))
-                    await api.native('shareLog');
+                  await api.native('shareLog');
                 }),
               ),
               Line(
                 '导出日志',
                 tap: () => guard(() async {
-                  if (await confirm(
-                        '导出日志',
-                        '完整日志可能包含设备信息、文件名和路径。请选择可信的存储位置，分享前请检查内容。',
-                        '选择保存位置',
-                      ) &&
-                      await api.native('export') != null)
-                    toast('日志已保存');
+                  if (await api.native('export') != null) toast('日志已保存');
                 }),
               ),
             ],
@@ -1366,7 +1351,7 @@ class _StudioState extends State<Studio>
                 checking: _checking && _manualRequested,
               ),
               if (info['qqGroup'] case final String group)
-                Line('免费版 QQ 群', value: group, tap: () => showCommunity(group)),
+                Line('官方Q群', value: group, tap: () => showCommunity(group)),
               Line(
                 '官方网站',
                 value: 'alhpro.cn',

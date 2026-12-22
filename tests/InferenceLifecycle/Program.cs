@@ -359,12 +359,12 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
     Check(consent.Contains("DisclaimerRev = 6") && consent.Contains("text != DisclaimerStamp()") &&
           terms.Contains("先备份原件") && terms.Contains("任务中断") && terms.Contains("异常发热") &&
           terms.Contains("人身损害") && terms.Contains("重大过失") && terms.Contains("依法享有的权利") &&
-          terms.Contains("完整日志") && terms.Contains("IP 地址") && terms.Contains("gh-proxy.com") &&
+          terms.Contains("仅在你主动分享或导出时") && terms.Contains("IP 地址") && terms.Contains("gh-proxy.com") &&
           terms.Contains("GPL-3.0") && terms.Contains("允许商业使用") &&
           !terms.Contains("一切后果") && !terms.Contains("完整公开修改后的源代码"),
           "Consent revision, non-waivable rights, local processing, sharing scope and GPL notices");
     Check(terms.Contains("导出不代表获得素材授权") && !terms.Contains("商用都可以") &&
-          settings.Contains("DisclaimerPage.AgreementText") && settings.Contains("继续分享") &&
+          settings.Contains("DisclaimerPage.AgreementText") && !settings.Contains("继续分享") && settings.Contains("AppDebug.ExportLog(destination)") &&
           !video.Contains("DisclaimerPage.ExportMessage") && !photo.Contains("DisclaimerPage.ExportMessage"),
           "Consistent agreement, export and log privacy notices");
     Console.WriteLine("PASS 5000 adaptive video geometries, 2160-square @60, memory, AVC, approval and disclosure");
@@ -382,6 +382,50 @@ Check(gpuTiming > rife.IndexOf("if (!QualifyGpu(cand", StringComparison.Ordinal)
 Check(rife.Contains("rowBytes = bmp.RowBytes;") && !rife.Contains("bmp.Info.RowBytes") &&
     rife.Contains("pixels == IntPtr.Zero"), "RIFE must respect the actual source stride");
 var endpoint = File.ReadAllText(Path.Combine(app, "Platforms", "Android", "FlutterEndpoint.cs"));
+{
+    const string stamp = "[12:34:56.789] · 明细 ";
+    string[] privateValues =
+    {
+        "姓名：示例甲", "QQ号:12345678", "微信号:123def", "display_name=Someone", "输入文件: /storage/emulated/0/DCIM/示例甲 旅行 01.mp4 · 9MB",
+        "读取失败: content://media/external/video/417?name=示例甲", "系统返回：/data/user/0/cache/示例甲",
+        "file:///sdcard/示例甲", @"X:\Accounts\示例甲\My Files\film.MOV", "Alice sample 02.JPEG",
+        "[作业] 补帧 · 输入 示例甲 · 2x", "读取视频信息失败(示例甲): IOException", "开始处理: 示例甲",
+        "设备: Personal Model · 芯片 example", "android_id=abc123", "IMEI: 123456789012345",
+        "MAC=de:ad:be:ef:00:11", "local 192.0.2.9", "2001:0db8::abcd", "person@example.invalid",
+        "https://example.invalid/test?token=demo", "Authorization: Bearer demo", "access_token=demo",
+        "content%3A%2F%2Fexample.invalid%2Fprivate", "☎ +86 138 0000 0000", "姓名=示例甲\nsecond row",
+        "src_3c9200e8afe64fc3a76f68b72722abc1", "id 2bbefaaf-226d-48e8-a541-e9bb242211e4"
+    };
+    string[] usable =
+    {
+        "补帧完成:新增 165 帧", "类型: System.IO.IOException", "拆帧色彩:BT.601/limited · 解码器报 std=0/trc=0/rng=2",
+        "参数快照: 超分 关 · 补帧 4x · 去除重复帧 开(动漫模式/去除一拍四/相位对齐 开)",
+        "编码参数: 2160×2160 @60fps · 编码器 c2.mtk.avc.encoder · 码率 34.5 Mbps",
+        "去重首窗 60 帧，重复 35/60(58%) · 平均保留 10 fps（含首尾）",
+        "总耗时: 3.66 秒 · 源 2.5 秒 → 成片 2.508 秒(差 +0.008 秒)· 60 源帧 → 120 输出帧",
+        "RIFE 4.6 · GPU · 平均 345 ms/帧 · 输出 1920×1080"
+    };
+    for (int i = 0; i < privateValues.Length; i++)
+        Check(!LogPrivacy.IsSafe(privateValues[i]) && !LogPrivacy.IsStoredRecord(stamp + privateValues[i]), $"private diagnostic {i}");
+    foreach (string msg in usable)
+        Check(LogPrivacy.IsSafe(msg) && LogPrivacy.IsStoredRecord(stamp + msg), "diagnostic disappeared: " + msg);
+    string expected = string.Concat(usable.Select(msg => stamp + msg + Environment.NewLine));
+    string old = "\uFEFF" + string.Join("\r\n", privateValues.Select(msg => stamp + msg)) +
+        "\r\norphaned name\r\n" + stamp + new string('x', 100_000) + "\n" + expected + stamp + "partial name";
+    using var src = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(old));
+    using var dest = new MemoryStream();
+    LogPrivacy.Export(src, dest);
+    Check(dest.CanWrite && System.Text.Encoding.UTF8.GetString(dest.ToArray()) == expected,
+        "streamed log export must omit legacy private data, continuation, oversized and truncated records");
+    Check(LogPrivacy.FilterText(usable[0] + "\n" + privateValues[0]) == usable[0], "detail filtering");
+    string diagnostic = Service("AppDebug");
+    Check(diagnostic.IndexOf("LogPrivacy.IsSafe(msg)", StringComparison.Ordinal) < diagnostic.IndexOf("Android.Util.Log.Debug", StringComparison.Ordinal)
+        && diagnostic.Contains("LogPrivacy.IsSafe(msg)") && diagnostic.Contains("LogPrivacy.IsStoredRecord(text)") &&
+        diagnostic.Contains("LogPrivacy.Export(source, destination)") && endpoint.Contains("AppDebug.ExportLog(") &&
+        !endpoint.Contains("File.Open(AppDebug.LogPath") && !Service("VideoJobRunner").Contains("Path.GetFileName("),
+        "filtering must precede UI, file and Android logs, and also cover legacy log reads and exports");
+    Console.WriteLine($"PASS log privacy: {privateValues.Length} sensitive cases, telemetry retained, filtered legacy export and UI");
+}
 Check(endpoint.Contains("x.Head,x.Body,x.Important") &&
       endpoint.IndexOf("options.ToJsonString()",StringComparison.Ordinal) >= 0 &&
       endpoint.IndexOf("options.ToJsonString()",StringComparison.Ordinal) <

@@ -200,7 +200,7 @@ public static class DeviceCapabilities
 	public static string Describe()
 	{
 		DeviceTier tier = Tier;
-		return $"设备: {DeviceName()} · 芯片 {SocName()} · 安卓 {Build.VERSION.Release}(API {Build.VERSION.SdkInt}) · {CoresText(tier)} · 内存 {tier.RamMB}MB → {tier.Name} · 线程(档位默认) {tier.IntraThreads} · 分块 {tier.TileInput} · ABI {AbiText()}";
+		return $"芯片 {SocName()} · 安卓 {Build.VERSION.Release}(API {Build.VERSION.SdkInt}) · {CoresText(tier)} · 内存 {tier.RamMB}MB → {tier.Name} · 线程(档位默认) {tier.IntraThreads} · 分块 {tier.TileInput} · ABI {AbiText()}";
 	}
 
 	private static string AbiText()

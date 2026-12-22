@@ -72,7 +72,7 @@ public static class VideoJobRunner
 		{
 			Directory.CreateDirectory(directory);
 		}
-		AppDebug.Log($"{spec.KindName}作业开始: {Path.GetFileName(spec.InputPath)} → {Path.GetFileName(outputPath)}");
+		AppDebug.Log($"{spec.KindName}作业开始");
 		AppDebug.LogD($"[作业] {spec.KindName} · {spec.Describe()}");
 		VideoService.VideoOptions videoOptions = spec.ToVideoOptions();
 		PerfCounters.Reset();
@@ -111,7 +111,7 @@ public static class VideoJobRunner
 			throw new InvalidOperationException("处理结束但没有生成输出文件(编码器可能中途失败)");
 		}
 		long num = MediaFrameIO.ProbeDurationMs(outputPath);
-		AppDebug.Log($"{spec.KindName}作业完成: {Path.GetFileName(outputPath)} · {AppDebug.SizeText(length)}" + ((num > 0) ? $" · {num / 1000.0:0.###} 秒" : ""));
+		AppDebug.Log($"{spec.KindName}作业完成 · {AppDebug.SizeText(length)}" + ((num > 0) ? $" · {num / 1000.0:0.###} 秒" : ""));
 	}
 
 	public static string DefaultOutputPath(VideoJobSpec spec, string jobId)
@@ -128,7 +128,7 @@ public static class VideoJobRunner
 			if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
 			{
 				File.Delete(path);
-				AppDebug.LogD("已清理未完成的输出: " + Path.GetFileName(path));
+				AppDebug.LogD("已清理未完成的输出");
 			}
 		}
 		catch (Exception ex)

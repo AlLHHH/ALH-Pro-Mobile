@@ -252,7 +252,7 @@ public static class VideoJobQueue
 			}
 			SaveLocked();
 		}
-		AppDebug.Log("作业取消: " + videoJob.Spec.KindName + " · " + Path.GetFileName(videoJob.Spec.InputPath));
+		AppDebug.Log(videoJob.Spec.KindName + "作业取消");
 		Raise(videoJob);
 		if (cancellationTokenSource != null)
 		{
@@ -509,7 +509,7 @@ public static class VideoJobQueue
 					videoJob.ElapsedMs = ElapsedMs(videoJob);
 					SaveLocked();
 				}
-				AppDebug.Log($"作业完成: {videoJob.Spec.KindName} · {Path.GetFileName(videoJob.Spec.InputPath)} · {(double)videoJob.ElapsedMs / 1000.0:0.##} 秒");
+				AppDebug.Log($"作业完成 · {videoJob.Spec.KindName} · {(double)videoJob.ElapsedMs / 1000.0:0.##} 秒");
 			}
 			catch (OperationCanceledException)
 			{
@@ -522,7 +522,7 @@ public static class VideoJobQueue
 					SaveLocked();
 				}
 				VideoJobRunner.TryDeletePartialOutput(videoJob.OutputPath);
-				AppDebug.Log("作业已取消: " + videoJob.Spec.KindName + " · " + Path.GetFileName(videoJob.Spec.InputPath));
+				AppDebug.Log(videoJob.Spec.KindName + "作业已取消");
 			}
 			catch (Exception ex)
 			{
@@ -753,7 +753,7 @@ public static class VideoJobQueue
 				{
 					SaveLocked();
 				}
-				AppDebug.LogD($"作业历史已加载: {_jobs.Count} 条 · {text}");
+				AppDebug.LogD($"作业历史已加载: {_jobs.Count} 条");
 			}
 			catch (Exception ex2)
 			{

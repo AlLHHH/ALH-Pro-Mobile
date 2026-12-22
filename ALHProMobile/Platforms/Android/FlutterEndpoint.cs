@@ -105,8 +105,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 var uri = AndroidUri.Parse(p.GetString());
                 if (uri?.Scheme != "content") throw new IOException("无效的保存位置");
                 using (var stream = Context.ContentResolver.OpenOutputStream(uri,"wt"))
-                using (var file = File.Open(AppDebug.LogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
-                    file.CopyTo(stream);
+                    AppDebug.ExportLog(stream ?? throw new IOException("无法打开保存位置"));
                 return true;
             case "cache": return AppDebug.SizeText(Cleanup.UsedBytes());
             case "cancel":

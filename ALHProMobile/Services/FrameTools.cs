@@ -46,7 +46,7 @@ public static class FrameTools
 				if (sKCodecResult != 0)
 				{
 					sKBitmapFull.Dispose();
-					AppDebug.Log($"⚠ 单次解码失败({sKCodecResult}),退回系统解码: " + System.IO.Path.GetFileName(path));
+					AppDebug.Log($"⚠ 单次解码失败({sKCodecResult}),退回系统解码");
 					return DecodeScaledFallback(path, maxSide, out downscaled);
 				}
 				downscaled = false;
