@@ -323,7 +323,7 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
           Service("VideoService").Contains("target?.EncoderFps ??") &&
           Service("MediaFrameIO").Contains("CreateVideoSizeCheck") &&
           Service("MediaFrameIO").Contains("video/hevc") && Service("VideoUpscalePlanning").Contains("TryRequestedSize") &&
-          Service("VideoService").Contains("duration * fpsTimeline") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
+          Service("VideoService").Contains("FrameTimebase.PairSlots(intervals, opt.InterpFactor") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
     for (int length = 128; length < 162; length++)
     {
         float[] values = Enumerable.Repeat(.5f,length).ToArray();
@@ -355,6 +355,14 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
           Service("MediaFrameIO").Contains("Math.Max(_fps, (int)Math.Round(_timebase.TimelineFps))"), "Ordered YUV reuse, independent PTS and codec retries");
     var terms = File.ReadAllText(Path.Combine(app, "Views/DisclaimerPage.cs"));
     var settings = File.ReadAllText(Path.Combine(app, "Views/SettingsPage.cs"));
+    var consent = Service("AppSettings");
+    Check(consent.Contains("DisclaimerRev = 6") && consent.Contains("text != DisclaimerStamp()") &&
+          terms.Contains("先备份原件") && terms.Contains("任务中断") && terms.Contains("异常发热") &&
+          terms.Contains("人身损害") && terms.Contains("重大过失") && terms.Contains("依法享有的权利") &&
+          terms.Contains("完整日志") && terms.Contains("IP 地址") && terms.Contains("gh-proxy.com") &&
+          terms.Contains("GPL-3.0") && terms.Contains("允许商业使用") &&
+          !terms.Contains("一切后果") && !terms.Contains("完整公开修改后的源代码"),
+          "Consent revision, non-waivable rights, local processing, sharing scope and GPL notices");
     Check(terms.Contains("导出不代表获得素材授权") && !terms.Contains("商用都可以") &&
           settings.Contains("DisclaimerPage.AgreementText") && settings.Contains("继续分享") &&
           !video.Contains("DisclaimerPage.ExportMessage") && !photo.Contains("DisclaimerPage.ExportMessage"),
@@ -374,6 +382,11 @@ Check(gpuTiming > rife.IndexOf("if (!QualifyGpu(cand", StringComparison.Ordinal)
 Check(rife.Contains("rowBytes = bmp.RowBytes;") && !rife.Contains("bmp.Info.RowBytes") &&
     rife.Contains("pixels == IntPtr.Zero"), "RIFE must respect the actual source stride");
 var endpoint = File.ReadAllText(Path.Combine(app, "Platforms", "Android", "FlutterEndpoint.cs"));
+Check(endpoint.Contains("x.Head,x.Body,x.Important") &&
+      endpoint.IndexOf("options.ToJsonString()",StringComparison.Ordinal) >= 0 &&
+      endpoint.IndexOf("options.ToJsonString()",StringComparison.Ordinal) <
+          endpoint.IndexOf("AppSettings.DisclaimerAccepted =",StringComparison.Ordinal),
+      "Save optional update preference before accepting terms and expose emphasis to both clients");
 Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
     endpoint.Contains("AppDebug.Recent(5, logStart)") && endpoint.Contains("ApplyPending()") &&
     endpoint.Contains("if (Busy || !Preferences.Default.ContainsKey(PendingKey)) return;"),
@@ -405,7 +418,9 @@ Check(Service("VideoStream").Contains("decoder.MemoryMode = true") && pipeline.C
       !pipeline.Contains(".jpg") && !pipeline.Contains("FrameTools.Decode(") && !pipeline.Contains("FeedBatch(") &&
       pipeline.Contains("source.SamePixels(previousInput)") && pipeline.Contains("RenderVideoFrameAsync(source.Bitmap"),
       "Direct source and exact upscale reuse");
-Check(pipeline.Contains("enc.PreserveFrameCount = !opt.Interpolate;") &&
+Check(pipeline.Contains("enc.PreserveFrameCount = true;") &&
+      pipeline.Contains("FrameTimebase.PairSlots(intervals") && pipeline.Contains("totalSrc - leftIndex, timestampHold") &&
+      pipeline.Contains("FrameTimebase.TrackTail(") && !pipeline.Contains("slots > MaxNkPerPair") &&
       Service("MediaFrameIO").Contains("_bufferInfo.Set(0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream)") &&
       Service("MediaFrameIO").Contains("_muxer.WriteSampleData(_trackIndex, end, _bufferInfo)"),
       "VFR video track ends without duplicating the last upscale frame");
@@ -435,6 +450,64 @@ Console.WriteLine("PASS power prompt activation and application settings");
 
 // Compare the whole sequence, including last-frame forcing and batch boundaries.
 var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
+{
+    foreach (var (anime,period) in new[] { (0,2), (1,3), (4,4) })
+    foreach (int phase in Enumerable.Range(0,period))
+    {
+        var samples = Enumerable.Range(0, 48).Select(i =>
+            new DedupGrayFrame(Enumerable.Repeat((byte)(20 + 80 * (((i + period - phase) / period) % 2)),256).ToArray(),16,16)).ToArray();
+        var session = new DedupEngineSession(cfg with { Level=1, AnimeIndex=anime }, 24);
+        var selected = session.FilterBatch(samples,0,true);
+        Check(session.GridPhase == phase && selected.SequenceEqual(Enumerable.Range(0,48)
+            .Where(i=> i==0 || i==47 || (i % period)==phase)), $"First actual drawing must own its source PTS: {period} / {phase}");
+        foreach (var factor in new[]{2,3,4})
+        {
+            int slots = factor;
+            foreach (var gap in selected.Zip(selected.Skip(1), (a,b)=>b-a))
+            {
+                var pair = FrameTimebase.PairSlots(gap, factor, session.GridStep, false);
+                Check(pair.Holds==0 && pair.Motion==gap*factor, "No silent hold instead of 4x4 interpolation");
+                slots += pair.Motion;
+            }
+            Check(slots==48*factor, "Final picture contributes its own factor slots");
+        }
+    }
+    Check(DedupAlgorithms.GrayStep(160,112)==2 && DedupAlgorithms.GrayStep(112,160)==2 &&
+          DedupAlgorithms.GrayStep(90,64)==1 && DedupAlgorithms.GrayStep(1920,1080)==16 &&
+          DedupAlgorithms.GrayStep(3840,2160)==16, "Small inputs need enough spatial samples while HD remains bounded");
+    foreach(int prefix in new[]{24,60})
+    {
+        var sequence=Enumerable.Range(0,60).Select(i=>i<24?i/2:12+(i-24)/3).ToArray();
+        var samples=sequence.Select(i=>new DedupGrayFrame(Enumerable.Repeat((byte)(30+i%2*180),256).ToArray(),16,16)).ToArray();
+        var smart=new StreamingDedup(cfg,24,prefix);
+        smart.Prime(samples.Take(prefix).ToArray(),prefix==samples.Length,default);
+        var kept=Enumerable.Range(0,60).Where(i=>smart.Keep(i,i==59,()=>samples[i])).ToArray();
+        Check(Enumerable.Range(0,60).All(i=>i!=0 && sequence[i]==sequence[i-1] || kept.Contains(i)),
+              $"Retain every distinct drawing across a 2-to-3 cadence change and A-B-A returns (prefix {prefix})");
+        Check(kept.Length<=26 && kept[^1]==59, "Do not pass all frames or lose the final sample on a cadence change");
+    }
+    Check(FrameTimebase.PairSlots(240,4,1,false)==(956,4) &&
+          FrameTimebase.PairSlots(4,4,4,false)==(0,16) &&
+          FrameTimebase.PairSlots(1,2,1,true)==(1,1), "Keep genuine long stills without warping motion over a pause");
+    var pts = Enumerable.Range(0,24).Select(i=>(long)Math.Round(i*1e6/24)+(i>=12 ? 1000000 : 0)).ToArray();
+    double elapsed=0;
+    for(int i=1;i<pts.Length;i++){
+        var dt=FrameTimebase.SourceStep(pts[i-1],pts[i],1d/12,true);
+        elapsed += dt;
+        Check(FrameTimebase.ToUs(elapsed)==pts[i] && (i!=12 || dt>1), "Original timestamps survive long pauses");
+    }
+    elapsed += FrameTimebase.TrackTail(2000000,pts[0],pts[^1],1d/12);
+    Check(FrameTimebase.ToUs(elapsed)==2000000 && FrameTimebase.SourceStep(50,12,0.02,true)==.02,
+          "Respect video track end independently of audio padding");
+    foreach (double rate in new[]{6, 9.6, 11.9, 12, 15, 23, 23.9, 24})
+    {
+        var cursor=new FloatingGridCursor(24/rate,0);
+        int n=Enumerable.Range(0,2400).Count(i=>cursor.ShouldKeep(i,i==0,i==2399));
+        Check(Math.Abs(n-100*rate)<=1,$"Manual fractional content rate {rate} delivered {n}");
+    }
+    Check(File.ReadAllText(Path.Combine(app,"Views","DisclaimerPage.cs")).Contains("767832870") && endpoint.Contains("qqGroup = Views.DisclaimerPage.OfficialGroup"),"Use the free edition group");
+    Console.WriteLine("PASS 24 fps cadence phase, fixed and manual rates, 4x4 fill, VFR pauses, track end and community");
+}
 var modes = Enumerable.Range(0,3).Select(i => cfg with { SmartMode=i })
     .Concat(Enumerable.Range(0,5).Select(i => cfg with { Level=1, AnimeIndex=i }))
     .Concat(Enumerable.Range(0,4).Select(i => cfg with { Level=2, ManualAlgo=i })).ToArray();

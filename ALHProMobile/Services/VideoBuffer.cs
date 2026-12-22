@@ -134,11 +134,12 @@ internal sealed class VideoBuffer : IDisposable
     // I420 stays in its native matrix through interpolation and encoding.
     internal unsafe DedupGrayFrame Gray(bool full, bool scene, out int r, out int g, out int b)
     {
-        int step = full ? 1 : DedupAlgorithms.DefaultScale;
+        int step = full ? 1 : DedupAlgorithms.GrayStep(W, H);
         if (full)
             while (Math.Max(W / step, H / step) > 640 && Math.Min(W / (2 * step), H / (2 * step)) >= 16)
                 step *= 2;
-        int w = scene ? 32 : Math.Max(1, W / step), h = scene ? 32 : Math.Max(1, H / step);
+        int w = scene ? 32 : (W - 1) / step + 1, h = scene ? 32 : (H - 1) / step + 1;
+        int samples = full || scene || step == 1 ? 1 : 2;
         var bytes = new byte[checked(w * h)];
         r = g = b = 0;
         byte* ptr = Bitmap == null ? null : (byte*)Bitmap.GetPixels();
@@ -150,15 +151,14 @@ internal sealed class VideoBuffer : IDisposable
             for (int i = 0; i < w; i++)
             {
                 int x0 = scene ? (2*i+1) * W / 64 : i * step;
-                // A single corner sample aliases small moving details. Approximate
-                // area sampling on the original scale-16 grid without a JPEG pass.
-                int samples = full || scene ? 1 : 2;
+                // Sample each cell at the centers of its four quadrants. Include
+                // the partial cells at the right and bottom edges.
                 int sum = 0;
                 for (int dy = 0; dy < samples; dy++)
                 for (int dx = 0; dx < samples; dx++)
                 {
-                    int x = samples == 1 ? x0 : Math.Min(W-1, x0 + dx*8 + 4);
-                    int y = samples == 1 ? y0 : Math.Min(H-1, y0 + dy*8 + 4);
+                    int x = samples == 1 ? x0 : Math.Min(W-1, x0 + (2 * dx + 1) * step / 4);
+                    int y = samples == 1 ? y0 : Math.Min(H-1, y0 + (2 * dy + 1) * step / 4);
                     int red, green, blue;
                     if (ptr != null)
                     {

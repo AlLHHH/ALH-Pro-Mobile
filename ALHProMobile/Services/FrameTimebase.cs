@@ -36,6 +36,32 @@ internal static class FrameTimebase
 		return 1.0 / NormalizeFps(fpsTimeline, fpsKey);
 	}
 
+	// Frame count comes from source intervals, while presentation time comes from PTS.
+	// Rounding (duration * average fps) per pair loses frames on VFR and used to turn
+	// a single long pause into one nominal frame.
+	internal static double SourceStep(long priorUs, long currentUs, double nominal, bool usePts)
+	{
+		if (!usePts || currentUs <= priorUs) return nominal;
+		return (currentUs - (double)priorUs) / UsPerSecond;
+	}
+
+	internal static double TrackTail(long trackUs, long firstUs, long lastUs, double fallback)
+	{
+		double remainingUs = trackUs - (lastUs - (double)firstUs);
+		return trackUs > 0 && lastUs >= firstUs && remainingUs > 0 ? remainingUs / UsPerSecond : fallback;
+	}
+
+	internal static (int Holds, int Motion) PairSlots(int intervals, int multiplier, double gridStep, bool timestampHold)
+	{
+		int slots = checked(intervals * multiplier);
+		if (timestampHold) return (slots - 1, 1);
+		// Fixed-rate/cadence sampling deliberately spans multiple source frames.
+		// For an extended static run from per-frame comparison keep the still until
+		// the final source interval instead of stretching a single motion over it.
+		int motion = intervals > Math.Max(4, Math.Ceiling(gridStep)) ? multiplier : slots;
+		return (slots - motion, motion);
+	}
+
 	public static long ToUs(double seconds)
 	{
 		if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds <= 0.0)

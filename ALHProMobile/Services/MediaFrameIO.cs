@@ -2002,8 +2002,11 @@ public static class MediaFrameIO
 		}
 	}
 
-	public static (int w, int h) ProbeSize(string videoPath)
+	public static (int w, int h) ProbeSize(string videoPath) => ProbeSize(videoPath, out _);
+
+	internal static (int w, int h) ProbeSize(string videoPath, out long videoDurationUs)
 	{
+		videoDurationUs = 0;
 		try
 		{
 			using var owner = new ExtractorOwner();
@@ -2015,6 +2018,7 @@ public static class MediaFrameIO
 				string @string = trackFormat.GetString("mime");
 				if (@string != null && @string.StartsWith("video/"))
 				{
+					try { videoDurationUs = trackFormat.GetLong("durationUs"); } catch { }
 					int item = 0;
 					int item2 = 0;
 					try

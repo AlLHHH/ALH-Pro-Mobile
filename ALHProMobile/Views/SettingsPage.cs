@@ -991,7 +991,7 @@ public class SettingsPage : ContentPage
 		}
 		try
 		{
-			if (!await DisplayAlert("分享日志", "日志可能包含设备信息、文件名和路径。请先确认没有敏感信息，并只分享给可信的人。", "继续分享", "取消")) return;
+			if (!await DisplayAlert("分享日志", "将分享完整日志，可能包含设备信息、文件名和路径。请确认内容和接收方。", "继续分享", "取消")) return;
 			string logPath = AppDebug.LogPath;
 			string text = $"ALHPro-日志-{AppInfo.Current.VersionString}-{DateTime.Now:yyyyMMdd-HHmmss}.log";
 			string text2 = System.IO.Path.Combine(FileSystem.CacheDirectory, text);
@@ -1845,6 +1845,19 @@ public class SettingsPage : ContentPage
 		linksRow.Children.Add(LicenseBtn);
 		aboutBody.Children.Add(linksRow);
 
+		Button community = ActionBtn("免费版 QQ 群　" + DisclaimerPage.OfficialGroup);
+		community.Margin = new Thickness(0, 8, 0, 0);
+		community.Clicked += async (_, _) =>
+		{
+			try
+			{
+				await Clipboard.Default.SetTextAsync(DisclaimerPage.OfficialGroup);
+				await DisplayAlert("群号已复制", "请在 QQ 中搜索群号 " + DisclaimerPage.OfficialGroup + "。", "知道了");
+			}
+			catch { await DisplayAlert("免费版 QQ 群", DisclaimerPage.OfficialGroup, "关闭"); }
+		};
+		aboutBody.Children.Add(community);
+
 		Button agreement = ActionBtn("使用协议与免责声明");
 		agreement.Margin = new Thickness(0, 8, 0, 0);
 		agreement.Clicked += (_, _) => ShowInfo("使用协议与免责声明", DisclaimerPage.AgreementText);
@@ -2086,7 +2099,7 @@ public class SettingsPage : ContentPage
 
 		Label spMsg = new Label
 		{
-			Text = "本软件完全免费,所有处理都在本机完成,不上传任何数据。\n若它对你有帮助,欢迎自愿打赏 —— 你的支持将用于软件的后续更新与维护,也能让作者更持续地投入这个项目。",
+			Text = "本软件免费使用，图片和视频在本机处理。\n若它对你有帮助,欢迎自愿打赏 —— 你的支持将用于软件的后续更新与维护,也能让作者更持续地投入这个项目。",
 			FontSize = DV.FontCaption,
 			HorizontalTextAlignment = TextAlignment.Center,
 			LineBreakMode = LineBreakMode.WordWrap,

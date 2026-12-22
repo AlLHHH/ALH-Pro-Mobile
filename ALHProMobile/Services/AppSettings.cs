@@ -34,7 +34,7 @@ public static class AppSettings
 
 	private const string KeyDisclaimer = "disclaimer_accepted";
 
-	private const int DisclaimerRev = 5;
+	private const int DisclaimerRev = 6;
 
 	private const string KeyKeepFullSpeed = "keep_full_speed";
 

@@ -5,6 +5,7 @@ import 'package:alh_mobile/main.dart';
 import 'package:alh_mobile/updates.dart';
 import 'package:alh_mobile/update_dialog.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'navigation_test.dart' show Device;
 
@@ -22,7 +23,8 @@ AppRelease stable(String tag) => AppRelease.parse({
 })!;
 
 class UpdateDevice extends Device {
-  bool first = false, muted = false;
+  bool first = false, muted = false, saveFailed = false;
+  List<List<Object>> terms = [];
   String? opened;
   int requests = 0;
   AppRelease? release = stable('v1.1.0');
@@ -43,9 +45,19 @@ class UpdateDevice extends Device {
         'version': '1.0.0',
         'extra': jsonEncode({'muteUpdates': muted}),
         'agreement': first,
+        'terms': terms,
+        'qqGroup': '767832870',
       };
     }
-    if (action == 'accept') first = false;
+    if (action == 'accept') {
+      if (saveFailed) return false;
+      first = false;
+      muted = (data as MapData)['muteUpdates'] as bool;
+    }
+    if (action == 'reset') {
+      muted = (data as MapData)['muteUpdates'] as bool;
+      return prefs;
+    }
     if (action == 'settings' && (data as MapData)['extra'] != null) {
       muted = data['extra']['muteUpdates'];
     }
@@ -77,6 +89,47 @@ Future<void> tap(WidgetTester t, String label) async {
 }
 
 void main() {
+  testWidgets(
+    'community QR and clipboard share the official free group number',
+    (t) async {
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      String? copied;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final d = UpdateDevice()..muted = true;
+      await launch(t, d);
+      await tap(t, '设置');
+      await t.drag(
+        find.byKey(const PageStorageKey('page-3')),
+        const Offset(0, -1800),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('767832870'), findsOneWidget);
+      expect(find.text('官方网站'), findsOneWidget);
+      await tap(t, '免费版 QQ 群');
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Image &&
+              w.image is AssetImage &&
+              (w.image as AssetImage).assetName == 'assets/qrcode_qq.png',
+        ),
+        findsOneWidget,
+      );
+      expect(copied, isNull);
+      await tap(t, '复制群号');
+      expect(copied, '767832870');
+      expect(d.requests, 0);
+      expect(find.text('复制群号'), findsNothing);
+    },
+  );
+
   testWidgets('version and update actions fit smaller screens and large text', (
     t,
   ) async {
@@ -179,6 +232,69 @@ void main() {
       expect(r.apk, asset(tag)['browser_download_url']);
       expect(r.sha256, 'a' * 64);
       expect(r.mirror, 'https://gh-proxy.com/${r.apk}');
+    },
+  );
+
+  testWidgets(
+    'declining startup traffic still permits offline use across reset and restart',
+    (t) async {
+      final d = UpdateDevice()
+        ..first = true
+        ..terms = [
+          ['一、请先备份原件', '重要风险', true],
+          ['二、说明', '普通条款', false],
+        ];
+      await launch(t, d);
+      expect(find.text('重要风险'), findsOneWidget);
+      expect(
+        t.widget<Text>(find.text('重要风险')).style?.fontWeight,
+        FontWeight.w600,
+      );
+      expect(t.widget<Text>(find.text('普通条款')).style?.fontWeight, isNull);
+      await tap(t, '启动时自动检查更新');
+      expect(d.requests, 0);
+      expect(d.muted, isFalse);
+      await tap(t, '我已阅读并同意');
+      expect(d.first, isFalse);
+      expect(d.muted, isTrue);
+      expect(d.requests, 0);
+      await tap(t, '设置');
+      final area = find.byKey(const PageStorageKey('page-3'));
+      await t.drag(area, const Offset(0, -1850));
+      await t.pumpAndSettle();
+      await tap(t, '恢复默认设置');
+      await tap(t, '重置');
+      expect(d.muted, isTrue);
+      await t.pumpWidget(const SizedBox.shrink());
+      await launch(t, d);
+      expect(d.requests, 0);
+      expect(find.text('我已阅读并同意'), findsNothing);
+      await tap(t, '设置');
+      await t.drag(area, const Offset(0, -1850));
+      await t.pumpAndSettle();
+      await tap(t, '使用协议与免责声明');
+      expect(find.text('重要风险'), findsOneWidget);
+      expect(find.text('启动时自动检查更新'), findsNothing);
+      expect(find.text('我已阅读并同意'), findsNothing);
+    },
+  );
+  testWidgets(
+    'failed acceptance cannot unlock processing or trigger network traffic',
+    (t) async {
+      final d = UpdateDevice()
+        ..first = true
+        ..muted = true
+        ..saveFailed = true;
+      await launch(t, d);
+      expect(t.widget<Switch>(find.byType(Switch)).value, isFalse);
+      await tap(t, '我已阅读并同意');
+      expect(find.text('不同意，退出'), findsOneWidget);
+      expect(find.text('选择图片'), findsNothing);
+      expect(d.requests, 0);
+      d.saveFailed = false;
+      await tap(t, '我已阅读并同意');
+      expect(d.requests, 0);
+      expect(d.muted, isTrue);
     },
   );
 

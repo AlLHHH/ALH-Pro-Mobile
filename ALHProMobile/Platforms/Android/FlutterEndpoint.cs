@@ -4,6 +4,7 @@ using Android.Content;
 using Android.Database;
 using Android.OS;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Maui.Storage;
 using AndroidUri = Android.Net.Uri;
 
@@ -77,12 +78,27 @@ public sealed class FlutterEndpoint : ContentProvider
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     agreement = AppSettings.NeedsDisclaimer(),
-                    terms = Views.DisclaimerPage.Sections.Select(x => new[]{x.Head,x.Body}),
+                    qqGroup = Views.DisclaimerPage.OfficialGroup,
+                    terms = Views.DisclaimerPage.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
                     alh = NativeProbe.HasAlh, pro = DeviceCapabilities.CanRunAlhPro,
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status()
                 };
                 }
-            case "accept": AppSettings.DisclaimerAccepted = AppSettings.DisclaimerStamp(); return true;
+            case "accept":
+                lock (Gate)
+                {
+                    // Store the network choice before enabling any startup request, including after a restart.
+                    if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("muteUpdates", out var choice))
+                    {
+                        JsonObject options;
+                        try { options = JsonNode.Parse(Preferences.Default.Get(ExtraKey,"{}")) as JsonObject ?? new(); }
+                        catch (JsonException) { options = new(); }
+                        options["muteUpdates"] = choice.GetBoolean();
+                        Preferences.Default.Set(ExtraKey, options.ToJsonString());
+                    }
+                    AppSettings.DisclaimerAccepted = AppSettings.DisclaimerStamp();
+                    return true;
+                }
             case "status": return Status();
             case "logs": return AppDebug.Recent(100);
             case "writeLog":
@@ -135,7 +151,10 @@ public sealed class FlutterEndpoint : ContentProvider
                 case "clean": return Cleanup.CleanCache(TimeSpan.Zero);
                 case "reset":
                     AppSettings.ResetToDefaults();
-                    Preferences.Default.Remove(ExtraKey);
+                    if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("muteUpdates",out var mute) && mute.ValueKind == JsonValueKind.True)
+                        Preferences.Default.Set(ExtraKey, "{\"muteUpdates\":true}");
+                    else
+                        Preferences.Default.Remove(ExtraKey);
                     return ReadSettings();
                 case "start":
                     int kind = p.GetProperty("page").GetInt32();

@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart'
+    show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -13,6 +15,20 @@ import 'settings_help.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  LicenseRegistry.addLicense(() async* {
+    const notices = {
+      'ALH Pro 手机版': 'LICENSE',
+      '第三方组件与模型': 'THIRD_PARTY_NOTICES.md',
+      '4xLSDIRCompactR3': 'CC-BY-4.0.txt',
+      'ReLinker': 'ReLinker.txt',
+      'Flutter SDK': 'Flutter.txt',
+      'Kvazaar': 'Kvazaar-LICENSE.txt',
+    };
+    for (final notice in notices.entries) {
+      final text = await rootBundle.loadString('assets/legal/${notice.value}');
+      yield LicenseEntryWithLineBreaks([notice.key], text);
+    }
+  });
   SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   runApp(Studio(engine: Engine()));
 }
@@ -228,6 +244,50 @@ class _StudioState extends State<Studio>
       if (mounted) setState(() => locked = false);
     }
   }
+
+  Future<void> showCommunity(String group) => guard(() async {
+    final copy = await nav.currentState!.push(
+      DialogRoute<bool>(
+        context: nav.currentContext!,
+        animationStyle: motionStyle(nav.currentContext!),
+        builder: (c) => AlertDialog(
+          scrollable: true,
+          title: const Text('免费版 QQ 群'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Image.asset(
+                  'assets/qrcode_qq.png',
+                  width: 232,
+                  fit: BoxFit.contain,
+                  semanticLabel: 'ALH Pro 免费版交流群二维码，群号 $group',
+                ),
+              ),
+              const SizedBox(height: 12),
+              const Hint('在 QQ 中搜索群号或扫码加入。请勿在群内公开个人信息和完整日志。'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('关闭'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(c, true),
+              icon: const Icon(Icons.copy_rounded, size: 18),
+              label: const Text('复制群号'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (copy == true && mounted) {
+      await Clipboard.setData(ClipboardData(text: group));
+      toast('群号 $group 已复制');
+    }
+  });
 
   DialogRoute<bool> confirmation(
     String title,
@@ -690,12 +750,15 @@ class _StudioState extends State<Studio>
       const Heading('使用协议与免责声明'),
       for (final section in info['terms']) ...[
         const SizedBox(height: 18),
-        Text(
-          section[0],
-          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+        Semantics(
+          header: true,
+          child: Text(
+            section[0],
+            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+          ),
         ),
         const SizedBox(height: 6),
-        if ((section[0] as String).startsWith('九、'))
+        if (section.length > 2 && section[2] == true)
           DecoratedBox(
             decoration: BoxDecoration(
               color: Theme.of(
@@ -719,11 +782,27 @@ class _StudioState extends State<Studio>
       ],
       const SizedBox(height: 22),
       if (first) ...[
+        IgnorePointer(
+          ignoring: locked,
+          child: Toggle(
+            '启动时自动检查更新',
+            value: x['muteUpdates'] != true,
+            change: (enabled) => setState(() => x['muteUpdates'] = !enabled),
+          ),
+        ),
+        const Hint('开启后会连接 GitHub 查询版本。关闭不影响本地处理，可随时在设置中更改。'),
+        const SizedBox(height: 18),
         FilledButton(
           onPressed: locked
               ? null
               : () => guard(() async {
-                  await api.call('accept');
+                  final saved = await api.call('accept', {
+                    'muteUpdates': x['muteUpdates'],
+                  });
+                  if (saved != true) {
+                    toast('未能保存选择，请重试。');
+                    return;
+                  }
                   if (mounted) {
                     setState(() => info['agreement'] = false);
                     _queueStartupCheck();
@@ -1216,7 +1295,7 @@ class _StudioState extends State<Studio>
                     : () => guard(() async {
                         if (await confirm(
                           '清理缓存',
-                          '清理临时处理文件，保留原片和相册中的成品。',
+                          '将删除临时处理文件，保留原片、相册中的成品和本机诊断日志。',
                           '清理',
                         )) {
                           await api.call('clean');
@@ -1235,6 +1314,8 @@ class _StudioState extends State<Studio>
                       ListView(
                         padding: const EdgeInsets.all(16),
                         children: [
+                          const Hint('这里只显示近期记录。分享和导出会包含完整日志。'),
+                          const SizedBox(height: 12),
                           SelectableText(text.isEmpty ? '暂无日志' : text),
                         ],
                       ),
@@ -1246,7 +1327,7 @@ class _StudioState extends State<Studio>
                 tap: () => guard(() async {
                   if (await confirm(
                     '分享日志',
-                    '日志文件可能包含设备信息、文件名和路径。请先检查内容，再选择接收应用和联系人。',
+                    '将发送完整日志，可能包含设备信息、文件名和路径。若需遮盖隐私，请先导出，编辑副本后再自行分享。',
                     '继续分享',
                   ))
                     await api.native('shareLog');
@@ -1257,7 +1338,7 @@ class _StudioState extends State<Studio>
                 tap: () => guard(() async {
                   if (await confirm(
                         '导出日志',
-                        '日志可能包含设备信息、文件名和路径，分享前请检查隐私。',
+                        '完整日志可能包含设备信息、文件名和路径。请选择可信的存储位置，分享前请检查内容。',
                         '选择保存位置',
                       ) &&
                       await api.native('export') != null)
@@ -1284,6 +1365,8 @@ class _StudioState extends State<Studio>
                 onMute: (value) => change('muteUpdates', value),
                 checking: _checking && _manualRequested,
               ),
+              if (info['qqGroup'] case final String group)
+                Line('免费版 QQ 群', value: group, tap: () => showCommunity(group)),
               Line(
                 '官方网站',
                 value: 'alhpro.cn',
@@ -1297,6 +1380,8 @@ class _StudioState extends State<Studio>
                 tap: () => showLicensePage(
                   context: nav.currentContext!,
                   applicationName: 'ALH Pro',
+                  applicationVersion: info['version'],
+                  applicationLegalese: '软件源码采用 GNU GPL 第 3 版（GPL-3.0）',
                 ),
               ),
               Line(
@@ -1307,16 +1392,21 @@ class _StudioState extends State<Studio>
                     : () => guard(() async {
                         if (await confirm(
                           '恢复默认设置',
-                          '重置处理参数和显示偏好，保留已导出的文件。',
+                          '重置处理参数和显示偏好，保留更新提醒选择和已导出的文件。',
                           '重置',
                         )) {
                           save?.cancel();
                           save = null;
-                          final v = await api.call('reset');
+                          final v = await api.call('reset', {
+                            'muteUpdates': x['muteUpdates'],
+                          });
                           if (mounted)
                             setState(() {
                               prefs = v;
-                              x = {...defaults};
+                              x = {
+                                ...defaults,
+                                'muteUpdates': x['muteUpdates'],
+                              };
                             });
                           if (mounted && prefs['logs'] == true)
                             await reloadLog();

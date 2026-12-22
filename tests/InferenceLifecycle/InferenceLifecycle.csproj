@@ -14,6 +14,7 @@
     <Compile Include="../../ALHProMobile/Services/ExitReason.cs" Link="ExitReason.cs" />
     <Compile Include="../../ALHProMobile/Services/BoundedFlow.cs" Link="BoundedFlow.cs" />
     <Compile Include="../../ALHProMobile/Services/PlaneLayout.cs" Link="PlaneLayout.cs" />
+    <Compile Include="../../ALHProMobile/Services/FrameTimebase.cs" Link="FrameTimebase.cs" />
     <Compile Include="../../ALHProMobile/Services/DedupCore.cs" Link="DedupCore.cs" />
     <Compile Include="../../ALHProMobile/Services/StreamingDedup.cs" Link="StreamingDedup.cs" />
     <Compile Include="../../ALHProMobile/Services/CodecDeadline.cs" Link="CodecDeadline.cs" />

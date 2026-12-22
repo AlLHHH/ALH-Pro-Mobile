@@ -181,7 +181,9 @@ class UpdateDialog extends StatelessWidget {
               child: const Text('镜像下载'),
             ),
             const SizedBox(height: 8),
-            const Hint('由浏览器下载，打开 APK 后确认安装。第三方镜像由 $mirrorHost 提供。'),
+            const Hint(
+              '由浏览器下载。使用第三方镜像 $mirrorHost 时，请对照 GitHub 发布页核验文件。校验不一致时请勿安装。',
+            ),
             if (hash != null)
               Align(
                 alignment: Alignment.centerLeft,

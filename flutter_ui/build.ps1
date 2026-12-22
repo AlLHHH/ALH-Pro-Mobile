@@ -13,7 +13,10 @@ try {
   $base="$PSScriptRoot\build\host"
   $lib="$base\libs"
   New-Item -ItemType Directory -Force -Path $lib,"$PSScriptRoot\assets" | Out-Null
-  Copy-Item ..\ALHProMobile\Resources\Images\logo.png,..\ALHProMobile\Resources\Images\zanshang.jpg assets
+  Copy-Item ..\ALHProMobile\Resources\Images\logo.png,..\ALHProMobile\Resources\Images\zanshang.jpg,..\ALHProMobile\Resources\Images\qrcode_qq.png assets
+  New-Item -ItemType Directory -Force -Path "assets\legal" | Out-Null
+  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
+  Copy-Item -LiteralPath $notices -Destination "assets\legal" -Force
   $manifest=Get-Content ..\ALHProMobile\Platforms\Android\AndroidManifest.xml -Raw -Encoding utf8
   $activity=Get-Content android\launcher.xml -Raw
   [IO.File]::WriteAllText("$base\AndroidManifest.xml",$manifest.Replace('</application>',$activity+'</application>'))
@@ -64,9 +67,13 @@ try {
   if(!$apk){throw 'No signed APK'}
   $zip=[IO.Compression.ZipFile]::OpenRead($apk.FullName)
   try {
+    foreach ($source in $notices) {
+      $noticeName = [IO.Path]::GetFileName($source)
+      if (!$zip.GetEntry("assets/flutter_assets/assets/legal/$noticeName")) { throw "Missing license $noticeName" }
+    }
     foreach($a in $architectures){
      $platform=$abi[$a]
-     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_lens.frag","assets/flutter_assets/assets/logo.png")){
+     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_lens.frag","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
       if(!$zip.GetEntry($entry)){throw "APK missing $entry"}
      }
     }

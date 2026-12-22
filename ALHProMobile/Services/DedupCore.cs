@@ -200,6 +200,12 @@ internal static class DedupAlgorithms
 {
 	public const int DefaultScale = 16;
 
+	// A fixed 16-pixel stride leaves only 10x7 samples on a 160x112 clip.
+	// Keep the long axis near 96..120 samples on small clips and retain the
+	// original stride on HD material. Use the same grid for probing and playback.
+	internal static int GrayStep(int width, int height) =>
+		Math.Clamp((Math.Max(width, height) + 119) / 120, 1, DefaultScale);
+
 	public const int DefaultWindow = 6;
 
 	public const double DefaultBlockThr = 4.0;
@@ -518,14 +524,15 @@ internal static class DedupAlgorithms
 				: 0.0;
 		}
 		List<double> sorted = sads.OrderBy(v => v).ToList();
-		double med = sorted[sorted.Count / 2];
+		double med = sorted[(sorted.Count - 1) / 2];
 		double thrEv = Math.Max(1.4, med * 1.5);
 		List<int> evs = new List<int>();
 		for (int i = 0; i < w; i++)
 		{
 			if (sads[i] > thrEv)
 			{
-				evs.Add(i);
+				// Difference i compares pictures i and i+1. The new drawing starts at i+1.
+				evs.Add(i + 1);
 			}
 		}
 		if (evs.Count < 3)
@@ -616,7 +623,7 @@ internal sealed class FloatingGridCursor
 
 	public FloatingGridCursor(double interval, int phase = 0)
 	{
-		if (interval <= 1.01)
+		if (!double.IsFinite(interval) || interval <= 1.0)
 		{
 			_passthrough = true;
 			_step = 1.0;
@@ -626,7 +633,7 @@ internal sealed class FloatingGridCursor
 		else
 		{
 			_passthrough = false;
-			_step = Math.Max(1.05, interval);
+			_step = interval;
 			Phase = Math.Max(0, phase);
 			_nextT = Phase;
 		}
@@ -715,7 +722,7 @@ internal sealed class SsimDedupEngine
 		_sadThr = Math.Clamp(sadThr, 0.5, 10.0);
 		_ssimThr = Math.Clamp(ssimThr, 0.90, 0.999);
 		_protectRatio = Math.Clamp(protectRatio, 0.01, 1.0);
-		_windowSize = Math.Clamp(window, 2, 12);
+		_windowSize = Math.Clamp(window, 1, 12);
 		_blockThr = Math.Max(0.5, blockThr);
 		_segSsim = segSsim > 0.0 ? Math.Clamp(segSsim, 0.80, 0.999) : 0.0;
 		_segSad = Math.Clamp(segSad, 2.0, 10.0);
@@ -779,7 +786,9 @@ internal sealed class SsimDedupEngine
 				_segRun = 0;
 			}
 		}
-		_window.Add(cur);
+		// With one reference, compare against the latest retained frame. This
+		// preserves A -> B -> A returns and lets slow motion accumulate.
+		if (_windowSize != 1 || !isDup) _window.Add(cur);
 		if (_window.Count > _windowSize * 2)
 		{
 			_window.RemoveAt(0);
@@ -1010,6 +1019,8 @@ internal sealed class DedupEngineSession
 	private bool _initialized;
 
 	private FloatingGridCursor? _grid;
+	private SsimDedupEngine? _smartGuard;
+	private bool _cadenceChanged;
 
 	private SsimDedupEngine? _ssim;
 
@@ -1086,7 +1097,9 @@ internal sealed class DedupEngineSession
 			bool keep = ExecutionKind switch
 			{
 				DedupExecutionKind.Passthrough => true,
-				DedupExecutionKind.FloatingGrid => _grid!.ShouldKeep(globalIndex, isFirstFrame, isLastFrame),
+				DedupExecutionKind.FloatingGrid => _smartGuard != null
+					? SmartKeep(loadFrame(i), globalIndex, isFirstFrame, isLastFrame)
+					: _grid!.ShouldKeep(globalIndex, isFirstFrame, isLastFrame),
 				DedupExecutionKind.SsimPerFrame => _ssim!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
 				DedupExecutionKind.MpDecimate => _mpDecimate!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
 				DedupExecutionKind.SceneThreshold => _scene!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
@@ -1239,6 +1252,22 @@ internal sealed class DedupEngineSession
 		}
 	}
 
+	private bool SmartKeep(DedupGrayFrame frame, int index, bool first, bool last)
+	{
+		bool changed = _smartGuard!.ShouldKeep(frame, first, last);
+		if (_cadenceChanged) return changed;
+		bool scheduled = _grid!.ShouldKeep(index, first, last);
+		if (!scheduled && changed && frame.Valid)
+		{
+			// The first window cannot guarantee a fixed cadence throughout the
+			// film. Keep the first off-grid drawing and follow actual changes.
+			_cadenceChanged = true;
+			DecisionSummary += $"，第{index+1}帧检测到拍点外变化，后续逐帧比较";
+			return true;
+		}
+		return scheduled;
+	}
+
 	private List<int>? DecideSmart(IReadOnlyList<DedupGrayFrame> batchFrames, int globalStartIndex, bool isLastBatch, Action<int, int>? onStep)
 	{
 		int smart = Math.Clamp(_cfg.SmartMode, 0, 2);
@@ -1261,13 +1290,15 @@ internal sealed class DedupEngineSession
 			int ph = (_cfg.PhaseAlign && smartStep > 1.01) ? DedupAlgorithms.EstimateGridPhase(batchFrames, smartStep) : 0;
 			_grid = new FloatingGridCursor(smartStep, ph);
 			ExecutionKind = _grid.IsPassthrough ? DedupExecutionKind.Passthrough : DedupExecutionKind.FloatingGrid;
+			_smartGuard = new SsimDedupEngine(DedupTier.ScaleSad(3.0, DedupTier.Force(smart)),
+				DedupTier.ScaleSsim(0.97, DedupTier.Force(smart), smart), window: 1, segSsim: 0.0);
 			EffectiveFps = smartFc;
 			DecisionSummary = $"智能检测({tierName}):内容帧率≈{smartFc:0.##}fps(步长 {smartStep:0.##},置信 {cfInfo.Confidence:0%})" + (ph > 0 ? $",相位 {ph}" : "");
 			// 首批已缓存所有灰度，直接走网格筛选返回，避免二次解码
 			List<int> keptGrid = new List<int>(batchFrames.Count);
 			for (int i = 0; i < batchFrames.Count; i++)
 			{
-				if (_grid.ShouldKeep(globalStartIndex + i, i == 0, isLastBatch && i == batchFrames.Count - 1))
+				if (SmartKeep(batchFrames[i], globalStartIndex + i, i == 0, isLastBatch && i == batchFrames.Count - 1))
 				{
 					keptGrid.Add(i);
 				}
@@ -1309,7 +1340,7 @@ internal sealed class DedupEngineSession
 			sadThr: fbSadThr,
 			ssimThr: fbSsimThr,
 			protectRatio: fbProtect,
-			window: DedupAlgorithms.DefaultWindow,
+			window: 1,
 			blockThr: DedupAlgorithms.DefaultBlockThr,
 			segSsim: 0.0,
 			segSad: fbSegSad,

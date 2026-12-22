@@ -28,7 +28,7 @@ flutter precache --android
 .\flutter_ui\build.ps1 -Arch universal
 ```
 
-默认输出文件为 `flutter_ui/build/ALHPro-Flutter-universal.apk`。只需要一个架构时可将 `universal` 换成 `arm64`、`arm` 或 `x64`。脚本会复制图像资源，合并启动入口，打包 Flutter AOT 与 Android 主机，并检查 APK 内的模型依赖库、Flutter 入口和架构。已安装依赖且锁文件未变时可以使用 `-SkipPub`。
+默认输出文件为 `flutter_ui/build/ALHPro-Flutter-universal.apk`。只需要一个架构时可将 `universal` 换成 `arm64`、`arm` 或 `x64`。脚本会复制图标、群二维码、赞赏码、开源许可证与第三方声明，合并启动入口，打包 Flutter AOT 与 Android 主机，并检查 APK 内的模型依赖库、Flutter 入口和架构。已安装依赖且锁文件未变时可以使用 `-SkipPub`。
 
 应用包名为 `com.alhhh.alhpro`，最低 Android API 24。脚本沿用本机 Android 签名配置。仓库不含签名私钥。自行签名的包通常无法直接覆盖仓库发布包。
 

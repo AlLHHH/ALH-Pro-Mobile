@@ -182,6 +182,8 @@ public static partial class VideoService
 
 		public double EffectiveFps => _engine.EffectiveFps;
 
+		public double GridStep => _engine.GridStep;
+
 		public string ActualText => string.IsNullOrEmpty(_engine.DecisionSummary) ? "去除重复帧" : _engine.DecisionSummary;
 
 		internal static DedupConfig Config(VideoOptions opt) => new DedupConfig(
@@ -271,8 +273,6 @@ public static partial class VideoService
 	private const int MinBatchFrames = 4;
 
 	private const long TargetBatchBytes = 629145600L;
-
-	private const int MaxNkPerPair = 12;
 
 	// P1-4: 内存直通超分相同帧复用保留上一帧输出的上限（36 MiB，覆盖 1080p 2x/4K 等常见画布，超限不保留以控内存）。
 	private const long MaxReuseBitmapBytes = 37748736L;
@@ -593,9 +593,10 @@ public static partial class VideoService
 		{
 			srcFps = 30.0;
 			srcDur = 0.0;
+			(int w, int h) tuple2 = MediaFrameIO.ProbeSize(input, out long trackDurationUs);
 			try
 			{
-				(double, double) obj3 = await ProbeMediaAsync(input).ConfigureAwait(continueOnCapturedContext: false);
+				(double, double) obj3 = await ProbeMediaAsync(input, trackDurationUs).ConfigureAwait(continueOnCapturedContext: false);
 				double item = obj3.Item1;
 				double item2 = obj3.Item2;
 				srcDur = item;
@@ -611,7 +612,6 @@ public static partial class VideoService
 				AppDebug.Log("探测失败: " + ex.Message);
 				progress?.Report((1, ""));
 			}
-			(int w, int h) tuple2 = MediaFrameIO.ProbeSize(input);
 			int upModel = ((opt.UpscaleModel >= 0) ? Math.Clamp(opt.UpscaleModel, 0, UpscaleService.ModelList.Length - 1) : UpscaleService.VideoModelIndex);
 			var target = opt.Upscale
 				? ResolveUpscale(opt, tuple2.w, tuple2.h, Math.Max(1, (int)Math.Round(srcFps)), upModel) : null;
@@ -825,6 +825,7 @@ public static partial class VideoService
 				long lastPts = 0, firstPts = 0;
 				double lastDelta = nominal;
 				double span = 0;
+				bool timestampHold = false;
 				int lastPct = -1, leftIndex = 0, reportedIndex = -1;
 				int completed = 0;
 				bool draining = false;
@@ -864,8 +865,8 @@ public static partial class VideoService
 						}
 						else
 						{
-							double dt = (next.Pts - lastPts) / 1000000.0;
-							lastDelta = vfrActive && dt > 0 && (!opt.Interpolate || (dt >= nominal * .2 && dt <= nominal * 4)) ? dt : nominal;
+							lastDelta = FrameTimebase.SourceStep(lastPts, next.Pts, nominal, vfrActive);
+							timestampHold |= lastDelta > 4 * nominal;
 							span += lastDelta;
 						}
 						lastPts = next.Pts;
@@ -876,24 +877,24 @@ public static partial class VideoService
 								throw new InvalidOperationException("视频中途变更尺寸或格式，请分段处理");
 							if (emitted == 0) AppDebug.LogD($"滑窗首对就绪: 作业开始后 {Ms(tTask)} ms，JPEG 0 张");
 							if (opt.Interpolate && emitted > 0) PerfCounters.InterpDecodeReuse();
-							Pair(left, next, span);
+							Pair(left, next, span, totalSrc - leftIndex, timestampHold);
 						}
 						left?.Dispose();
 						left = next.Retain();
 						leftIndex = totalSrc;
 						span = 0;
+						timestampHold = false;
 					}
 					if (left != null)
 					{
-						// Container duration often includes audio priming. For video-only
-						// processing take the actual track end, not the container average.
-						double tail = nominal;
-						if (!opt.Interpolate && vfrActive)
-						{
-							double trackTail = (left.TrackDurationUs - (lastPts - firstPts)) / 1000000.0;
-							tail = trackTail > 0 && trackTail <= Math.Max(4 * nominal, lastDelta * 4) ? trackTail : lastDelta;
-						}
-						Emit(left, span + tail, true);
+						double tail = vfrActive ? FrameTimebase.TrackTail(
+							left.TrackDurationUs > 0 ? left.TrackDurationUs : trackDurationUs,
+							firstPts, lastPts, lastDelta > nominal * 4 ? nominal : lastDelta) : nominal;
+						// Keep the last source picture for its true duration. Emit all
+						// factor slots here so the muxer never guesses a VFR tail length.
+						int ending = interpolate ? checked((1 + totalSrc - leftIndex) * opt.InterpFactor) : 1;
+						for (int i = 0; i < ending; i++)
+							Emit(left, (span + tail) / ending, i == ending - 1);
 					}
 				}
 				finally
@@ -904,16 +905,19 @@ public static partial class VideoService
 					previousOutput?.Dispose();
 				}
 
-				void Pair(VideoBuffer a, VideoBuffer b, double duration)
+				void Pair(VideoBuffer a, VideoBuffer b, double duration, int intervals, bool hold)
 				{
-					int slots = interpolate ? Math.Max(1, checked((int)Math.Round(duration * fpsTimeline))) : 1;
-					double dt = duration / slots;
+					var (holds, slots) = interpolate
+						? FrameTimebase.PairSlots(intervals, opt.InterpFactor, dedup?.GridStep ?? 1, hold)
+						: (0, 1);
+					double dt = duration / (holds + slots);
+					for (int i = 0; i < holds; i++) Emit(a, dt, false);
 					Emit(a, dt, false, pairedUpscale ? b : null);
 					if (slots == 1) return;
 					bool cut = opt.SceneCutEnabled && StreamCut(a, b, opt.SceneCut / 100.0, history);
 					if (cut) cutPairs++;
 					// Exact duplicates require no optical flow, but still own every output timestamp.
-					if (cut || slots > MaxNkPerPair || a.SamePixels(b))
+					if (cut || a.SamePixels(b))
 					{
 						for (int i = 1; i < slots; i++) Emit(a, dt, false);
 						return;
@@ -1063,7 +1067,7 @@ public static partial class VideoService
 				throw new InvalidOperationException("视频帧太少,无法处理");
 			}
 			long timestamp5 = Stopwatch.GetTimestamp();
-			enc.PreserveFrameCount = !opt.Interpolate;
+			enc.PreserveFrameCount = true;
 			JobMetrics.Stage("合并音轨与封装");
 			JobHost.PushUnit(-1, -1);
 			progress?.Report((99, "合并音轨与封装"));
@@ -1086,7 +1090,7 @@ public static partial class VideoService
 				LogPhase("补帧", msInterp, emitted);
 				(long same, long ran) tuple7 = RifeService.StatsSnapshot();
 				long num41 = tuple7.ran + tuple7.same;
-				AppDebug.LogD($"RIFE 统计: 共 {num41} 次请求 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关:未查切点,所有帧对照常插帧"));
+				AppDebug.LogD($"RIFE 统计: 共 {num41} 次请求 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关，静止画面与时间戳停顿保留"));
 				AppDebug.Log($"补帧完成:新增 {interpMadeAll} 帧" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
 			}
 			if (opt.Upscale)
@@ -1110,8 +1114,8 @@ public static partial class VideoService
 			if (dedup != null && dedup.Seen > 0)
 			{
 				long num42 = dedup.Seen - dedup.Kept;
-				double value6 = (double)dedup.Kept / Math.Max(0.001, srcDur);
-				AppDebug.Log($"去除重复帧完成: 一共 {dedup.Seen} 帧 · 共去除 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%),内容帧率 {srcFps:0.##}→{value6:0.##} fps" : "") + " · 实走 " + dedup.ActualText);
+				double value6 = dedup.Kept / Math.Max(0.001, emittedDur);
+				AppDebug.Log($"去除重复帧完成: 一共 {dedup.Seen} 帧 · 共去除 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%)，源 {srcFps:0.###} fps，平均保留 {value6:0.###} fps（含首尾）" : "") + " · 实走 " + dedup.ActualText);
 			}
 			AppDebug.LogD($"流水线完成: 源帧 {totalSrc} · 输出帧 {outputFrames}" + ((tailHoldFrames > 0) ? $"(内容 {contentFrames} + 尾保持补 {tailHoldFrames})" : ""));
 			if (enc.SkippedFrames > 0)
@@ -1310,7 +1314,7 @@ public static partial class VideoService
 		}
 	}
 
-	public static async Task<(double dur, double fps)> ProbeMediaAsync(string input)
+	public static async Task<(double dur, double fps)> ProbeMediaAsync(string input, long trackDurationUs = 0)
 	{
 		try
 		{
@@ -1322,13 +1326,16 @@ public static partial class VideoService
 					mediaMetadataRetriever.SetDataSource(input);
 					double result;
 					double num = (double.TryParse(mediaMetadataRetriever.ExtractMetadata(MetadataKey.Duration), out result) ? (result / 1000.0) : 0.0);
+					// Capture rate can differ from playback rate. Audio priming also extends
+					// the container, so use the video track length for source cadence.
+					if (trackDurationUs > 0) num = trackDurationUs / 1000000.0;
 					double num2 = 0.0;
 					string text = mediaMetadataRetriever.ExtractMetadata(MetadataKey.CaptureFramerate);
 					if (text != null && double.TryParse(text, out var result2) && result2 > 0.0)
 					{
 						num2 = result2;
 					}
-					if (num2 <= 0.0 && num > 0.0 && OperatingSystem.IsAndroidVersionAtLeast(28))
+					if (num > 0.0 && OperatingSystem.IsAndroidVersionAtLeast(28))
 					{
 						string text2 = mediaMetadataRetriever.ExtractMetadata(MetadataKey.VideoFrameCount);
 						if (text2 != null && int.TryParse(text2, out var result3) && result3 > 0)
