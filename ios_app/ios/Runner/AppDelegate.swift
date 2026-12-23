@@ -12,7 +12,7 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AlhChannel")
+    guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AlhChannel") else { return }
     AlhChannel.register(messenger: registrar.messenger())
   }
 }
