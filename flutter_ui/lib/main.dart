@@ -49,7 +49,6 @@ class _StudioState extends State<Studio>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final nav = GlobalKey<NavigatorState>();
   final messenger = GlobalKey<ScaffoldMessengerState>();
-  final pages = PageController();
   late final AnimationController skipFade;
   late final arrival = skipFade
       .drive(CurveTween(curve: Curves.easeOutCubic))
@@ -85,7 +84,7 @@ class _StudioState extends State<Studio>
     skipFade = AnimationController(
       vsync: this,
       value: 1,
-      duration: const Duration(milliseconds: 320),
+      duration: const Duration(milliseconds: 205),
     );
     WidgetsBinding.instance.addObserver(this);
     init();
@@ -97,7 +96,6 @@ class _StudioState extends State<Studio>
     timer?.cancel();
     save?.cancel();
     skipFade.dispose();
-    pages.dispose();
     super.dispose();
   }
 
@@ -110,6 +108,7 @@ class _StudioState extends State<Studio>
     } else {
       if (running) poll();
       if (tab == 3) readBackground();
+      if (info['showChanges'] == true) _queueStartupCheck();
     }
   }
 
@@ -123,13 +122,10 @@ class _StudioState extends State<Studio>
         prefs = info['prefs'];
         acceptStatus(MapData.from(info['status']));
         x = readOptions(info['extra']);
-        if (running && !pages.hasClients) tab = job['page'];
+        if (running && job['page'] is int)
+          tab = (job['page'] as int).clamp(0, 2);
       });
       _queueStartupCheck();
-      if (tab != 0 && !pages.hasClients)
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && pages.hasClients) pages.jumpToPage(tab);
-        });
       if (running) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) poll();
@@ -146,11 +142,33 @@ class _StudioState extends State<Studio>
 
   bool _checking = false, _manualRequested = false;
 
+  AppRelease? available;
+  bool _showingChanges = false;
   void _queueStartupCheck() {
-    if (agreement || x['muteUpdates'] == true || running) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_checkUpdates());
+    if (agreement || running || _showingChanges) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted || paused || agreement || running || _showingChanges) return;
+      if (info['showChanges'] == true && nav.currentState != null) {
+        _showingChanges = true;
+        try {
+          await nav.currentState!.push(
+            DialogRoute<void>(
+              context: nav.currentState!.context,
+              builder: (_) => ChangesDialog(version: info['version']),
+            ),
+          );
+          if (!mounted) return;
+          info['showChanges'] = false;
+          await api.call('changesSeen');
+        } catch (e) {
+          if (mounted) toast(e);
+        } finally {
+          _showingChanges = false;
+        }
+      }
+      if (mounted && x['muteUpdates'] != true) unawaited(_checkUpdates());
     });
+    WidgetsBinding.instance.ensureVisualUpdate();
   }
 
   Future<void> _checkUpdates({bool manual = false}) async {
@@ -182,6 +200,7 @@ class _StudioState extends State<Studio>
     if (!mounted) return;
     final requested = _manualRequested;
     setState(() {
+      if (release != null) available = newer ? release : null;
       _checking = false;
       _manualRequested = false;
     });
@@ -198,6 +217,13 @@ class _StudioState extends State<Studio>
       toast('当前已是最新版本 $current');
       return;
     }
+    await _showUpdate(release);
+  }
+
+  Future<void> _showUpdate(AppRelease? release) async {
+    final navigator = nav.currentState;
+    if (navigator == null || navigator.canPop()) return;
+    final current = info['version'] as String;
     final url = await navigator.push(
       DialogRoute<String>(
         context: navigator.context,
@@ -451,34 +477,37 @@ class _StudioState extends State<Studio>
   });
 
   void go(int i) {
-    if (!pages.hasClients) return;
-    if (MediaQuery.disableAnimationsOf(nav.currentContext!)) {
-      pages.jumpToPage(i);
-      return;
-    }
-    if (((pages.page ?? tab.toDouble()) - i).abs() > 1.01) {
-      // Do not construct and paint every intermediate page on a long jump.
-      pages.jumpToPage(i);
+    if (i == tab || i < 0 || i >= titles.length) return;
+    // Selection is committed on release, even if the OS suppresses animation frames.
+    setState(() => tab = i);
+    if (x['animations'] == false ||
+        MediaQuery.maybeDisableAnimationsOf(nav.currentContext!) == true) {
+      skipFade.value = 1;
+    } else {
       skipFade.forward(from: 0);
-      return;
     }
-    pages.animateToPage(
-      i,
-      duration: const Duration(milliseconds: 365),
-      curve: settleCurve,
-    );
+    if (i == 3) {
+      unawaited(readCache());
+      unawaited(readBackground());
+    }
   }
 
   Future<void> pick(int i) => guard(() async {
     if (processing(i)) return;
     final list = await api.native('pick', i == 0);
     if (list == null || !mounted) return;
-    setState(() {
-      for (final item in list) {
-        final f = MapData.from(item);
-        if (!files[i].any((e) => e['uri'] == f['uri'])) files[i].add(f);
+    final seen = {for (final f in files[i]) f['uri']};
+    final added = <MapData>[];
+    for (final item in list) {
+      if (item is! Map || item['uri'] is! String || !seen.add(item['uri']))
+        continue;
+      added.add(MapData.from(item));
+      if (added.length % 64 == 0) {
+        await Future<void>.delayed(Duration.zero);
+        if (!mounted) return;
       }
-    });
+    }
+    if (added.isNotEmpty) setState(() => files[i].addAll(added));
   });
   Future<void> start(int i) => guard(() async {
     if (files[i].isEmpty || running) return;
@@ -533,6 +562,7 @@ class _StudioState extends State<Studio>
         } else {
           toast(job['message'] ?? '处理结束');
         }
+        if (mounted && info['showChanges'] == true) _queueStartupCheck();
       }
     } catch (e) {
       toast(e);
@@ -665,34 +695,9 @@ class _StudioState extends State<Studio>
             // Tabs change via the dock. Keep the page free for list and slider gestures.
             FadeTransition(
               opacity: arrival,
-              child: PageView.builder(
-                physics: const NeverScrollableScrollPhysics(),
-                controller: pages,
-                itemCount: 4,
-                onPageChanged: (v) {
-                  setState(() => tab = v);
-                  if (v == 3) {
-                    readCache();
-                    readBackground();
-                  }
-                },
-                itemBuilder: (ctx, i) => Column(
-                  children: [
-                    if (running && i < 3 && !processing(i))
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        child: otherTaskNotice(i),
-                      ),
-                    Expanded(
-                      child: ListView(
-                        key: PageStorageKey('page-$i'),
-                        primary: false,
-                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 102),
-                        children: [if (i < 3) ...task(i) else ...settings()],
-                      ),
-                    ),
-                  ],
-                ),
+              child: KeyedSubtree(
+                key: const ValueKey('active-page'),
+                child: _activePage(tab),
               ),
             ),
             // Fade only the last few pixels of the scrolling page. The gesture
@@ -740,6 +745,25 @@ class _StudioState extends State<Studio>
       ),
     ],
   );
+  Widget _activePage(int i) => Column(
+    key: ValueKey(i),
+    children: [
+      if (running && i < 3 && !processing(i))
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16),
+          child: otherTaskNotice(i),
+        ),
+      Expanded(
+        child: ListView(
+          key: PageStorageKey('page-$i'),
+          primary: false,
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 102),
+          children: [if (i < 3) ...task(i) else ...settings()],
+        ),
+      ),
+    ],
+  );
+
   Widget terms(bool first) => ListView(
     padding: const EdgeInsets.all(20),
     children: [
@@ -1342,10 +1366,13 @@ class _StudioState extends State<Studio>
           ),
           Panel(
             title: '关于 ALH Pro',
-            trailing: VersionBadge(info['version'] ?? '1.0.0'),
+            trailing: VersionBadge(info['version'] ?? '1.0.1'),
             children: [
               UpdateControls(
-                check: () => _checkUpdates(manual: true),
+                hasUpdate: available != null,
+                check: () => available == null
+                    ? _checkUpdates(manual: true)
+                    : _showUpdate(available),
                 muted: x['muteUpdates'] == true,
                 onMute: (value) => change('muteUpdates', value),
                 checking: _checking && _manualRequested,

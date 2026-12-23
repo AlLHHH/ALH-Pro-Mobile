@@ -676,6 +676,8 @@ public static class MediaFrameIO
 		private MediaExtractor? _audioEx;
 
 		private int _audioSrcTrack = -1;
+		private bool _convertAudio;
+		private long _audioOriginUs;
 
 		private int _audioTrackIndex = -1;
 
@@ -1082,87 +1084,48 @@ public static class MediaFrameIO
 			}
 			if (!string.IsNullOrEmpty(audioSource))
 			{
-				try
+				_audioEx = new MediaExtractor();
+				_audioEx.SetDataSource(audioSource);
+				int video = -1;
+				for (int j = 0; j < _audioEx.TrackCount; j++)
 				{
-					_audioEx = new MediaExtractor();
-					_audioEx.SetDataSource(audioSource);
-					for (int j = 0; j < _audioEx.TrackCount; j++)
-					{
-						MediaFormat trackFormat = _audioEx.GetTrackFormat(j);
-						string text4 = null;
-						try
-						{
-							text4 = trackFormat.GetString("mime");
-						}
-						catch
-						{
-						}
-						if (text4 == null || !text4.StartsWith("audio/"))
-						{
-							continue;
-						}
+					using var format = _audioEx.GetTrackFormat(j);
+					string mime = format.GetString("mime") ?? "";
+					if (video < 0 && mime.StartsWith("video/")) video = j;
+					if (!mime.StartsWith("audio/")) continue;
+					if (_audioSrcTrack < 0 || (format.ContainsKey("is-default") && format.GetInteger("is-default") == 1))
 						_audioSrcTrack = j;
-						int num7 = 0;
-						int num8 = 0;
-						try
-						{
-							num7 = trackFormat.GetInteger("sample-rate");
-						}
-						catch
-						{
-						}
-						try
-						{
-							num8 = trackFormat.GetInteger("channel-count");
-						}
-						catch
-						{
-						}
-						MediaFormat mediaFormat2 = MediaFormat.CreateAudioFormat(text4, num7, num8);
-						int value3 = 0;
-						try
-						{
-							ByteBuffer byteBuffer = trackFormat.GetByteBuffer("csd-0");
-							if (byteBuffer != null)
-							{
-								byteBuffer.Rewind();
-								int num9 = byteBuffer.Remaining();
-								byte[] array2 = new byte[num9];
-								byteBuffer.Get(array2, 0, num9);
-								mediaFormat2.SetByteBuffer("csd-0", ByteBuffer.Wrap(array2));
-								value3 = num9;
-							}
-						}
-						catch (Exception ex6)
-						{
-							AppDebug.Log("读 csd-0 失败: " + ex6.Message);
-						}
-						_audioTrackIndex = _muxer.AddTrack(mediaFormat2);
-						AudioNote = $"直通 {text4} {num7}Hz {num8}声道 csd-0={value3}字节";
-						AppDebug.LogD($"音频轨已加入(直通): {text4} {num7}Hz {num8}声道 csd-0={value3}字节");
-						break;
-					}
-					if (_audioTrackIndex < 0)
-					{
-						AudioNote = "源文件没有音频轨(无声)";
-						AppDebug.Log("源文件不含音频轨,输出视频将不含音频");
-						ReleaseExtractor(_audioEx);
-						_audioEx = null;
-					}
 				}
-				catch (Exception ex7)
+				if (_audioSrcTrack < 0)
 				{
-					AudioNote = $"源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]})";
-					AppDebug.Log($"⚠ 源音频无法直通进 MP4({ex7.GetType().Name}: {ex7.Message.Split('\n')[0]}),成片将不含音频");
+					// Some extractors silently omit an unsupported stream. Never
+					// publish a silent copy when the system can still see audio.
+					bool hasAudio = false;
 					try
 					{
-						ReleaseExtractor(_audioEx);
+						using var metadata = new MediaMetadataRetriever();
+						metadata.SetDataSource(audioSource);
+						hasAudio = metadata.ExtractMetadata(MetadataKey.HasAudio) == "yes";
 					}
-					catch
-					{
-					}
+					catch (Exception ex) { AppDebug.LogD($"音轨复核不可用：{ex.GetType().Name}"); }
+					if (hasAudio) throw new IOException("系统无法读取原片音轨，请将音频转为 AAC 后重试。");
+					AudioNote = "源文件没有音频轨(无声)";
+					ReleaseExtractor(_audioEx);
 					_audioEx = null;
-					_audioTrackIndex = -1;
+				}
+				else
+				{
+					if (video >= 0)
+					{
+						_audioEx.SelectTrack(video);
+						_audioOriginUs = Math.Max(0, _audioEx.SampleTime);
+						_audioEx.UnselectTrack(video);
+					}
+					using var audio = _audioEx.GetTrackFormat(_audioSrcTrack);
+					_audioTrackIndex = AudioExport.AddTrack(_muxer, audio, out _convertAudio, out string note);
+					if (_audioTrackIndex < 0) throw new IOException("无法添加音轨");
+					AudioNote = note;
+					AppDebug.Log("音频：" + note);
 				}
 			}
 			ct.ThrowIfCancellationRequested();
@@ -1586,9 +1549,19 @@ public static class MediaFrameIO
 			ct.ThrowIfCancellationRequested();
 			if (_audioEx != null && _audioTrackIndex >= 0)
 			{
-				int num3 = WriteAudioSamples(_muxer, _audioTrackIndex, _audioEx, _audioSrcTrack, presentationUs, ct);
-				AudioNote = ((num3 > 0) ? $"{AudioNote} · {num3} 个样本" : (AudioNote + " · ⚠ 一个样本都没读到(无声)"));
-				AppDebug.LogD($"音频直通:写入 {num3} 个样本(截到画面长度 {(double)presentationUs / 1000000.0:0.###} 秒)");
+				try
+				{
+					JobMetrics.Stage(_convertAudio ? "音频转 AAC" : "合并音频");
+					int samples = _convertAudio
+						? AudioExport.Convert(_muxer, _audioTrackIndex, _audioEx, _audioSrcTrack, _audioOriginUs, presentationUs, ct)
+						: WriteAudioSamples(_muxer, _audioTrackIndex, _audioEx, _audioSrcTrack, _audioOriginUs, presentationUs, ct);
+					if (samples == 0) throw new IOException("没有读到有效的音频样本");
+					AudioNote += $" · {samples} 个样本";
+				}
+				catch (Exception error) when (error is not OperationCanceledException)
+				{
+					throw new IOException("无法保留原片声音，请先将音频转为 AAC 再试。" + error.Message, error);
+				}
 			}
 			try
 			{
@@ -2372,7 +2345,7 @@ public static class MediaFrameIO
 		}
 	}
 
-	private static int WriteAudioSamples(MediaMuxer muxer, int audioTrackIndex, MediaExtractor ex, int srcTrack, long maxPtsUs, CancellationToken ct)
+	private static int WriteAudioSamples(MediaMuxer muxer, int audioTrackIndex, MediaExtractor ex, int srcTrack, long originUs, long maxPtsUs, CancellationToken ct)
 	{
 		int num = 0;
 		int num2 = 0;
@@ -2380,22 +2353,18 @@ public static class MediaFrameIO
 		long num3 = -1L;
 		long num4 = -1L;
 		long num5 = -1L;
-		MediaCodec.BufferInfo bufferInfo = new MediaCodec.BufferInfo();
+		using var bufferInfo = new MediaCodec.BufferInfo();
 		using ByteBuffer byteBuffer = ByteBuffer.AllocateDirect(262144);
 		ex.SelectTrack(srcTrack);
-		while (true)
+		do
 		{
 			ct.ThrowIfCancellationRequested();
-			if (!ex.Advance())
-			{
-				break;
-			}
-			long num6 = ex.SampleTime;
-			if (num6 < 0)
-			{
-				break;
-			}
-			if (num6 > maxPtsUs)
+			// AAC priming samples may precede video time zero. Only the track
+			// index signals end of input, a negative PTS is not necessarily EOS.
+			if (ex.SampleTrackIndex < 0) break;
+			long num6 = ex.SampleTime - originUs;
+			if (num6 < 0) continue;
+			if (num6 >= maxPtsUs)
 			{
 				if (num3 < 0)
 				{
@@ -2403,6 +2372,7 @@ public static class MediaFrameIO
 				}
 				break;
 			}
+			byteBuffer.Clear();
 			int num7 = ex.ReadSampleData(byteBuffer, 0);
 			if (num7 < 0)
 			{
@@ -2426,7 +2396,7 @@ public static class MediaFrameIO
 			}
 			num5 = num6;
 			num++;
-		}
+		} while (ex.Advance());
 		if (num > 0)
 		{
 			if (maxPtsUs - num5 > 80000)
@@ -2441,7 +2411,7 @@ public static class MediaFrameIO
 		}
 		else
 		{
-			AppDebug.Log($"⚠ 音频直通:未读取到任何样本(源轨 {srcTrack})→ 成片将不含音频");
+			AppDebug.Log($"音频直通未读取到样本（源轨 {srcTrack}）");
 		}
 		return num;
 	}

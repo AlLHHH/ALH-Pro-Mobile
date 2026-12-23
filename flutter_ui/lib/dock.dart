@@ -136,7 +136,8 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   }
 
   void _down(PointerDownEvent e) {
-    if (pointer != null || e.buttons != 1) return;
+    if (pointer != null || (e.buttons != 0 && e.buttons & 1 == 0)) return;
+    if (!step.isFinite || step <= 0) return;
     pointer = e.pointer;
     origin = e.localPosition;
     dragging = false;
@@ -154,13 +155,14 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
 
   void _drag(PointerMoveEvent e) {
     if (e.pointer != pointer) return;
+    if (step <= 0 || !step.isFinite) return;
     final delta = e.localPosition - origin;
     if (!dragging) {
       if (delta.dy.abs() > 11 && delta.dy.abs() > delta.dx.abs()) {
         _end(cancel: true);
         return;
       }
-      if (delta.dx.abs() < 4) return;
+      if (delta.dx.abs() < 6 || delta.dx.abs() < delta.dy.abs()) return;
       dragging = true;
     }
     final raw = (origin.dx - inset) / step - .5;
@@ -223,6 +225,8 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
         child: LayoutBuilder(
           builder: (ctx, box) {
             final width = box.maxWidth;
+            if (!width.isFinite || width <= 2 * inset + titles.length * 2)
+              return const SizedBox.shrink();
             step = (width - 2 * inset) / titles.length;
             Widget row(Widget Function(int) tab) => Padding(
               padding: const EdgeInsets.symmetric(horizontal: inset),
@@ -309,12 +313,9 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                                   ),
                                 ),
                                 DockLens(
-                                  enabled: glass,
                                   bounds: rect,
-                                  tint: tint,
                                   depth: depth,
                                   bend: bend,
-                                  width: width,
                                   child: iconsLayer!,
                                 ),
                               ],
@@ -329,7 +330,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                           (i) => _TabGlyph(
                             index: i,
                             position: position,
-                            label: true,
+                            selected: widget.selected == i,
                             child: Text(titles[i], maxLines: 1),
                           ),
                         ),
@@ -363,49 +364,63 @@ class _TabGlyph extends StatelessWidget {
     required this.index,
     required this.position,
     required this.child,
-    this.label = false,
+    this.selected,
   });
   final int index;
   final Animation<double> position;
-  final bool label;
+  final bool? selected;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
     final c = Theme.of(context).colorScheme;
-    return AnimatedBuilder(
-      animation: position,
-      child: child,
-      builder: (ctx, glyph) {
-        final focus = (1 - (index - position.value).abs()).clamp(0.0, 1.0);
-        final color = Color.lerp(c.onSurfaceVariant, c.primary, focus)!;
-        if (!label)
-          return Center(
-            child: Transform.translate(
-              offset: const Offset(0, -9),
-              child: IconTheme(
-                data: IconThemeData(color: color),
-                child: glyph!,
+    if (selected != null) {
+      return Padding(
+        padding: const EdgeInsets.only(top: 28),
+        child: Center(
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: DefaultTextStyle(
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: selected! ? c.primary : c.onSurfaceVariant,
               ),
+              child: child,
             ),
-          );
-        return Padding(
-          padding: const EdgeInsets.only(top: 28, bottom: 0),
-          child: Center(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: DefaultTextStyle(
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: color,
+          ),
+        ),
+      );
+    }
+    return Center(
+      child: Transform.translate(
+        offset: const Offset(0, -9),
+        child: AnimatedBuilder(
+          animation: position,
+          child: child,
+          builder: (ctx, glyph) {
+            final lens = DockLens.of(ctx);
+            final offset = (position.value - index).clamp(-1.0, 1.0);
+            final focus = 1.0 - offset.abs();
+            final amount = (lens?.depth ?? 0) * focus * focus;
+            final bend = (lens?.bend ?? 0) * focus;
+            return Transform(
+              alignment: Alignment.center,
+              transform: Matrix4.identity()
+                ..setEntry(0, 0, 1 + amount * .10 + bend.abs() * .06)
+                ..setEntry(1, 1, 1 + amount * .075)
+                ..setEntry(0, 1, -.045 * bend)
+                ..setEntry(0, 3, offset * amount * 5 - bend * .8),
+              child: IconTheme(
+                data: IconThemeData(
+                  color: Color.lerp(c.onSurfaceVariant, c.primary, focus),
                 ),
                 child: glyph!,
               ),
-            ),
-          ),
-        );
-      },
+            );
+          },
+        ),
+      ),
     );
   }
 }

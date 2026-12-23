@@ -115,7 +115,10 @@ void main() {
         await tester.tap(find.text('选择图片'));
         await tester.pumpAndSettle();
         expect(find.text('测试'), findsOneWidget);
-        await tester.drag(find.byType(PageView), Offset(-width * .83, 0));
+        await tester.drag(
+          find.byKey(const ValueKey('active-page')),
+          Offset(-width * .83, 0),
+        );
         await tester.pumpAndSettle();
         expect(find.text('测试'), findsOneWidget);
         await tester.tap(find.text('视频补帧').last);

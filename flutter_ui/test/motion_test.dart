@@ -130,13 +130,20 @@ void main() {
             t.getTopLeft(find.text('选择图片')).dy < initial,
         isTrue,
       );
-      await t.drag(find.byType(PageView), const Offset(-312, 0));
+      await t.drag(
+        find.byKey(const ValueKey('active-page')),
+        const Offset(-312, 0),
+      );
       await t.pumpAndSettle();
       expect(t.widget<Dock>(find.byType(Dock)).selected, 0);
       await t.drag(label('图片放大'), const Offset(83, 0));
       await t.pumpAndSettle();
       expect(t.widget<Dock>(find.byType(Dock)).selected, 1);
-      await t.fling(find.byType(PageView), const Offset(340, 0), 1400);
+      await t.fling(
+        find.byKey(const ValueKey('active-page')),
+        const Offset(340, 0),
+        1400,
+      );
       await t.pumpAndSettle();
       expect(t.widget<Dock>(find.byType(Dock)).selected, 1);
     },
@@ -166,7 +173,8 @@ void main() {
       expect(log.animate, isFalse);
       await t.tap(label('视频补帧'));
       await t.pump();
-      expect(t.widget<PageView>(find.byType(PageView)).controller!.page, 1.0);
+      expect(t.widget<Dock>(find.byType(Dock)).selected, 1);
+      expect(find.byKey(const PageStorageKey('page-1')), findsOneWidget);
       await t.pumpAndSettle();
       expect(find.byKey(const ValueKey('run-log-1')), findsNothing);
     },

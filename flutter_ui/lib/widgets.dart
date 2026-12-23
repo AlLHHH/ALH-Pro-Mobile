@@ -477,6 +477,10 @@ class ImportPanel extends StatelessWidget {
           constraints: const BoxConstraints(maxHeight: 215),
           child: ListView.builder(
             key: PageStorageKey('imports-$kind'),
+            itemExtent: MediaQuery.textScalerOf(context).scale(14) > 18
+                ? null
+                : 68,
+            cacheExtent: 72,
             padding: EdgeInsets.zero,
             shrinkWrap: true,
             primary: false,
@@ -497,6 +501,7 @@ class ImportPanel extends StatelessWidget {
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
                         Text(
@@ -545,6 +550,9 @@ class _Thumbnail extends StatefulWidget {
 class _ThumbnailState extends State<_Thumbnail> {
   late final Future<Uint8List?> data = load();
   Future<Uint8List?> load() async {
+    // Avoid starting decoder work for rows flung off screen in the same frame.
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return null;
     final value = await widget.engine.native('thumbnail', {
       'uri': widget.uri,
       'photo': widget.photo,

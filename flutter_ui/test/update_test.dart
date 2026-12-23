@@ -23,7 +23,7 @@ AppRelease stable(String tag) => AppRelease.parse({
 })!;
 
 class UpdateDevice extends Device {
-  bool first = false, muted = false, saveFailed = false;
+  bool first = false, muted = false, saveFailed = false, showChanges = false;
   List<List<Object>> terms = [];
   String? opened;
   int requests = 0;
@@ -45,9 +45,14 @@ class UpdateDevice extends Device {
         'version': '1.0.0',
         'extra': jsonEncode({'muteUpdates': muted}),
         'agreement': first,
+        'showChanges': showChanges,
         'terms': terms,
         'qqGroup': '767832870',
       };
+    }
+    if (action == 'changesSeen') {
+      showChanges = false;
+      return true;
     }
     if (action == 'accept') {
       if (saveFailed) return false;
@@ -89,6 +94,45 @@ Future<void> tap(WidgetTester t, String label) async {
 }
 
 void main() {
+  testWidgets(
+    'local release notes only appear after consent and once, even offline',
+    (t) async {
+      final d = UpdateDevice()
+        ..first = true
+        ..muted = true
+        ..showChanges = true;
+      await launch(t, d);
+      expect(find.byType(ChangesDialog), findsNothing);
+      await tap(t, '我已阅读并同意');
+      expect(find.byType(ChangesDialog), findsOneWidget);
+      expect(d.showChanges, isTrue);
+      await tap(t, '知道了');
+      expect(d.showChanges, isFalse);
+      expect(d.requests, 0);
+      await t.pumpWidget(const SizedBox.shrink());
+      await launch(t, d);
+      expect(find.byType(ChangesDialog), findsNothing);
+      expect(d.requests, 0);
+    },
+  );
+
+  testWidgets(
+    'available badge reopens cached release without another request',
+    (t) async {
+      final d = UpdateDevice();
+      await launch(t, d);
+      expect(find.text('发现新版本 1.1.0'), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      await tap(t, '设置');
+      await tap(t, '有新版本');
+      expect(find.text('发现新版本 1.1.0'), findsOneWidget);
+      expect(d.requests, 1);
+      await tap(t, 'GitHub 直连');
+      expect(d.opened, d.release!.apk);
+    },
+  );
+
   testWidgets('log actions go directly to the system without extra dialogs', (
     t,
   ) async {

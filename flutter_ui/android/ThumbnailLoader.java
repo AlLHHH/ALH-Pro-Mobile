@@ -16,16 +16,22 @@ import io.flutter.plugin.common.MethodChannel;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.util.Map;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ExecutorService;
 
 // Never decode a full-size image in Flutter's UI isolate or hold up the job bridge.
 final class ThumbnailLoader {
     private static final int EDGE = 160;
-    private static final ExecutorService queue = Executors.newFixedThreadPool(2);
+    private static final ExecutorService queue = new ThreadPoolExecutor(1, 1, 10, TimeUnit.SECONDS,
+        new ArrayBlockingQueue<Runnable>(24));
     private static final LruCache<String,byte[]> cache = new LruCache<String,byte[]>(2 << 20) {
         @Override protected int sizeOf(String k, byte[] value) { return value.length; }
     };
+
+    static void trim() { cache.evictAll(); }
 
     static void load(Activity activity, Map<?, ?> args, MethodChannel.Result reply) {
         String key = String.valueOf(args.get("uri"));
@@ -33,41 +39,49 @@ final class ThumbnailLoader {
         if (!ContentResolver.SCHEME_CONTENT.equals(uri.getScheme())) { reply.success(null); return; }
         boolean photo = Boolean.TRUE.equals(args.get("photo"));
         Context context = activity.getApplicationContext();
-        queue.execute(new Runnable() { public void run() {
-            if (activity.isDestroyed()) return;
-            byte[] bytes = cache.get(key);
-            if (bytes == null) {
-                Bitmap image = null;
-                try {
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        try { image = context.getContentResolver().loadThumbnail(uri, new Size(EDGE,EDGE), null); }
-                        catch (Exception unavailable) { /* Other document providers may not supply previews. */ }
-                    }
-                    if (image == null) image = photo ? decode(context.getContentResolver(),uri) : frame(context,uri);
-                    if (image != null) {
-                        int width = image.getWidth(), height = image.getHeight();
-                        double factor = (double)EDGE / Math.max(width,height);
-                        if (factor < 1) {
-                            Bitmap scaled = Bitmap.createScaledBitmap(image,Math.max(1,(int)Math.round(width*factor)),
-                                Math.max(1,(int)Math.round(height*factor)),true);
-                            if (image != scaled) image.recycle();
-                            image = scaled;
+        byte[] cached = cache.get(key);
+        if (cached != null) { reply.success(cached); return; }
+        try {
+            queue.execute(new Runnable() { public void run() {
+                try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); }
+                catch (RuntimeException ignored) {}
+                if (activity.isDestroyed()) return;
+                byte[] bytes = cache.get(key);
+                if (bytes == null) {
+                    Bitmap image = null;
+                    try {
+                        if (Build.VERSION.SDK_INT >= 29) {
+                            try { image = context.getContentResolver().loadThumbnail(uri, new Size(EDGE,EDGE), null); }
+                            catch (Exception unavailable) { /* Other document providers may not supply previews. */ }
                         }
-                        ByteArrayOutputStream out = new ByteArrayOutputStream();
-                        if (image.compress(Bitmap.CompressFormat.PNG,100,out)) {
-                            bytes = out.toByteArray();
-                            cache.put(key,bytes);
+                        if (image == null) image = photo ? decode(context.getContentResolver(),uri) : frame(context,uri);
+                        if (image != null) {
+                            int width = image.getWidth(), height = image.getHeight();
+                            double factor = (double)EDGE / Math.max(width,height);
+                            if (factor < 1) {
+                                Bitmap scaled = Bitmap.createScaledBitmap(image,Math.max(1,(int)Math.round(width*factor)),
+                                    Math.max(1,(int)Math.round(height*factor)),true);
+                                if (image != scaled) image.recycle();
+                                image = scaled;
+                            }
+                            ByteArrayOutputStream out = new ByteArrayOutputStream();
+                            if (image.compress(photo && image.hasAlpha() ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,85,out)) {
+                                bytes = out.toByteArray();
+                                cache.put(key,bytes);
+                            }
                         }
+                    } catch (Exception | OutOfMemoryError unavailable) {
+                        // A bad thumbnail must never prevent removing or processing the source.
+                    } finally {
+                        if (image != null) image.recycle();
                     }
-                } catch (Exception | OutOfMemoryError unavailable) {
-                    // A bad thumbnail must never prevent removing or processing the source.
-                } finally {
-                    if (image != null) image.recycle();
                 }
-            }
-            byte[] result = bytes;
-            activity.runOnUiThread(new Runnable() { public void run() { if (!activity.isDestroyed()) reply.success(result); }});
-        }});
+                byte[] result = bytes;
+                activity.runOnUiThread(new Runnable() { public void run() { if (!activity.isDestroyed()) reply.success(result); }});
+            }});
+        } catch (RejectedExecutionException busy) {
+            reply.success(null);
+        }
     }
 
     private static Bitmap frame(Context ctx, Uri uri) throws Exception {
@@ -78,7 +92,7 @@ final class ThumbnailLoader {
                 return reader.getScaledFrameAtTime(-1, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, EDGE,EDGE);
             long w = Long.parseLong(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH));
             long h = Long.parseLong(reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT));
-            return w*h <= 4096L*2160 ? reader.getFrameAtTime() : null;
+            return w > 0 && h > 0 && w <= 4096L*2160/h ? reader.getFrameAtTime() : null;
         } finally { reader.release(); }
     }
 
@@ -86,7 +100,7 @@ final class ThumbnailLoader {
         BitmapFactory.Options opts = new BitmapFactory.Options();
         opts.inJustDecodeBounds = true;
         try (InputStream in = resolver.openInputStream(uri)) { BitmapFactory.decodeStream(in,null,opts); }
-        if (opts.outHeight <= 0 || opts.outWidth <= 0) return null;
+        if (opts.outHeight <= 0 || opts.outWidth <= 0 || opts.outWidth > 100000 || opts.outHeight > 100000) return null;
         opts.inSampleSize = 1;
         while (Math.max(opts.outWidth,opts.outHeight)/opts.inSampleSize >= 2*EDGE) opts.inSampleSize *= 2;
         opts.inJustDecodeBounds = false;

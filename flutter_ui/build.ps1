@@ -60,7 +60,7 @@ try {
     Copy-Item "$base\$platform\app.so" "$lib\$platform\libapp.so" -Force
   }
   $emulator=$architectures -contains 'x64'
-  $rid=if($Arch -eq 'universal') { @() } else { @("-p:RuntimeIdentifiers=$target") }
+  $rid = @(if($Arch -ne 'universal') { "-p:RuntimeIdentifiers=$target" })
   dotnet publish ..\ALHProMobile\ALHProMobile.csproj -c Release -f net8.0-android -p:FlutterUI=true "-p:AndroidManifest=..\flutter_ui\build\host\AndroidManifest.xml" "-p:FlutterAbi=$($abi[$Arch])" @rid "-p:IncludeEmulatorAbi=$emulator" "-p:AndroidSdkDirectory=$env:ANDROID_HOME" "-p:JavaSdkDirectory=$env:JAVA_HOME" "-p:OutputPath=$base\out\$Arch/" "-p:IntermediateOutputPath=obj\Flutter\$Arch/" -m:1 --nologo -v:q
   if($LASTEXITCODE){throw 'Android build failed'}
   $apk=Get-ChildItem "$base\out\$Arch" -Filter '*-Signed.apk' -File -Recurse | Sort-Object LastWriteTime -Descending |Select-Object -First 1
@@ -73,7 +73,7 @@ try {
     }
     foreach($a in $architectures){
      $platform=$abi[$a]
-     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_lens.frag","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
+     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
       if(!$zip.GetEntry($entry)){throw "APK missing $entry"}
      }
     }

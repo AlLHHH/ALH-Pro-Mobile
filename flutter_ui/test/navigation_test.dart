@@ -70,6 +70,20 @@ void main() {
     expect(t.takeException(), isNull);
   }
 
+  testWidgets('rapid dock taps select the actual body on the very next frame', (
+    t,
+  ) async {
+    await start(t);
+    for (final i in [1, 2, 3, 1, 0, 3, 0, 2, 1]) {
+      await t.tap(find.text(['图片放大', '视频补帧', '视频超分', '设置'][i]).last);
+      await t.pump(const Duration(milliseconds: 8));
+      expect(find.byKey(PageStorageKey('page-$i')), findsOneWidget);
+      expect(t.takeException(), isNull);
+    }
+    await t.pumpAndSettle();
+    expect(find.text('选择视频'), findsOneWidget);
+  });
+
   testWidgets(
     'expanded enhancement, imported list and page offset never share storage',
     (t) async {

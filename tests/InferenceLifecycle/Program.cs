@@ -6,6 +6,27 @@ static void Check(bool ok, string message)
     if (!ok) throw new InvalidOperationException(message);
 }
 
+Check(AudioPolicy.CanCopy("audio/mp4a-latm", true, false), "AAC copy");
+Check(!AudioPolicy.CanCopy("audio/mp4a-latm", false, false) &&
+    !AudioPolicy.CanCopy("audio/mp4a-latm", true, true), "AAC requires codec config and raw access units");
+foreach (var mime in new[] { "audio/mpeg", "audio/opus", "audio/vorbis", "audio/flac" })
+    Check(!AudioPolicy.CanCopy(mime, true, false), "Only AAC can pass through: " + mime);
+Check(AudioPolicy.AacConfig(44100, 2).SequenceEqual(new byte[] { 0x12, 0x10 }), "AAC-LC 44.1k stereo");
+Check(AudioPolicy.AacConfig(48000, 1).SequenceEqual(new byte[] { 0x11, 0x88 }), "AAC-LC 48k mono");
+try { AudioPolicy.AacConfig(12345, 2); throw new Exception("unrepresentable rate accepted"); }
+catch (IOException) { }
+byte[] surround = new byte[24];
+Buffer.BlockCopy(new short[] {0,0,30000,0,0,0, 0,0,0,30000,0,0}, 0, surround, 0, 24);
+AudioPolicy.Downmix(surround, 2, 6, 2);
+Check(BitConverter.ToInt16(surround, 0) > 8000 &&
+    BitConverter.ToInt16(surround, 0) == BitConverter.ToInt16(surround, 2) &&
+    BitConverter.ToInt32(surround, 4) == 0, "Center voice preserved, LFE excluded");
+byte[] stereo = new byte[8];
+Buffer.BlockCopy(new short[] {30000,20000,-30000,-20000}, 0, stereo, 0, 8);
+AudioPolicy.Downmix(stereo, 2, 2, 1);
+Check(BitConverter.ToInt16(stereo,0) == 25000 && BitConverter.ToInt16(stereo,2) == -25000, "Mono target stride");
+Console.WriteLine("PASS audio routing, AAC-LC configuration and channel downmix");
+
 int root = InferenceThread.Invoke(() => Environment.CurrentManagedThreadId);
 Check(root != Environment.CurrentManagedThreadId, "Inference ran on the initiating thread");
 await Task.WhenAll(Enumerable.Range(0, 100).Select(i => Task.Run(() =>

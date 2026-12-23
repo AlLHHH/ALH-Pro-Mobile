@@ -37,6 +37,9 @@ public final class FlutterHome extends FlutterActivity {
     private static final String WEBSITE_URL = "https://alhpro.cn";
     private static final int PICK = 4701, PERMISSION = 4702, EXPORT = 4703, SAVE_PERMISSION = 4704, NOTIFY_PERMISSION = 4705;
     private static final ExecutorService work = Executors.newSingleThreadExecutor();
+    // Slow document providers must not hold up job status, cancellation or settings.
+    private static final ExecutorService documents = Executors.newSingleThreadExecutor();
+    private static final ExecutorService lifecycle = Executors.newSingleThreadExecutor();
     private MethodChannel.Result pending, savePending, notifyPending;
     private MethodChannel bridge;
     private boolean images, logSharing;
@@ -66,7 +69,11 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     private void reportVisibility(boolean value) {
-        getContentResolver().call(Uri.parse("content://com.alhhh.alhpro.engine"),"visible",Boolean.toString(value),null);
+        final ContentResolver resolver = getApplicationContext().getContentResolver();
+        lifecycle.execute(new Runnable() { public void run() {
+            try { resolver.call(ENGINE_URI, "visible", Boolean.toString(value), null); }
+            catch (RuntimeException unavailable) { Log.w("ALH", "Engine visibility unavailable"); }
+        }});
     }
     @Override protected void onResume() { super.onResume(); reportVisibility(true); startRefreshRate(); }
     @Override protected void onPause() { stopRefreshRate("pause"); reportVisibility(false); super.onPause(); }
@@ -698,29 +705,50 @@ public final class FlutterHome extends FlutterActivity {
             dispatch("writeLog",JSONObject.quote(String.valueOf(data.getData())),reply);
             return;
         }
-        Set<Uri> uris = new LinkedHashSet<>();
-        if (data.getClipData()!=null)
-            for(int i=0; i<data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
-        else if (data.getData()!=null) uris.add(data.getData());
         final String fallback = images ? "图片" : "视频";
-        work.execute(new Runnable(){ public void run(){
+        final ContentResolver resolver = getApplicationContext().getContentResolver();
+        final MethodChannel owner = bridge;
+        documents.execute(new Runnable(){ public void run(){
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND); }
+            catch (RuntimeException ignored) {}
             List<Map<String,Object>> items = new ArrayList<>();
-            for (Uri u : uris) {
-                if (u==null || !"content".equals(u.getScheme())) continue;
-                String name=fallback+" "+(items.size()+1);
-                long size=0;
-                try(Cursor c=getContentResolver().query(u,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)) {
-                    if(c!=null && c.moveToFirst()) {
-                        if(!c.isNull(0)) name=c.getString(0);
-                        if(!c.isNull(1)) size=c.getLong(1);
-                    }
-                } catch(Exception ignored) {}
-                Map<String,Object> m=new HashMap<>();
-                m.put("uri",u.toString()); m.put("name",name); m.put("size",size);
-                items.add(m);
+            try {
+                Set<Uri> uris = new LinkedHashSet<>();
+                ClipData clips = data.getClipData();
+                if (clips != null) {
+                    for(int i=0;i<clips.getItemCount();i++) uris.add(clips.getItemAt(i).getUri());
+                } else if (data.getData()!=null) uris.add(data.getData());
+                for (Uri u : uris) {
+                    if (isDestroyed()) return;
+                    if (u==null || !"content".equals(u.getScheme())) continue;
+                    String name=fallback+" "+(items.size()+1);
+                    long size=0;
+                    try(Cursor c=resolver.query(u,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)) {
+                        if(c!=null && c.moveToFirst()) {
+                            int n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                            int bytes = c.getColumnIndex(OpenableColumns.SIZE);
+                            if(n>=0 && !c.isNull(n)) name=c.getString(n);
+                            if(bytes>=0 && !c.isNull(bytes)) size=Math.max(0,c.getLong(bytes));
+                        }
+                    } catch(Exception ignored) {}
+                    Map<String,Object> m=new HashMap<>();
+                    m.put("uri",u.toString()); m.put("name",name); m.put("size",size);
+                    items.add(m);
+                }
+                runOnUiThread(new Runnable(){ public void run(){
+                    if (bridge==owner && !isDestroyed()) reply.success(items);
+                }});
+            } catch (RuntimeException | OutOfMemoryError badSelection) {
+                runOnUiThread(new Runnable(){ public void run(){
+                    if (bridge==owner && !isDestroyed()) reply.error("import","无法读取所选文件，请分批选择或换用本地文件",null);
+                }});
             }
-            runOnUiThread(new Runnable(){ public void run(){ if (bridge != null) reply.success(items); }});
         }});
+    }
+
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) ThumbnailLoader.trim();
     }
 
     @Override public void cleanUpFlutterEngine(FlutterEngine engine) {

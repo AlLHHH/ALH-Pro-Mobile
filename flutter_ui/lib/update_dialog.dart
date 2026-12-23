@@ -42,15 +42,16 @@ class UpdateControls extends StatelessWidget {
     required this.muted,
     required this.onMute,
     required this.checking,
+    this.hasUpdate = false,
   });
-  final bool muted, checking;
+  final bool muted, checking, hasUpdate;
   final VoidCallback check;
   final ValueChanged<bool> onMute;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final button = FilledButton.icon(
+    final baseButton = FilledButton.icon(
       onPressed: checking ? null : check,
       style: FilledButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 15),
@@ -68,9 +69,21 @@ class UpdateControls extends StatelessWidget {
                 color: colors.onPrimary,
               ),
             )
-          : const Icon(Icons.refresh_rounded, size: 19),
-      label: Text(checking ? '正在检查' : '检查更新'),
+          : Icon(
+              hasUpdate ? Icons.download_rounded : Icons.refresh_rounded,
+              size: 19,
+            ),
+      label: Text(
+        checking
+            ? '正在检查'
+            : hasUpdate
+            ? '有新版本'
+            : '检查更新',
+      ),
     );
+    final button = hasUpdate && !MediaQuery.disableAnimationsOf(context)
+        ? _UpdateGlow(child: baseButton)
+        : baseButton;
     final toggle = MergeSemantics(
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
@@ -215,4 +228,102 @@ class UpdateDialog extends StatelessWidget {
       ],
     );
   }
+}
+
+class _UpdateGlow extends StatefulWidget {
+  const _UpdateGlow({required this.child});
+  final Widget child;
+  @override
+  State<_UpdateGlow> createState() => _UpdateGlowState();
+}
+
+class _UpdateGlowState extends State<_UpdateGlow>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController light = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 2650),
+  )..repeat(count: 3);
+  @override
+  void dispose() {
+    light.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RepaintBoundary(
+    child: ClipRRect(
+      borderRadius: BorderRadius.circular(100),
+      child: CustomPaint(
+        foregroundPainter: _Sheen(
+          light,
+          Theme.of(context).colorScheme.onPrimary,
+        ),
+        child: widget.child,
+      ),
+    ),
+  );
+}
+
+class _Sheen extends CustomPainter {
+  _Sheen(this.progress, this.color) : super(repaint: progress);
+  final Animation<double> progress;
+  final Color color;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final x = size.width * (progress.value * 2.3 - .45);
+    if (x > size.width * 1.5) return;
+    final stripe = Rect.fromCenter(
+      center: Offset(x, size.height / 2),
+      width: size.width * .8,
+      height: size.height,
+    );
+    canvas.drawRect(
+      Offset.zero & size,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            color.withValues(alpha: 0),
+            color.withValues(alpha: .23),
+            color.withValues(alpha: 0),
+          ],
+          stops: const [.23, .5, .77],
+        ).createShader(stripe),
+    );
+  }
+
+  @override
+  bool shouldRepaint(_Sheen old) =>
+      color != old.color || progress != old.progress;
+}
+
+class ChangesDialog extends StatelessWidget {
+  const ChangesDialog({super.key, required this.version});
+  final String version;
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
+    title: Text('更新详情  $version'),
+    content: const Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('修复部分设备切换页面时卡住、底栏显示异常和闪退的问题。'),
+        SizedBox(height: 12),
+        Text('优化批量导入和缩略图加载，减少滑动卡顿。'),
+        SizedBox(height: 12),
+        Text('修复部分视频导出后没有声音的问题，兼容更多音频格式。'),
+        SizedBox(height: 12),
+        Text('发现新版本后，设置页会保留更新入口。'),
+      ],
+    ),
+    actions: [
+      FilledButton(
+        onPressed: () => Navigator.of(context).pop(),
+        child: const Text('知道了'),
+      ),
+    ],
+  );
 }

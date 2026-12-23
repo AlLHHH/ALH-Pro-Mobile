@@ -27,6 +27,7 @@ public sealed class FlutterEndpoint : ContentProvider
     private static long approvalId;
     private static string question = "", last = "";
     private static int page = -1;
+    private const string NotesKey = "flutter_release_notes_seen";
     private const string ExtraKey = "flutter_options_v1";
     private const string PendingKey = "flutter_next_task_v1";
     private static long logStart;
@@ -77,6 +78,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 ApplyPending();
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
+                    showChanges = Preferences.Default.Get(NotesKey,"") != Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     agreement = AppSettings.NeedsDisclaimer(),
                     qqGroup = Views.DisclaimerPage.OfficialGroup,
                     terms = Views.DisclaimerPage.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
@@ -84,6 +86,9 @@ public sealed class FlutterEndpoint : ContentProvider
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status()
                 };
                 }
+            case "changesSeen":
+                Preferences.Default.Set(NotesKey, Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString);
+                return true;
             case "accept":
                 lock (Gate)
                 {
