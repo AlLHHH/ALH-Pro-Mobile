@@ -68,7 +68,7 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
     default:
       // JSON engine methods (init/status/start/...): argument is a JSON
       // string, reply is a JSON string, mirroring Engine.call in Dart.
-      engine(call.method, argument: call.arguments as? String, result)
+      engine(call.method, argument: call.arguments as? String, result: result)
     }
   }
 
