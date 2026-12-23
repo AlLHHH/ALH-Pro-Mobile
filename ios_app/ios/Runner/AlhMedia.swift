@@ -717,7 +717,7 @@ final class AlhFrameKernel {
                     alh_interp_planes(ctx, py0.baseAddress, pu0.baseAddress, pv0.baseAddress,
                                       py1.baseAddress, pu1.baseAddress, pv1.baseAddress,
                                       Int32(phases.count), pt.baseAddress,
-                                      po.baseAddress, out.count)
+                                      po.baseAddress, po.count)
                   }
                 }
               }
