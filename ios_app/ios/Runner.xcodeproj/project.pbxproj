@@ -9,7 +9,7 @@
 /* Begin PBXBuildFile section */
 		A10000000000000000000011 /* AlhJobEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000012 /* AlhJobEngine.swift */; };
 		A10000000000000000000013 /* AlhMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000014 /* AlhMedia.swift */; };
-		A10000000000000000000015 /* alh_ncnn.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* alh_ncnn.cpp */; };
+		A10000000000000000000015 /* alh_ncnn.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000016 /* alh_ncnn.cpp */; settings = {COMPILER_FLAGS = "-fno-rtti"; }; };
 		A10000000000000000000017 /* alh_frame.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000018 /* alh_frame.cpp */; };
 		A10000000000000000000019 /* alh_image.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001A /* alh_image.cpp */; };
 		A1000000000000000000001B /* alh_dedup.cpp in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000001C /* alh_dedup.cpp */; };
