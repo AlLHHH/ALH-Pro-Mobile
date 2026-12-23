@@ -7,7 +7,11 @@ on:
 
 jobs:
   build-ios:
-    runs-on: macos-15
+  strategy:
+    fail-fast: false
+    matrix:
+      os: [macos-14, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         working-directory: ios_app
@@ -60,5 +64,5 @@ jobs:
           ls -lh ALH-Pro-iOS-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: ALH-Pro-iOS-unsigned-ipa
+          name: ALH-Pro-iOS-unsigned-ipa-${{ matrix.os }}
           path: ios_app/build/ios/iphoneos/ALH-Pro-iOS-unsigned.ipa
