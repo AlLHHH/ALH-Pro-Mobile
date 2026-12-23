@@ -1,1 +1,1 @@
-build trigger overnight 2026-12-23T15:39:15Z
+build trigger overnight retry 2026-12-24T04:20:00+08:00
