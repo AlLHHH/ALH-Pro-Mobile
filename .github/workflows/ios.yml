@@ -8,61 +8,61 @@ on:
 jobs:
   build-ios:
     strategy:
-        fail-fast: false
-        matrix:
-          os: [macos-14, macos-15-intel]
-      runs-on: ${{ matrix.os }}
-      defaults:
-        run:
-          working-directory: ios_app
-      steps:
-        - uses: actions/checkout@v4
-        - name: Copy bundled models and images from the Android app assets
-          run: |
-            set -e
-            cp -r ../ALHProMobile/Assets/models/upx/*.bin models/upx/
-            cp -r ../ALHProMobile/Assets/models/video/*.bin models/video/
-            cp ../ALHProMobile/Resources/Images/logo.png assets/logo.png
-            cp ../ALHProMobile/Resources/Images/zanshang.jpg assets/zanshang.jpg
-            cp ../ALHProMobile/Resources/Images/qrcode_qq.png assets/qrcode_qq.png
-            ls -lh models/upx models/video assets
-        - name: Generate app icons from logo
-          run: |
-            set -e
-            ICONDIR=ios/Runner/Assets.xcassets/AppIcon.appiconset
-            for spec in "20 1" "20 2" "20 3" "29 1" "29 2" "29 3" "40 1" "40 2" "40 3" "60 2" "60 3" "76 1" "76 2" "83.5 2" "1024 1"; do
-              set -- $spec
-              px=$(python3 -c "print(int(float('$1')*$2))")
-              sips -z $px $px assets/logo.png --out "$ICONDIR/Icon-App-$1x$1@$2x.png" >/dev/null
-            done
-            LAUNCH=ios/Runner/Assets.xcassets/LaunchImage.imageset
-            sips -z 128 128 assets/logo.png --out "$LAUNCH/LaunchImage.png" >/dev/null
-            sips -z 256 256 assets/logo.png --out "$LAUNCH/LaunchImage@2x.png" >/dev/null
-            sips -z 384 384 assets/logo.png --out "$LAUNCH/LaunchImage@3x.png" >/dev/null
-            ls "$ICONDIR"
-        - uses: subosito/flutter-action@v2
-          with:
-            channel: stable
-        - name: Analyze and test (Dart UI, verbatim from upstream)
-          run: |
-            flutter pub get
-            dart analyze lib test
-            flutter test --no-pub
-        - name: Fetch native deps (ncnn + MoltenVK xcframeworks)
-          run: ./tools/fetch_native_deps.sh
-        - name: Build unsigned iOS app
-          run: flutter build ios --release --no-codesign
-        - name: Package unsigned IPA
-          run: |
-            set -e
-            cd build/ios/iphoneos
-            rm -rf Payload
-            mkdir Payload
-            cp -r Runner.app Payload/
-            zip -qry ALH-Pro-iOS-unsigned.ipa Payload
-            unzip -tq ALH-Pro-iOS-unsigned.ipa
-            ls -lh ALH-Pro-iOS-unsigned.ipa
-        - uses: actions/upload-artifact@v4
-          with:
-            name: ALH-Pro-iOS-unsigned-ipa-${{ matrix.os }}
-            path: ios_app/build/ios/iphoneos/ALH-Pro-iOS-unsigned.ipa
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: ios_app
+    steps:
+      - uses: actions/checkout@v4
+      - name: Copy bundled models and images from the Android app assets
+        run: |
+          set -e
+          cp -r ../ALHProMobile/Assets/models/upx/*.bin models/upx/
+          cp -r ../ALHProMobile/Assets/models/video/*.bin models/video/
+          cp ../ALHProMobile/Resources/Images/logo.png assets/logo.png
+          cp ../ALHProMobile/Resources/Images/zanshang.jpg assets/zanshang.jpg
+          cp ../ALHProMobile/Resources/Images/qrcode_qq.png assets/qrcode_qq.png
+          ls -lh models/upx models/video assets
+      - name: Generate app icons from logo
+        run: |
+          set -e
+          ICONDIR=ios/Runner/Assets.xcassets/AppIcon.appiconset
+          for spec in "20 1" "20 2" "20 3" "29 1" "29 2" "29 3" "40 1" "40 2" "40 3" "60 2" "60 3" "76 1" "76 2" "83.5 2" "1024 1"; do
+            set -- $spec
+            px=$(python3 -c "print(int(float('$1')*$2))")
+            sips -z $px $px assets/logo.png --out "$ICONDIR/Icon-App-$1x$1@$2x.png" >/dev/null
+          done
+          LAUNCH=ios/Runner/Assets.xcassets/LaunchImage.imageset
+          sips -z 128 128 assets/logo.png --out "$LAUNCH/LaunchImage.png" >/dev/null
+          sips -z 256 256 assets/logo.png --out "$LAUNCH/LaunchImage@2x.png" >/dev/null
+          sips -z 384 384 assets/logo.png --out "$LAUNCH/LaunchImage@3x.png" >/dev/null
+          ls "$ICONDIR"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Analyze and test (Dart UI, verbatim from upstream)
+        run: |
+          flutter pub get
+          dart analyze lib test
+          flutter test --no-pub
+      - name: Fetch native deps (ncnn + MoltenVK xcframeworks)
+        run: ./tools/fetch_native_deps.sh
+      - name: Build unsigned iOS app
+        run: flutter build ios --release --no-codesign
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          cd build/ios/iphoneos
+          rm -rf Payload
+          mkdir Payload
+          cp -r Runner.app Payload/
+          zip -qry ALH-Pro-iOS-unsigned.ipa Payload
+          unzip -tq ALH-Pro-iOS-unsigned.ipa
+          ls -lh ALH-Pro-iOS-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ALH-Pro-iOS-unsigned-ipa-${{ matrix.os }}
+          path: ios_app/build/ios/iphoneos/ALH-Pro-iOS-unsigned.ipa
