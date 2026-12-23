@@ -419,7 +419,7 @@ final class AlhJobEngine {
     message = finalMessage
     outputRate = ""
     speed = ""
-    control = nil
+    self.control = nil
     lock.unlock()
 
     setIdleTimerForJob(running: false)
