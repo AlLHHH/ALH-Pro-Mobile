@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Microsoft.Maui.Storage;
 
@@ -15,23 +16,50 @@ public static class Cleanup
 
 	private static readonly TimeSpan ManualCleanMinAge = TimeSpan.FromMinutes(10.0);
 
-	private static string TempRoot => Path.GetTempPath();
+	// Android may map both APIs to the same directory, with different trailing slashes.
+	private static IEnumerable<string> Roots(string tempRoot)
+	{
+		string cache = Path.TrimEndingDirectorySeparator(Path.GetFullPath(FileSystem.CacheDirectory));
+		string temp = Path.TrimEndingDirectorySeparator(Path.GetFullPath(tempRoot));
+		yield return cache;
+		if (temp != cache) yield return temp;
+	}
 
-	public static int CleanCache(TimeSpan? minAge = null)
+	private static IEnumerable<string> Pipelines()
+	{
+		// Only ncnn generated GPU programs. Models, calibration, logs, shared files
+		// and user preferences live outside the manual cleanup allowlist.
+		foreach (string file in Directory.EnumerateFiles(FileSystem.AppDataDirectory, "ncnn_pipe_*.bin"))
+		{
+			string stem = Path.GetFileNameWithoutExtension(file);
+			if (stem.Length == 22 && stem.AsSpan(10).IndexOfAnyExcept("0123456789ABCDEF".AsSpan()) < 0)
+				yield return file;
+		}
+	}
+
+	public static int CleanCache(TimeSpan? minAge = null) =>
+		CleanCache(minAge ?? ManualCleanMinAge, Path.GetTempPath());
+
+	internal static int CleanCache(TimeSpan timeSpan, string tempRoot)
 	{
 		int num = 0;
-		TimeSpan timeSpan = minAge ?? ManualCleanMinAge;
 		DateTime cutoff = DateTime.Now - timeSpan;
-		string[] array = new string[2]
-		{
-			FileSystem.CacheDirectory,
-			TempRoot
-		};
-		foreach (string root in array)
+		if (timeSpan == TimeSpan.Zero)
 		{
 			try
 			{
-				num += CleanOneRoot(root, timeSpan, cutoff);
+				foreach (var file in Pipelines())
+				{
+					try { File.Delete(file); num++; } catch (IOException) { }
+				}
+			}
+			catch (Exception ex) { AppDebug.LogException("清理 GPU 缓存", ex); }
+		}
+		foreach (string root in Roots(tempRoot))
+		{
+			try
+			{
+				num += CleanOneRoot(root, cutoff);
 			}
 			catch
 			{
@@ -40,7 +68,7 @@ public static class Cleanup
 		return num;
 	}
 
-	private static int CleanOneRoot(string root, TimeSpan age, DateTime cutoff)
+	private static int CleanOneRoot(string root, DateTime cutoff)
 	{
 		int num = 0;
 		if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
@@ -52,7 +80,8 @@ public static class Cleanup
 		{
 			try
 			{
-				if (Match(Path.GetFileName(path), AllPrefixes) && IsOldEnough(path, cutoff))
+				if (Match(Path.GetFileName(path), AllPrefixes) && IsOldEnough(path, cutoff) &&
+					(File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
 				{
 					Directory.Delete(path, recursive: true);
 					num++;
@@ -109,61 +138,37 @@ public static class Cleanup
 		return false;
 	}
 
-	public static long UsedBytes()
+	public static long UsedBytes() => UsedBytes(Path.GetTempPath());
+
+	internal static long UsedBytes(string tempRoot)
 	{
-		long num = 0L;
-		string[] array = new string[2]
+		long total = 0;
+		void Count(string path)
 		{
-			FileSystem.CacheDirectory,
-			TempRoot
-		};
-		foreach (string text in array)
+			try { total += new FileInfo(path).Length; }
+			catch (IOException) { } // An export may have just removed the file.
+			catch (UnauthorizedAccessException) { }
+		}
+		foreach (string root in Roots(tempRoot))
 		{
 			try
 			{
-				if (!Directory.Exists(text))
+				foreach (string entry in Directory.EnumerateFileSystemEntries(root))
 				{
-					continue;
-				}
-				string[] files = Directory.GetFiles(text, "*", SearchOption.AllDirectories);
-				foreach (string text2 in files)
-				{
-					string text3 = RelativeTop(text, text2);
-					if (text3 != null && Match(text3, AllPrefixes))
-					{
-						try
-						{
-							num += new FileInfo(text2).Length;
-						}
-						catch
-						{
-						}
-					}
+					if (!Match(Path.GetFileName(entry), AllPrefixes)) continue;
+					if (!Directory.Exists(entry)) { Count(entry); continue; }
+					var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+					if ((File.GetAttributes(entry) & FileAttributes.ReparsePoint) == 0)
+						foreach (string file in Directory.EnumerateFiles(entry, "*", options)) Count(file);
 				}
 			}
-			catch
-			{
-			}
+			catch (IOException) { }
+			catch (UnauthorizedAccessException) { }
 		}
-		return num;
-	}
-
-	private static string? RelativeTop(string root, string file)
-	{
-		try
-		{
-			string relativePath = Path.GetRelativePath(root, file);
-			int num = relativePath.IndexOfAny(new char[2]
-			{
-				Path.DirectorySeparatorChar,
-				Path.AltDirectorySeparatorChar
-			});
-			return (num < 0) ? relativePath : relativePath.Substring(0, num);
-		}
-		catch
-		{
-			return null;
-		}
+		try { foreach (var file in Pipelines()) Count(file); }
+		catch (IOException) { }
+		catch (UnauthorizedAccessException) { }
+		return total;
 	}
 
 	public static void CleanOnStartup()

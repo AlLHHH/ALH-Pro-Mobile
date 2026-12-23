@@ -41,6 +41,9 @@ public static class UpscaleService
 
 		/// <summary>模型专用分块输入上限；0 表示沿用设备 TileInput。</summary>
 		public int TileInputCap { get; init; }
+
+		public bool IsPlus => Key == "realesrgan-x4plus";
+		public bool LargeWorkspace => ResidualAdd || IsPlus;
 	}
 
 	public sealed class UpscaleRunner
@@ -60,11 +63,13 @@ public static class UpscaleService
 		public bool GpuFp16 { get; set; } = true;
 
 		public bool GpuMixed { get; set; }
+
+		internal readonly AdrenoTilePolicy Latency = new();
 	}
 
 	private static readonly object _lock = new object();
 
-	public static readonly UpscaleModel[] ModelList = new UpscaleModel[4]
+	public static readonly UpscaleModel[] ModelList = new UpscaleModel[]
 	{
 		new UpscaleModel
 		{
@@ -98,8 +103,19 @@ public static class UpscaleService
 			ResidualAdd = true,
 			Prepad = 19,
 			TileInputCap = 384
+		},
+		// Append only: stored photoModel indices 0..3 identify existing models.
+		new UpscaleModel
+		{
+			Key = "realesrgan-x4plus",
+			Label = "Real-ESRGAN x4plus",
+			NcnnParam = "models/upx/realesrgan-x4plus.param",
+			NcnnBin = "models/upx/realesrgan-x4plus.bin",
+			TileInputCap = 192
 		}
 	};
+
+	public static int MaxPhotoModelIndex => ModelList.Length - 1;
 
 	private static UpscaleRunner? _runner;
 
@@ -121,7 +137,7 @@ public static class UpscaleService
 
 	private static readonly Dictionary<(int backend, string model, int w, int h), NcnnNet> _ncnnNets = new Dictionary<(int, string, int, int), NcnnNet>();
 
-	private static readonly Dictionary<string, string> _gateDead = new Dictionary<string, string>();
+	private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _gateDead = new();
 
 	private static volatile bool _gpuGateDead;
 
@@ -598,6 +614,13 @@ public static class UpscaleService
 					AppDebug.Log("⚠ 超分:当前为 Android 模拟器，ncnn Vulkan 在模拟器上不稳定(已知会挂起/崩溃模拟器)，已自动安全回退 CPU" + (manualGpu ? "（手动 GPU 已安全回退 CPU）" : ""));
 				}
 				bool gateForcedCpu = false;
+				bool adreno = !emulatorBlocked && DeviceCapabilities.Adreno != AdrenoClass.Other;
+				if (gpu && adreno && !manualGpu && UpscaleGpuWatch.Recover(model.Key))
+				{
+					gateForcedCpu = true;
+					gpu = false;
+					AppDebug.Log("上次超分在长时间等待 GPU 时中断，本次自动模式改用 CPU，不改动推理设备设置。");
+				}
 				if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
 				{
 					AppDebug.Log("超分:本会话 GPU 此前已判不可用,改走 CPU(" + value.Split('\n')[0] + ")");
@@ -616,6 +639,7 @@ public static class UpscaleService
 					{
 						try
 						{
+							using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
 							cacheKey = BuildBackendCacheKey(model, useX2, gpu, ncnnParam, text);
 						}
 						catch (Exception exCacheKey)
@@ -633,13 +657,15 @@ public static class UpscaleService
 							}
 						}
 					}
-					int num = 257;
+					// The deep RRDB model needs a smaller first-run probe as well as smaller tiles.
+					int num = model.IsPlus ? 49 : 257;
 					if (!gpu || emulatorBlocked)
 					{
 						using (NcnnNet ncnnNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
 						{
 							ct.ThrowIfCancellationRequested();
-							ProbeForward(ncnnNet, GpuQualify.MakeInput(64, 64), 64);
+							int side = model.IsPlus ? 32 : 64;
+							ProbeForward(ncnnNet, GpuQualify.MakeInput(side, side), side);
 							ct.ThrowIfCancellationRequested();
 							AppDebug.Log("超分走 ncnn(CPU" + (emulatorBlocked ? " · 模拟器禁用Vulkan回退" : "") + " / " + model.Label + "): " + ncnnNet.Note);
 							string cpuOnlyNote = ncnnNet.Note;
@@ -679,6 +705,7 @@ public static class UpscaleService
 						}
 						bool gpuFp16 = true;
 						bool gpuMixed = false;
+						using var probeWatch = adreno ? new UpscaleGpuWatch(model.Key) : null;
 						// Some drivers miscompute half-precision arithmetic. Keep the
 						// lower-bandwidth storage option only if the FP32 check passes.
 						foreach (int precision in new[] { 0, 1, 2 })
@@ -852,18 +879,32 @@ public static class UpscaleService
 
 	private static NcnnNet NcnnForSize(int w, int h, UpscaleRunner runner)
 	{
+		(int, string, int, int) tuple;
+		bool disablePool;
+		bool gpu = runner.UseGpu;
+		bool mixed = gpu && runner.GpuMixed;
 		lock (_lock)
 		{
 			// One repeating CPU shape owns a local allocator. A single unpooled
 			// net serves every edge shape, so odd edges cannot grow the pool.
-			bool warm = _compactCache && !runner.UseGpu && !runner.Model.ResidualAdd && _cpuPoolShape == (w, h);
-			(int, string, int, int) tuple = (runner.GpuMixed ? 3 : BackendSlot(runner.UseGpu, runner.GpuFp16), runner.Model.Key + ((runner.NativeScale == 2) ? "#x2" : ""),
+			bool warm = _compactCache && !gpu && !runner.Model.ResidualAdd && _cpuPoolShape == (w, h);
+			tuple = (mixed ? 3 : BackendSlot(gpu, runner.GpuFp16), runner.Model.Key + ((runner.NativeScale == 2) ? "#x2" : ""),
 				_compactCache && !warm ? 0 : w, _compactCache && !warm ? 0 : h);
-			if (_ncnnNets.TryGetValue(tuple, out NcnnNet value))
+			if (_ncnnNets.TryGetValue(tuple, out NcnnNet value)) return value;
+			disablePool = !warm && (_compactCache || runner.Model.ResidualAdd) && !gpu;
+		}
+		// Vulkan pipeline compilation can block in a vendor driver. Session
+		// reset and memory pressure callbacks must still be able to set flags.
+		NcnnNet ncnnNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, DeviceCapabilities.NcnnThreads,
+			gpu, registerRifeWarp: false, runner.GpuFp16, useSharedPipelineCache: true,
+			disableLocalPool: disablePool, gpuMixed: mixed);
+		lock (_lock)
+		{
+			if (_ncnnNets.TryGetValue(tuple, out NcnnNet existing))
 			{
-				return value;
+				_retired.Add(ncnnNet);
+				return existing;
 			}
-			NcnnNet ncnnNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, DeviceCapabilities.NcnnThreads, runner.UseGpu, registerRifeWarp: false, runner.GpuFp16, useSharedPipelineCache: true, disableLocalPool: !warm && (_compactCache || runner.Model.ResidualAdd) && !runner.UseGpu, gpuMixed: runner.GpuMixed);
 			_ncnnNets[tuple] = ncnnNet;
 			_netOrder.Enqueue(tuple);
 			int capacity = !_compactCache ? MaxCachedNets : _cpuPoolShape.W > 0 ? 2 : 1;
@@ -985,9 +1026,9 @@ public static class UpscaleService
 		}
 		finally
 		{
-			if (runner != null && runner.Model.ResidualAdd)
+			if (runner != null && runner.Model.LargeWorkspace)
 			{
-				// Real-CUGAN 单次推理工作区很大(模型含 256 通道 + SE)，任务结束立即退役其常驻 net，避免下一次作业前内存叠加。
+				// Release large RRDB and Real-CUGAN workspaces before the next image.
 				RetireNets();
 			}
 			ReleaseInFlight();
@@ -1013,7 +1054,7 @@ public static class UpscaleService
 		}
 		finally
 		{
-			if (runner != null && runner.Model.ResidualAdd)
+			if (runner != null && runner.Model.LargeWorkspace)
 			{
 				RetireNets();
 			}
@@ -1040,7 +1081,7 @@ public static class UpscaleService
 			var runner = await GetRunnerAsync(target.UseX2 ? 2.0 : 4.0, modelIndex, ct, video: true).ConfigureAwait(false);
 			double factor = Math.Clamp(ClampScale(scale), 1.0, runner.NativeScale);
 			return RunCoreInner(frame, factor, runner, opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp,
-				opt.Dehaze, opt.Detail, opt.Deblur, progress, ct, videoTarget: target, tileBuffer: tileBuffer, sourceMix: opt.SourceMix, nextFrame: nextFrame);
+				opt.Dehaze, opt.Detail, opt.Deblur, progress, ct, videoTarget: target, tileBuffer: tileBuffer, nextFrame: nextFrame, videoTileSize: opt.UpscaleTileSize);
 		}
 		finally { ReleaseInFlight(); }
 	}
@@ -1335,7 +1376,7 @@ public static class UpscaleService
 
 	private static long _tileLayoutLogKey;
 
-	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, int sourceMix = 0, SKBitmap? nextFrame = null)
+	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, SKBitmap? nextFrame = null, int videoTileSize = 0)
 	{
 		int width = src.Width;
 		int height = src.Height;
@@ -1352,7 +1393,16 @@ public static class UpscaleService
 		if (videoTarget != null)
 		{
 			cap = InferenceMemoryPolicy.VideoTileCap(cap, runner.Model.Key == "general-x4v3" && runner.UseGpu ? 4 : runner.NativeScale, available,
-				videoTarget.Pixels, videoTarget.SoftwareHevc);
+				videoTarget.Pixels, videoTarget.SoftwareHevc, videoTileSize);
+		}
+		var device = runner.UseGpu ? DeviceCapabilities.Adreno : AdrenoClass.Other;
+		bool adreno = device != AdrenoClass.Other;
+		if (adreno)
+		{
+			// General 2x still has a 4x trunk; bound its intermediate storage too.
+			bool heavy = runner.NativeScale >= 4 || runner.Model.Key == "general-x4v3" || runner.Model.ResidualAdd;
+			cap = Math.Min(runner.Latency.Limit, AdrenoTilePolicy.Cap(device, cap, heavy,
+				!runner.GpuFp16 && !runner.GpuMixed, available));
 		}
 		bool cpuPool = videoTarget != null && !runner.UseGpu && !runner.Model.ResidualAdd &&
 			InferenceMemoryPolicy.UseCpuTilePool(available, videoTarget.RequiredBytes, System.Environment.Is64BitProcess,
@@ -1360,20 +1410,21 @@ public static class UpscaleService
 		if (cpuPool) cap = Math.Min(InferenceMemoryPolicy.CpuPoolCap(available, videoTarget!.RequiredBytes,
 				runner.Model.Key == "general-x4v3" && runner.NativeScale == 2 && !videoTarget.SoftwareHevc), cap);
 		int desiredTile = InferenceMemoryPolicy.Tile(cap, available, canvases,
-			runner.Model.ResidualAdd, MemoryGuard.TrimRequested);
+			runner.Model.LargeWorkspace, MemoryGuard.TrimRequested);
 		int previous = tileBuffer.Window.Current;
 		int tileInput = tileBuffer.Window.Select(desiredTile, System.Environment.TickCount64);
 		bool smaller = previous > tileInput;
 		// The video path shares a dynamic net across all edge geometries.
-		bool compact = videoTarget != null || MemoryGuard.Constrained || tileInput <= 384;
+		bool compact = adreno || videoTarget != null || MemoryGuard.Constrained || tileInput <= 384;
 		if ((smaller && !cpuPool) || (compact && !tileBuffer.Compact)) tileBuffer.Trim();
 		tileBuffer.Compact = compact;
 		int margin = runner.Model.Key == "animevideov3" ? 24 : 32;
-		int tileW = cpuPool ? InferenceMemoryPolicy.BalancedExtent(width, tileInput, margin) : tileInput;
-		int tileH = cpuPool ? InferenceMemoryPolicy.BalancedExtent(height, tileInput, margin) : tileInput;
+		bool balance = cpuPool || (adreno && !runner.Model.ResidualAdd);
+		int tileW = balance ? InferenceMemoryPolicy.BalancedExtent(width, tileInput, margin) : tileInput;
+		int tileH = balance ? InferenceMemoryPolicy.BalancedExtent(height, tileInput, margin) : tileInput;
 		ConfigureCache(compact, smaller && !cpuPool, cpuPool ? (tileW, tileH) : default);
 		if (previous != tileInput || tileBuffer.PoolActive != cpuPool)
-			AppDebug.LogD($"自适应分块 {tileW}×{tileH} · 可用预算 {available >> 20} MiB · CPU 工作区复用 {cpuPool}");
+			AppDebug.LogD($"自适应分块 {tileW}×{tileH} · 可用预算 {available >> 20} MiB · CPU 工作区复用 {cpuPool} · Adreno {device}");
 		tileBuffer.PoolActive = cpuPool;
 		// Real-CUGAN 的所有分块统一补到同一对「最大块预填充尺寸」再推理：
 		// ncnn 每个 Net 的本地池会保留峰值工作区，按块尺寸建 4 张不同尺寸的网会叠出数 GB 内存；
@@ -1444,6 +1495,7 @@ public static class UpscaleService
 				{
 					ct.ThrowIfCancellationRequested();
 					MemoryGuard.Require(48L << 20, "超分分块", refresh: false);
+					JobMetrics.SetTile(num7 + 1, num4);
 					long tileStart = Stopwatch.GetTimestamp();
 					int num8 = j * stepX;
 					int num9 = i * stepY;
@@ -1579,21 +1631,15 @@ public static class UpscaleService
 					}
 				}
 			}
-			// Blend the matching decoded frame once across the finished canvas. This retains
-			// texture the network may erase, without another output-sized bitmap or seams.
-			if (videoTarget != null && sourceMix > 0)
-			{
-				ct.ThrowIfCancellationRequested();
-				byte opacity = (byte)((Math.Min(sourceMix, 75) * 255 + 50) / 100);
-				sKPaint3.Color = SKColors.White.WithAlpha(opacity);
-				sKCanvas3.DrawBitmap(src, new SKRect(0, 0, item, item2), sKPaint3);
-				sKCanvas3.Flush();
-			}
 		}
 		catch
 		{
 			sKBitmap3.Dispose();
 			throw;
+		}
+		finally
+		{
+			JobMetrics.SetTile(0, 0);
 		}
 		SKBitmap bmp = sKBitmap3;
 		// 目标画布就是 item×item2,这里只是兜底(理论上永远不触发);保留以防尺寸约定被后续改动破坏。
@@ -1607,6 +1653,60 @@ public static class UpscaleService
 			return bmp;
 		}
 		return Enhance(bmp, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, alphaRefOverride ?? (flag ? src : null));
+	}
+
+	// Retry only after the native invocation has returned. An in-flight
+	// extractor still owns its buffers and cannot safely be aborted by a timer.
+	private static float[] InferChecked(UpscaleRunner runner, float[] input, int width, int height,
+		VideoTileBuffer buffer, CancellationToken ct, out int resultW, out int resultH,
+		int rawW = 0, int rawH = 0)
+	{
+		bool residual = runner.Model.ResidualAdd;
+		for (int attempt = 0; ; attempt++)
+		{
+			ct.ThrowIfCancellationRequested();
+			bool gpu = runner.UseGpu;
+			try
+			{
+				bool watch = gpu && DeviceCapabilities.Adreno != AdrenoClass.Other;
+				using var guard = watch ? new UpscaleGpuWatch(runner.Model.Key) : null;
+				var net = NcnnForSize(width, height, runner);
+				ct.ThrowIfCancellationRequested();
+				long start = Stopwatch.GetTimestamp();
+				float[] output = net.Run(input, width, height, 3, out resultW, out resultH,
+					out int channels, residual ? null : buffer);
+				ct.ThrowIfCancellationRequested();
+				double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+				if (watch && runner.Latency.Observe(Math.Max(width, height), elapsed))
+					AppDebug.Log($"超分 GPU 单块耗时 {elapsed:0} ms，下次绘制时分块上限调整为 {runner.Latency.Limit}");
+				string? bad;
+				if (residual)
+				{
+					ValidateCuganOutput(output, resultW, resultH, channels, rawW, rawH, width, height);
+					bad = GpuQualify.InspectResidual(output);
+				}
+				else
+				{
+					if (channels != 3 || resultW != width * runner.NativeScale || resultH != height * runner.NativeScale)
+						throw new InvalidOperationException($"超分输出形状异常: {resultW}×{resultH}×{channels}");
+					bad = GpuQualify.InspectTile(output.AsSpan(0, checked(resultW * resultH * channels)));
+				}
+				if (bad != null) throw new InvalidOperationException("超分输出不合格: " + bad);
+				return output;
+			}
+			catch (Exception ex) when (gpu && attempt == 0 && ex is InvalidOperationException or ExternalException)
+			{
+				ct.ThrowIfCancellationRequested();
+				runner.UseGpu = false;
+				runner.GpuMixed = false;
+				_gateDead[GateKey(runner.Model)] = "GPU 实际分块推理失败";
+				_gpuGateDead = true;
+				buffer.Reuse.Clear();
+				RetireNets();
+				FlushRetired(betweenTiles: true);
+				AppDebug.Log($"超分 GPU 异常（{width}×{height}，{ex.GetType().Name}），切换 CPU 重算当前块");
+			}
+		}
 	}
 
 	private static float[] RunTileInference(SKBitmap src, UpscaleRunner runner, int hbPct, string hbText, IProgress<(int pct, string msg)>? progress, CancellationToken ct, out int outW, out int outH, VideoTileBuffer tileBuffer)
@@ -1625,35 +1725,7 @@ public static class UpscaleService
 			progress?.Report((hbPct, hbText));
 		}, null, 2000, 2000))
 		{
-			int outC;
-			float[] array2 = NcnnForSize(width, height, runner).Run(array, width, height, 3, out resultW, out resultH, out outC, tileBuffer);
-			ct.ThrowIfCancellationRequested();
-			if (outC != 3)
-			{
-				throw new InvalidOperationException($"ncnn 超分输出通道数异常: {outC}(应为 3)");
-			}
-			string text = GpuQualify.InspectTile(array2.AsSpan(0, checked(resultW * resultH * outC)));
-			if (text != null)
-			{
-				if (runner.UseGpu)
-				{
-					RetireNets();
-					AppDebug.Log("⚠ 超分:GPU 这一块输出是坏的,重建网重算(不退 CPU)");
-					AppDebug.LogD($"超分坏块:{text} · 出在 {width}×{height} 这一块 · 已重建网重算");
-					array2 = NcnnForSize(width, height, runner).Run(array, width, height, 3, out resultW, out resultH, out outC, tileBuffer);
-					ct.ThrowIfCancellationRequested();
-					if (outC != 3)
-					{
-						throw new InvalidOperationException($"ncnn 超分输出通道数异常: {outC}(应为 3)");
-					}
-					text = GpuQualify.InspectTile(array2.AsSpan(0, checked(resultW * resultH * outC)));
-				}
-				if (text != null)
-				{
-					throw new InvalidOperationException("超分输出不合格:" + text + "——重建网后仍然坏,拒绝把坏帧贴进成片");
-				}
-			}
-			result = array2;
+			result = InferChecked(runner, array, width, height, tileBuffer, ct, out resultW, out resultH);
 		}
 		outW = resultW;
 		outH = resultH;
@@ -1860,30 +1932,7 @@ public static class UpscaleService
 			progress?.Report((hbPct, hbText));
 		}, null, 2000, 2000))
 		{
-			int outC;
-			// 缓存键统一为最大块的预填充尺寸 (runW, runH)，不是 raw (w,h)。
-			float[] residual = NcnnForSize(runW, runH, runner).Run(padded, runW, runH, 3, out resultW, out resultH, out outC);
-			ct.ThrowIfCancellationRequested();
-			ValidateCuganOutput(residual, resultW, resultH, outC, w, h, runW, runH);
-			string? bad = GpuQualify.InspectResidual(residual);
-			if (bad != null)
-			{
-				if (runner.UseGpu)
-				{
-					RetireNets();
-					AppDebug.Log("⚠ 超分:GPU 这一块残差输出是坏的,重建网重算(不退 CPU)");
-					AppDebug.LogD($"超分坏块(残差):{bad} · 出在 {w}×{h} 这一块(预填充 {runW}×{runH}) · 已重建网重算");
-					residual = NcnnForSize(runW, runH, runner).Run(padded, runW, runH, 3, out resultW, out resultH, out outC);
-					ct.ThrowIfCancellationRequested();
-					ValidateCuganOutput(residual, resultW, resultH, outC, w, h, runW, runH);
-					bad = GpuQualify.InspectResidual(residual);
-				}
-				if (bad != null)
-				{
-					throw new InvalidOperationException("Real-CUGAN 残差输出不合格:" + bad + "——重建网后仍然坏,拒绝把坏块贴进成片");
-				}
-			}
-			result = residual;
+			result = InferChecked(runner, padded, runW, runH, tileBuffer, ct, out resultW, out resultH, w, h);
 		}
 		outW = resultW;
 		outH = resultH;

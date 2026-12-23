@@ -43,6 +43,39 @@ class FakeEngine extends Engine {
 }
 
 void main() {
+  test(
+    'video tile and audio defaults survive legacy and broken preferences',
+    () {
+      for (final value in [
+        null,
+        '{}',
+        'bad',
+        '{"keepAudio":0,"videoTile":-1}',
+        '{"keepAudio":"false","videoTile":512}',
+      ]) {
+        final x = readOptions(value);
+        final spec = snapshot(2, FakeEngine().prefs, x, [])['spec'];
+        expect(spec['UpscaleTileSize'], 0);
+        expect(spec['KeepAudio'], true);
+      }
+    },
+  );
+  test(
+    'only video upscale jobs receive the selected pixels and audio mode',
+    () {
+      for (var i = 0; i < videoTiles.length; i++) {
+        final x = restoreOptions({'videoTile': i, 'keepAudio': false});
+        for (int page = 0; page < 3; page++) {
+          final spec = snapshot(page, FakeEngine().prefs, x, [])['spec'];
+          expect(
+            spec['UpscaleTileSize'],
+            page == 2 ? [0, 128, 256, 384, 512][i] : null,
+          );
+          expect(spec['KeepAudio'], page == 2 ? false : null);
+        }
+      }
+    },
+  );
   test('preserve requested scale and isolate operations', () {
     for (int i = 0; i < 3; i++) {
       final p = snapshot(
@@ -57,28 +90,31 @@ void main() {
       expect(p['spec'][i == 1 ? 'InterpFactor' : 'UpscaleScale'], 4);
       expect(p['spec'].containsKey('Dedup'), i == 1);
       expect(p['spec'].containsKey('UpscaleModel'), i == 2);
-      expect(p['spec']['SourceMix'], i == 2 ? 0 : null);
+      expect(p['spec'].containsKey('SourceMix'), isFalse);
       expect(p['spec'].containsKey('Sharpen'), i == 0);
     }
   });
-  test('pure SR default, old forms and intentional mixing on restart', () {
-    for (final old in [null, 0, 25, 40, 75]) {
-      final saved = restoreOptions({
-        'scale2': 1,
-        if (old != null) 'sourceMix': old,
-      });
-      expect(saved.containsKey('sourceMix'), isFalse);
-      final job = snapshot(2, FakeEngine().prefs, saved, []);
-      expect(job['spec']['SourceMix'], old == 40 ? 0 : old ?? 0);
-      expect(job['spec']['UpscaleScale'], 3);
+  test('legacy video mix is discarded and cannot reach a new job', () {
+    for (final key in ['sourceMix', 'sourceMixPercent']) {
+      for (final old in [null, 0, 25, 40, 75, '40', 999]) {
+        final saved = restoreOptions({'scale2': 1, key: old});
+        expect(saved.containsKey(key), isFalse);
+        final job = snapshot(2, FakeEngine().prefs, {...saved, key: old}, []);
+        expect(job['spec'].containsKey('SourceMix'), isFalse);
+        expect(job['spec']['UpscaleScale'], 3);
+      }
     }
-    final explicit = restoreOptions({...defaults, 'sourceMixPercent': 40});
-    expect(
-      snapshot(2, FakeEngine().prefs, explicit, [])['spec']['SourceMix'],
-      40,
-    );
-    expect(restoreOptions({'sourceMixPercent': 999})['sourceMixPercent'], 75);
-    expect(restoreOptions({'sourceMix': '40'})['sourceMixPercent'], 0);
+  });
+  test('Plus is only used by photo jobs and respects the selected scale', () {
+    final prefs = FakeEngine().prefs..['photoModel'] = 4;
+    for (final scale in [0, 1, 2]) {
+      final photo = snapshot(0, prefs, {...defaults, 'scale0': scale}, []);
+      expect(photo['photoModel'], 4);
+      expect(photo['spec']['UpscaleScale'], 2 + scale);
+      final video = snapshot(2, prefs, defaults, []);
+      expect(video.containsKey('photoModel'), isFalse);
+      expect(video['spec']['UpscaleModel'], prefs['videoModel']);
+    }
   });
   test('half flow only on compatible RIFE models', () {
     final p = FakeEngine().prefs..['quality'] = 2;
@@ -130,7 +166,8 @@ void main() {
         await tester.drag(find.text('视频补帧').last, Offset(width * .24, 0));
         await tester.pumpAndSettle();
         expect(find.text('超分模型'), findsOneWidget);
-        expect(find.text('原片混合'), findsOneWidget);
+        expect(find.text('原片混合'), findsNothing);
+        expect(find.text('超高清'), findsNothing);
         await tester.tap(find.text('设置'));
         await tester.pumpAndSettle();
         expect(find.text('性能模式'), findsOneWidget);

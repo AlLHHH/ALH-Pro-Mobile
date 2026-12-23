@@ -18,11 +18,16 @@ internal static class InferenceMemoryPolicy
     internal static bool CanPipeline(long? bytes, bool trim, long estimate) =>
         !Constrained(bytes, trim) && bytes - 128 * MiB >= estimate;
 
+    // Stored as input pixels, never as a UI index. Legacy and invalid values mean automatic.
+    internal static int VideoTileSize(int size) => size is 128 or 256 or 384 or 512 ? size : 0;
+
     // A 4x pass materializes a 16x output tensor before the final composite.
     // Keep the tile small enough for the reference picture and the working set
     // of ncnn, including on a 4 GiB phone reporting ample free memory at startup.
-    internal static int VideoTileCap(int cap, int nativeScale, long? available, long pixels, bool software)
+    internal static int VideoTileCap(int cap, int nativeScale, long? available, long pixels, bool software, int requested = 0)
     {
+        int ceiling = VideoTileSize(requested);
+        if (ceiling != 0) cap = Math.Min(cap, ceiling);
         long free = (available ?? 0) - (software ? VideoUpscalePolicy.HevcReserve(pixels) : 0);
         int limit = nativeScale >= 4
             ? free >= 4L * 1024 * MiB ? 640 : free >= 3L * 1024 * MiB ? 512 :

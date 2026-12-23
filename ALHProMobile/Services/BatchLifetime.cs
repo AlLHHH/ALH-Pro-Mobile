@@ -16,12 +16,14 @@ internal sealed class BatchLifetime(IDisposable scope)
         finally { scope.Dispose(); }
     }
 
-    internal static async Task CopyAsync(Stream input, Stream output, CancellationToken ct, Action<int> wrote)
+    internal static async Task CopyAsync(Stream input, Stream output, CancellationToken ct, Action<int> wrote,
+        Action<CancellationToken>? wait = null)
     {
         byte[] buffer = new byte[81920];
         while (true)
         {
             ct.ThrowIfCancellationRequested();
+            wait?.Invoke(ct);
             int count = await input.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false);
             if (count == 0) break;
             await output.WriteAsync(buffer, 0, count, ct).ConfigureAwait(false);

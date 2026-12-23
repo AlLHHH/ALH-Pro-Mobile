@@ -143,6 +143,14 @@ public static class DeviceCapabilities
 		return $"核 {t.CpuCores}(全核同频,未分出大核)";
 	}
 
+	private static readonly Lazy<AdrenoClass> AdrenoDevice = new(() =>
+	{
+		try { return AdrenoTilePolicy.Identify(SocName(), Build.Hardware ?? ""); }
+		catch { return AdrenoClass.Other; }
+	});
+
+	internal static AdrenoClass Adreno => AdrenoDevice.Value;
+
 	private static string SocName()
 	{
 		try

@@ -145,9 +145,12 @@ public static class JobHost
 		}
 	}
 
+	internal static JobMetrics.ExportStats CurrentExport =>
+		JobMetrics.Export(Environment.TickCount64, JobPause.TotalPausedMs);
+
 	private static void Flush(long owner)
 	{
-		string text;
+		string text, detail;
 		lock (_gate)
 		{
 			if (owner != _session || _depth == 0 || !_dirty || !JobForegroundService.InForegroundState) return;
@@ -155,9 +158,11 @@ public static class JobHost
 			if (now - _lastNotify < 1000) { ScheduleLocked(owner); return; }
 			_dirty = false;
 			_lastNotify = now;
-			text = CompactNotification.Format(_title, _unitStage, _unitCur, _unitMax, Pct, JobPause.Paused, Stopping);
+			bool paused = JobPause.Paused, stopping = Stopping;
+			string title = CompactNotification.Format(_title, _unitStage, _unitCur, _unitMax, Pct, paused, stopping);
+			(text, detail) = CompactNotification.WithExport(title, CurrentExport, paused, stopping);
 		}
-		JobForegroundService.Update(text, owner);
+		JobForegroundService.Update(text, owner, detail);
 	}
 
 	private static long _rearmAt;

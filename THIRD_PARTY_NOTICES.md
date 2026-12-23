@@ -21,10 +21,39 @@ ALH Pro 手机版（`ALH-Pro-Mobile`）本体依据 **GNU General Public License
 - **随包模型**：
   - `ALHProMobile/Assets/models/upx/realesr_animevideov3_x4.ncnn.{param,bin}`
   - `ALHProMobile/Assets/models/upx/realesr_animevideov3_x2.ncnn.param`
+  - `ALHProMobile/Assets/models/upx/realesrgan-x4plus.{param,bin}` 用于图片放大，沿用原始 ncnn 模型参数和权重。
   - `ALHProMobile/Assets/models/upx/realesr_general_x4v3.ncnn.{param,bin}`
   - `ALHProMobile/Assets/models/upx/realesr_general_x4v3_video_x2.ncnn.param` 在通用模型输出后增加双三次缩放和限幅，沿用原始权重。
 - **开源许可**：BSD 3-Clause License（Real-ESRGAN 算法与权重）/ MIT License（realesrgan-ncnn-vulkan 封装与转换）
 - **版权归属**：Xintao Wang 等 / nihui
+
+### MIT License（realesrgan-ncnn-vulkan，2021 nihui）
+
+```text
+The MIT License (MIT)
+
+Copyright (c) 2021 nihui
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Source: https://github.com/nihui/realesrgan-ncnn-vulkan (MIT)
+```
 
 ## 3. 4xLSDIRCompactR3（轻量级实景超分模型）
 
@@ -177,7 +206,7 @@ SOFTWARE.
 
 ## 6. ALH-Frame（`libalhift.so`，纯 CPU 光流补帧原生内核）
 
-- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核（标签 `alhift-5.0+g41cbb9a2+abi2`）
+- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核（标签 `alhift-5.1+gcca8b3c2+abi2`）
 - **随包文件**：
   - `ALHProMobile/Platforms/Android/libs/{arm64-v8a,armeabi-v7a,x86_64}/libalhift.so`
   - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md}`

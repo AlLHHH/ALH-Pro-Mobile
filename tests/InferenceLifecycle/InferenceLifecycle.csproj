@@ -5,8 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../ALHProMobile/Services/Cleanup.cs" Link="Cleanup.cs" />
+    <Compile Include="../../ALHProMobile/Services/MobileModels.cs" Link="MobileModels.cs" />
+    <Compile Include="../../ALHProMobile/Services/AdrenoTilePolicy.cs" Link="AdrenoTilePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/AudioPolicy.cs" Link="AudioPolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/LogPrivacy.cs" Link="LogPrivacy.cs" />
+    <Compile Include="../../ALHProMobile/Services/TaskLogTail.cs" Link="TaskLogTail.cs" />
     <Compile Include="../../ALHProMobile/Services/InferenceThread.cs" Link="InferenceThread.cs" />
     <Compile Include="../../ALHProMobile/Services/SceneDetector.cs" Link="SceneDetector.cs" />
     <Compile Include="../../ALHProMobile/Services/CompactNotification.cs" Link="CompactNotification.cs" />

@@ -259,7 +259,7 @@ public static class AlhFlowService
 		return (long)(nk - 1) <= (long)MaxPairFrames(width, height);
 	}
 
-	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0)
+	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0, float[]? phases = null)
 	{
 		NativeProbe.RequireAlh();
 		List<string> list = new List<string>(Math.Max(0, nk - 1));
@@ -285,6 +285,8 @@ public static class AlhFlowService
 		if (rawA != null && (rawA.Length < num || rawB == null || rawB.Length < num || onPlanar == null))
 			throw new InvalidOperationException("光流输入平面不完整");
 		int num2 = nk - 1;
+		if (phases != null && phases.Length < num2)
+			throw new ArgumentException("补帧相位数量不足", nameof(phases));
 		int num3 = Math.Min(num2, Math.Max(1, OutCapBytes / num));
 		if (num2 > num3)
 		{
@@ -313,7 +315,7 @@ public static class AlhFlowService
 			//   再换算成 fsz*n 字节交给 v2 内核,所以这里必须传帧数 num3(≤ num2,由 64 MiB 缓冲额度算出),
 			//   原生写出的字节数恰好 ≤ num*num3 == 本地缓冲长度,缓冲区上限保护始终有效。
 			//   (传字节数的旧写法会被新库当成"巨大帧数",反而绕过原生截断保护 —— 千万别改回去。)
-			num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3));
+			num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3, phases));
 		}
 		finally
 		{
@@ -387,11 +389,11 @@ public static class AlhFlowService
 	/// 直接把异常抛给上层做一次性回退。降挡是整趟生效的(后续帧不再重试已知会失败的档位)。
 	/// maxFrames 是 v1 alh_interp_pair 的 out_cap(= 最多输出帧数,不是字节数),由调用方按 64 MiB 缓冲额度算好。
 	/// </summary>
-	private static int InterpPairTiered(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames)
+	private static int InterpPairTiered(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases)
 	{
 		if (Volatile.Read(ref _v2Unavailable) == 0)
 		{
-			int v2rc = InterpPairTieredV2(f0, f1, w, h, nk, outBuf, maxFrames, out bool fallbackToV1);
+			int v2rc = InterpPairTieredV2(f0, f1, w, h, nk, outBuf, maxFrames, phases, out bool fallbackToV1);
 			if (!fallbackToV1)
 			{
 				return v2rc;
@@ -444,7 +446,7 @@ public static class AlhFlowService
 		}
 	}
 
-	private static int InterpPairTieredV2(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, out bool fallbackToV1)
+	private static int InterpPairTieredV2(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases, out bool fallbackToV1)
 	{
 		fallbackToV1 = false;
 		while (true)
@@ -469,7 +471,7 @@ public static class AlhFlowService
 				{
 					long frameBytes = (long)w * (long)h * 3L / 2L;
 					long outCap = (long)Math.Max(1, maxFrames) * frameBytes;
-					int rc = InterpPlanesV2(_v2Ctx, f0, f1, w, h, nk - 1, outBuf, outCap);
+					int rc = InterpPlanesV2(_v2Ctx, f0, f1, w, h, nk - 1, outBuf, outCap, phases);
 					if (rc >= 0)
 					{
 						return rc;
@@ -602,25 +604,28 @@ public static class AlhFlowService
 		};
 	}
 
-	private static int InterpPlanesV2(IntPtr ctx, byte[] f0, byte[] f1, int w, int h, int nOut, byte[] outBuf, long outCap)
+	private static int InterpPlanesV2(IntPtr ctx, byte[] f0, byte[] f1, int w, int h, int nOut, byte[] outBuf, long outCap, float[]? phases)
 	{
 		long ysz = (long)w * (long)h;
 		long csz = (long)(w / 2) * (long)(h / 2);
 		GCHandle pin0 = default(GCHandle);
 		GCHandle pin1 = default(GCHandle);
 		GCHandle pinOut = default(GCHandle);
+		GCHandle pinPhases = default;
 		try
 		{
 			pin0 = GCHandle.Alloc(f0, GCHandleType.Pinned);
 			pin1 = GCHandle.Alloc(f1, GCHandleType.Pinned);
 			pinOut = GCHandle.Alloc(outBuf, GCHandleType.Pinned);
+			if (phases != null) pinPhases = GCHandle.Alloc(phases, GCHandleType.Pinned);
 			IntPtr p0 = pin0.AddrOfPinnedObject();
 			IntPtr p1 = pin1.AddrOfPinnedObject();
 			IntPtr po = pinOut.AddrOfPinnedObject();
-			return AlhInterpPlanesNative(ctx, p0, IntPtr.Add(p0, (int)ysz), IntPtr.Add(p0, (int)(ysz + csz)), p1, IntPtr.Add(p1, (int)ysz), IntPtr.Add(p1, (int)(ysz + csz)), nOut, IntPtr.Zero, po, (UIntPtr)outCap);
+			return AlhInterpPlanesNative(ctx, p0, IntPtr.Add(p0, (int)ysz), IntPtr.Add(p0, (int)(ysz + csz)), p1, IntPtr.Add(p1, (int)ysz), IntPtr.Add(p1, (int)(ysz + csz)), nOut, pinPhases.IsAllocated ? pinPhases.AddrOfPinnedObject() : IntPtr.Zero, po, (UIntPtr)outCap);
 		}
 		finally
 		{
+			if (pinPhases.IsAllocated) pinPhases.Free();
 			if (pinOut.IsAllocated)
 			{
 				pinOut.Free();

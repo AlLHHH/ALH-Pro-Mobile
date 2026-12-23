@@ -1,4 +1,5 @@
 using ALHProMobile.Services;
+using ModelFiles = Microsoft.Maui.Storage.FileSystem;
 using System.Xml.Linq;
 
 static void Check(bool ok, string message)
@@ -6,6 +7,107 @@ static void Check(bool ok, string message)
     if (!ok) throw new InvalidOperationException(message);
 }
 
+{
+    string diskRoot = Directory.CreateTempSubdirectory("alh-disk-test-").FullName;
+    try
+    {
+        ModelFiles.AppDataDirectory = diskRoot;
+        var cache = Directory.CreateDirectory(ModelFiles.CacheDirectory).FullName;
+        var temp = Directory.CreateDirectory(Path.Combine(diskRoot,"tmp")).FullName;
+        var sub = Directory.CreateDirectory(Path.Combine(cache, "vid_42")).FullName;
+        string Add(string dir, string name, int bytes) {
+            string path = Path.Combine(dir,name);
+            File.WriteAllBytes(path,new byte[bytes]);
+            return path;
+        }
+        var src = Add(cache,"src_123.mp4",512);
+        Add(sub,"1.yuv",256);
+        Add(temp,"upx_1.png",16);
+        var pipe = Add(diskRoot,"ncnn_pipe_A0B1C2D3E4F5.bin",128);
+        var safe = new[]{Add(cache,"original.mp4",37), Add(diskRoot,"ncnn_pipe_custom_model.bin",88),
+            Add(diskRoot,"ncnn_pipe_abcdef123456.bin",27),Add(diskRoot,"rife_backend_cache.txt",99)};
+        Check(Cleanup.UsedBytes(cache+Path.DirectorySeparatorChar)==896,"Avoid counting one directory twice");
+        Check(Cleanup.UsedBytes(temp)==912,"Count processed media and GPU programs only");
+        Check(Cleanup.CleanCache(TimeSpan.FromHours(1), temp)==0 && File.Exists(pipe),"Startup keeps recent work and GPU programs");
+        File.Delete(src);
+        Check(Cleanup.UsedBytes(temp)==400, "Observe scratch release");
+        Check(Cleanup.CleanCache(TimeSpan.Zero,temp)==3 && Cleanup.UsedBytes(temp)==0 &&
+            safe.All(File.Exists), "Manual cleanup is restricted to disposable files");
+        Console.WriteLine("PASS cache roots, in-progress bytes, GPU allowlist, startup and manual cleanup");
+    }
+    finally { Directory.Delete(diskRoot, true); }
+}
+{
+    const string a = "models/upx/a.bin", b = "models/upx/b.bin";
+    string tmp = Directory.CreateTempSubdirectory("alh-cache-").FullName;
+    try
+    {
+        ModelFiles.AppDataDirectory = tmp;
+        ModelFiles.Assets[a] = [1,2,3];
+        ModelFiles.Assets[b] = [4,5];
+        var paths = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => MobileModels.EnsureAsync(a)));
+        Check(paths.Distinct().Count() == 1 && ModelFiles.Copies == 1, "Concurrent jobs should unpack an asset once");
+        var second = await MobileModels.EnsureAsync(b);
+        Microsoft.Maui.ApplicationModel.AppInfo.Current.BuildString = "69";
+        ModelFiles.Assets[b] = [7,8];
+        await MobileModels.EnsureAsync(a);
+        await MobileModels.EnsureAsync(a);
+        await MobileModels.EnsureAsync(b);
+        Check(ModelFiles.Copies == 4 && File.ReadAllBytes(second)[0] == 7, "Per-asset invalidation including same-size new weights");
+        File.WriteAllBytes(second,[1]);
+        await MobileModels.EnsureAsync(b);
+        Check(ModelFiles.Copies == 5 && File.ReadAllBytes(second).Length == 2, "Repair truncated model");
+        Microsoft.Maui.ApplicationModel.AppInfo.Current.BuildString = "70";
+        ModelFiles.Assets[b] = [];
+        bool rejected = false;
+        try { await MobileModels.EnsureAsync(b); } catch (IOException) { rejected = true; }
+        Check(rejected && File.ReadAllBytes(second)[0] == 7 && !Directory.EnumerateFiles(tmp,"*.tmp", SearchOption.AllDirectories).Any(),
+            "Do not activate broken assets, return stale paths or leak staging files");
+        ModelFiles.Assets[b] = [9,0];
+        await MobileModels.EnsureAsync(b);
+        Check(File.ReadAllBytes(second)[0] == 9, "Retry after failed update");
+        Console.WriteLine("PASS per-asset cache across builds, reuse, incomplete copies, rollback and retry");
+    }
+    finally { Directory.Delete(tmp, true); }
+}
+
+{
+    const long gib = 1024 * InferenceMemoryPolicy.MiB;
+    Check(AdrenoTilePolicy.Identify("QTI SM8650", "qcom") == AdrenoClass.High, "Snapdragon 8 classification");
+    Check(AdrenoTilePolicy.Identify("Qualcomm SM7635", "") == AdrenoClass.Standard, "Snapdragon 7 classification");
+    Check(AdrenoTilePolicy.Identify("?", "QCOM") == AdrenoClass.Standard, "Pre-Android 12 fallback");
+    Check(AdrenoTilePolicy.Identify("mt6897", "mtk") == AdrenoClass.Other &&
+          AdrenoTilePolicy.Identify("Google Tensor", "gs201") == AdrenoClass.Other, "Other GPUs keep existing policy");
+    foreach (int upper in new[] {128, 192, 224, 288, 320, 384, 512, 640, 768})
+    foreach (long? free in new long?[] {null, 0, gib / 2, gib, 2 * gib, 8 * gib})
+    foreach (bool heavy in new[] {false, true})
+    foreach (bool fp32 in new[] {false, true})
+    {
+        int normal = AdrenoTilePolicy.Cap(AdrenoClass.Standard, upper, heavy, fp32, free);
+        int fast = AdrenoTilePolicy.Cap(AdrenoClass.High, upper, heavy, fp32, free);
+        Check(normal <= fast && fast <= upper && normal >= 128, "Respect the smaller memory and model limits");
+        Check(!heavy || normal <= 288, "General 2x must account for the 4x trunk");
+        Check(!(fp32 || free is null || free < gib) || fast <= 256, "Small working set");
+        Check(AdrenoTilePolicy.Cap(AdrenoClass.Other,upper,heavy,fp32,free) == upper, "CPU and non-Adreno unchanged");
+    }
+    var latency = new AdrenoTilePolicy();
+    Check(!latency.Observe(352, 1600) && !latency.Observe(352, 15) && !latency.Observe(352, 1600),
+        "Isolated cold shader compilation does not change the grid");
+    Check(latency.Observe(352, 1900) && latency.Limit == 256, "Sustained slow tiles reduce next frame cap");
+    Check(!latency.Observe(352, 9000) && latency.Limit == 256, "Ignore the remaining tiles on the old grid");
+    Check(latency.Observe(256, 10000) && latency.Limit == 192 && !latency.Observe(192, 9000), "Bound emergency shrink");
+    Check(AdrenoTilePolicy.Interrupted(100, 110) && !AdrenoTilePolicy.Interrupted(100, 99) &&
+          !AdrenoTilePolicy.Interrupted(0, 15) && !AdrenoTilePolicy.Interrupted(100, 86500), "Stale or invalid GPU stall flag");
+    Console.WriteLine("PASS Adreno identification, 216 memory and model combinations, slow-call hysteresis, recovery TTL");
+}
+
+Check(AudioPolicy.EndsInsidePacket(975238,998458,1000000)
+      && !AudioPolicy.EndsInsidePacket(-1,0,10000)
+      && !AudioPolicy.EndsInsidePacket(10000,30000,50000)
+      && !AudioPolicy.EndsInsidePacket(10000,30000,90000)
+      && !AudioPolicy.EndsInsidePacket(10000,30000,30000)
+      && !AudioPolicy.EndsInsidePacket(10000,990000,1000000),
+      "Clip AAC packet padding only at a real video boundary");
 Check(AudioPolicy.CanCopy("audio/mp4a-latm", true, false), "AAC copy");
 Check(!AudioPolicy.CanCopy("audio/mp4a-latm", false, false) &&
     !AudioPolicy.CanCopy("audio/mp4a-latm", true, true), "AAC requires codec config and raw access units");
@@ -48,6 +150,14 @@ Check(SceneDetector.IsCut(.40, .05, .02, .9, 150), "Default colour detection");
 Check(!SceneDetector.IsCut(.80, .05, .02, .9, 150), "Colour threshold insensitive");
 Check(!SceneDetector.IsCut(.20, .35, .25, .2, -1), "Continuous motion guard lost");
 var app = "ALHProMobile";
+var project = XDocument.Load(Path.Combine(app,"ALHProMobile.csproj"));
+string display = project.Descendants("ApplicationDisplayVersion").Single().Value;
+string code = project.Descendants("ApplicationVersion").Single().Value;
+Check(File.ReadLines("flutter_ui/pubspec.yaml").Any(line=>line.Trim()==$"version: {display}+{code}") &&
+      File.ReadAllText("flutter_ui/lib/main.dart").Contains($"const fallbackVersion = '{display}';") &&
+      File.ReadAllText("flutter_ui/lib/update_dialog.dart").Contains($"'{display}' =>"),
+      "APK, Flutter, offline notes and version badge must agree");
+Console.WriteLine($"PASS {display} Android / Flutter version and local release notes");
 XNamespace android = "http://schemas.android.com/apk/res/android";
 var manifest = XDocument.Load(Path.Combine(app, "Platforms/Android/AndroidManifest.xml"));
 Check(manifest.Descendants("uses-permission").Any(e =>
@@ -68,6 +178,81 @@ Check(CompactNotification.Format("视频补帧", "补帧", 4, 122, 2, false, fal
       CompactNotification.Format("视频补帧", "", 1, 8, 27, true, false) == "补帧 已暂停" &&
       CompactNotification.Format("视频补帧", "", 1, 8, 27, true, true) == "补帧 正在停止" &&
       CompactNotification.Format("图片放大", "", -1, -1, 53, false, false) == "图片放大 53%", "Compact service notification");
+{
+    // SM8845 user log: 8 equal-frequency logical cores, 2 native big cores.
+    const long inputPixels = 1920L * 870;
+    Check(RifePolicy.Threads(6, 2, 1, inputPixels) == 3 &&
+          RifePolicy.Threads(6, 2, 2, inputPixels) == 4 &&
+          RifePolicy.Threads(6, 2, 3, inputPixels) == 6, "Large RIFE thread budgets");
+    foreach (int gear in new[] { 1, 2, 3 })
+    {
+        Check(RifePolicy.Threads(3, 6, gear, inputPixels) == 3 &&
+              RifePolicy.Threads(6, -1, gear, inputPixels) == 6 &&
+              RifePolicy.Threads(6, 2, gear, 640 * 360) == 6, "Never raise a smaller budget or penalize small clips");
+    }
+    Check(RifePolicy.BenchmarkSide(true, inputPixels, 2400L << 20) == (Environment.Is64BitProcess ? 896 : 640) &&
+          RifePolicy.BenchmarkSide(true, inputPixels, null) == 640 &&
+          RifePolicy.BenchmarkSide(true, inputPixels, 1280L << 20) == 640 &&
+          RifePolicy.BenchmarkSide(false, inputPixels, 2400L << 20) == 320, "Memory-aware benchmark dimensions");
+    Check(RifePolicy.ProbeKey(6, 640) != RifePolicy.ProbeKey(4, 640) &&
+          RifePolicy.ProbeKey(4, 896) != RifePolicy.ProbeKey(4, 640), "Probe cache isolation");
+    var stamp = new RifeInputStamp(new RifeInputPair(), 1920, 870, 1920, 896);
+    Check(stamp.CanReuse(stamp) && !stamp.CanReuse(stamp with { Pair = new RifeInputPair() }) &&
+          !stamp.CanReuse(stamp with { W = 1919 }) && !stamp.CanReuse(stamp with { H = 869 }) &&
+          !stamp.CanReuse(stamp with { PaddedH = 928 }) && !stamp.CanReuse(stamp with { PaddedW = 1952 }) &&
+          !default(RifeInputStamp).CanReuse(default), "Pair, resize, retry and scratch invalidation");
+    var lastStamp = default(RifeInputStamp);
+    int inputConversions = 0, phases = 0;
+    for (int frame = 0; frame < 1151; frame++)
+    {
+        var nextStamp = stamp with { Pair = new RifeInputPair() };
+        for (int slot = 1; slot < 4; slot++)
+        {
+            if (!lastStamp.CanReuse(nextStamp)) inputConversions++;
+            lastStamp = nextStamp;
+            phases++;
+        }
+    }
+    Check(inputConversions == 1151 && phases == 3453, "One preparation, three distinct inference phases per span");
+    Console.WriteLine("PASS 4x RIFE pair reuse, adaptive threads, probe dimensions and independent cache entries");
+}
+{
+    var tail = new TaskLogTail();
+    void Record(string input)
+    {
+        string line = "[16:08:34.412] " + input;
+        if (LogPrivacy.IsStoredRecord(line)) tail.Observe(line);
+    }
+    Record("· 信息 旧记录");
+    Record("· 明细 ===== 2026-12-23 16:08:34 · 视频补帧 =====");
+    Record("· 信息 视频补帧 · 开始处理");
+    for (int n = 1; n <= 6; n++) Record("· 信息 进度 " + n);
+    Record("· 明细 诊断记录");
+    Record("· 明细 ===== 视频处理结束 =====");
+    Record("· 信息 已完成");
+    Record("· 信息 我的图片.png");
+    Record("· 信息 [操作] 视频超分页:开始处理");
+    Record("· 明细 " + TaskLogTail.End);
+    Record("· 信息 其它任务");
+    Record("· 明细 ===== 2026-12-23 16:10:34 · 图片放大 =====");
+    Record("⚠ 警告 内存不足");
+    tail.Observe("===== 应用启动 1.0.2 =====");
+    Record("· 信息 启动记录");
+    var restored = tail.Snapshot();
+    Check(!restored[1].Contains('·') &&
+        TaskLogTail.Display("[10:08:07.004] · 信息 补帧 · 完成") == "[10:08:07.004] 补帧  完成",
+        "Presentation hides separators while keeping the original diagnostic records readable");
+    Check(restored[0].EndsWith("内存不足") && restored[1].Split('\n').Length == 5 &&
+        restored[1].Contains("进度 3") && restored[1].EndsWith("已完成") &&
+        !restored[1].Contains("旧记录") && restored[2] == "", "Isolated, privacy-filtered task history");
+    Record("· 明细 ===== 2026-12-23 16:20:34 · 图片放大 =====");
+    Record("· 信息 新建任务");
+    Record("· 信息 ===== 图片放大结束: 成功 1/1 =====");
+    Record("· 信息 其它记录");
+    Check(tail.Snapshot()[0].EndsWith("1/1 =====") && !tail.Snapshot()[0].Contains("内存不足") &&
+        tail.Snapshot()[1] == restored[1], "New and interrupted jobs keep separate histories");
+    Console.WriteLine("PASS scoped UI logs, cold start, bounded tails, privacy and session boundaries");
+}
 var square = RifePolicy.Plan(2160, 2160, 0);
 Check(square.W == 720 && square.H == 720 && square.Budget < 1536L << 20, "2160 square safety");
 Check(RifePolicy.ReleaseAfterJob(square.Budget) && RifePolicy.ReleaseAfterJob(RifePolicy.Plan(1920, 1080, 0).Budget)
@@ -91,6 +276,13 @@ for (int i = 0; i < 100000; i++)
 }
 Check(RifePolicy.Next(RifeBackend.Half) == RifeBackend.Full &&
       RifePolicy.Next(RifeBackend.Full) == RifeBackend.Cpu, "Vulkan precision retry");
+{
+    double carry = 0;
+    int waited = 0;
+    for(int i=0; i<100; i++) waited+=ThrottlePolicy.PacedDelay(true,1,.8,8,ref carry);
+    Check(waited is >=30 and <=32 && carry < 2, "Fast foreground tasks still yield periodically");
+    Check(ThrottlePolicy.PacedDelay(true,3,0,200,ref carry)==0 && carry==0, "Full speed clears residual waits");
+}
 Check(ThrottlePolicy.Remaining(.75) == .25 && ThrottlePolicy.Remaining(double.NaN) == -1, "Thermal direction");
 foreach (bool visible in new[] {true, false})
 {
@@ -102,14 +294,15 @@ foreach (bool visible in new[] {true, false})
         int severe = ThrottlePolicy.Delay(visible, gear, .15, 200);
         int critical = ThrottlePolicy.Delay(visible, gear, 0, 200);
         Check(0 < warm && warm < severe && severe < critical, "Progressive thermal pacing");
-        Check(ThrottlePolicy.Delay(true, gear, .5, 100) == 0, "No foreground delay while cool");
+        Check(ThrottlePolicy.Delay(true, gear, .5, 100) == (gear==1 ? 4 : 0), "Light foreground pacing only on conservative");
         Check(ThrottlePolicy.Delay(visible, gear, 0, double.NaN) == 0, "Invalid timing");
         Check(ThrottlePolicy.Delay(visible, gear, 0, 60000) == 500, "Bounded thermal delay");
     }
 }
-Check(ThrottlePolicy.Delay(false, 1, -1, 30) == 3 && ThrottlePolicy.Delay(false, 2, -1, 500) == 0,
+Check(ThrottlePolicy.Delay(false, 1, -1, 30) == 9 && ThrottlePolicy.Delay(false, 2, -1, 500) == 0,
     "Missing sensors retain background behavior");
-Check(ThrottlePolicy.Delay(false, 2, .3, 500) == 0 && ThrottlePolicy.Delay(false, 1, .8, 100) == 10, "Cool background");
+Check(ThrottlePolicy.Delay(false, 2, .3, 500) == 0 && ThrottlePolicy.Delay(false, 1, .8, 100) == 30 &&
+      ThrottlePolicy.Delay(false,1,-1,3000)==300 && ThrottlePolicy.Delay(true,1,-1,100)==4, "Cool background");
 {
     const long m = InferenceMemoryPolicy.MiB;
     Check(InferenceMemoryPolicy.Usable(2048*m, 256*m, false, 4096*m) == 1664*m, "4GB reserve");
@@ -240,21 +433,21 @@ string Service(string file) => File.ReadAllText(Path.Combine(app, "Services", fi
 }
 // Freeze the same ABI and decision ownership across all packaged targets.
 foreach (var (abi, expectedHash) in new[] {
-    ("arm64-v8a", "A86002780E10C54BD6B660071E00B25E91E20DFEA50B170C9A82688CC8C1C7A0"),
-    ("armeabi-v7a", "CDF70EF540F62D6FD12D6BE8AFC8620F0021BD6DD58A101373FEE67A6A370463"),
-    ("x86_64", "E9B4DF6F95FBE47BF27207260DCB956E7760DFA3DE88C57B4181514C48DBA40C")
+    ("arm64-v8a", "3125115D778C8EA057083B914E9BFF137B24B3DFC2495F7B91740C59C047054C"),
+    ("armeabi-v7a", "B3BEEF7BB5D2D0AB1D38EE3636647F14E414A162797247EFDFEE149B842E69F0"),
+    ("x86_64", "FD324A02E0D6C7A950D15BE4B03FD93FB2035F4E511403A70A2EA55D82CE28DA")
 })
 {
     var lib = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhift.so"));
-    Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5 library " + abi);
-    Check(lib.AsSpan().IndexOf("alhift-5.0+g41cbb9a2+abi2"u8) >= 0, "ALH v5 build tag " + abi);
+    Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5.1 library " + abi);
+    Check(lib.AsSpan().IndexOf("alhift-5.1+gcca8b3c2+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
 }
 string flow = Service("AlhFlowService");
 Check(flow.Contains("AlhV2FlagDedupOff = 1 << 1") &&
       flow.Contains("ManagedDecisions = AlhV2FlagDedupOff | (1 << 3)") &&
       flow.Contains("SetFlagsNative(ManagedDecisions)") && flow.Contains("flags = ManagedDecisions,"),
       "ALH automatic dedup and scene detection must stay disabled in both ABIs");
-Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
+Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
 {
     const long free = (4626L - 216L) << 20;
     var large = VideoUpscalePolicy.Plan(3840, 2160, 3, 30, 6L << 30, true, false, (_,_)=>true);
@@ -285,11 +478,34 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
           Service("MediaFrameIO").Contains("StartMuxer(format, rotationDegrees, audioSource, ct)") &&
           Service("MediaFrameIO").Contains("_software.Write(toYuv(), _timebase.PeekNextPtsUs()") &&
           Service("MediaFrameIO").Contains("_software?.Dispose()"), "HEVC fallback must reuse timebase, audio, orientation and cleanup");
+    Check(Service("UpscaleService").Contains("AdrenoTilePolicy.Cap(device, cap, heavy") &&
+          Service("UpscaleService").Contains("runner.Latency.Observe(") &&
+          Service("UpscaleService").Contains("buffer.Reuse.Clear()") &&
+          Service("UpscaleService").Contains("InferChecked(runner, padded") &&
+          Service("UpscaleService").Contains("InferChecked(runner, array") &&
+          Service("UpscaleService").Contains("!manualGpu && UpscaleGpuWatch.Recover") &&
+          Service("UpscaleGpuWatch").Contains("if (ended) return;"),
+          "All upscale models share the checked path and protect active native calls");
     Console.WriteLine("PASS 4320x4320 exact 2x/4x HEVC fallback, hardware priority and memory guard");
+    foreach (int size in new[]{0,128,256,384,512,-1,129,640,int.MaxValue})
+    {
+        int limited = size is 128 or 256 or 384 or 512 ? size : 640;
+        Check(InferenceMemoryPolicy.VideoTileCap(768,2,5L<<30,1024L*1024,false,size) == limited,
+              "Legacy/invalid tile must remain auto, explicit input size limits the tile");
+        Check(InferenceMemoryPolicy.VideoTileCap(768,4,256L<<20,1024L*1024,true,size) == Math.Min(limited,256),
+              "Manual options never bypass the device memory cap");
+    }
+    var mux = Service("MediaFrameIO");
+    Check(Service("VideoJobModels").Contains("videoOptions.KeepAudio = KeepAudio;") &&
+          Service("VideoService").Contains("keepAudio: opt.KeepAudio") &&
+          mux.IndexOf("if (!keepAudio)") > mux.IndexOf("ProbeColor(audioSource, announce: true") &&
+          mux.Contains("audioSource = null;") && Service("UpscaleService").Contains("videoTileSize: opt.UpscaleTileSize"),
+          "Silent exports retain source colour probing and both encoder paths share the mute flag");
+    Console.WriteLine("PASS video tile limits, safe defaults and independent audio selection");
     Check(InferenceMemoryPolicy.VideoTileCap(768,4,2600L << 20,4320L*4320,true) <= 384
           && InferenceMemoryPolicy.VideoTileCap(768,4,800L << 20,4320L*4320,true) <= 256
           && InferenceMemoryPolicy.VideoTileCap(192,2,free,4320L*4320,false) <= 192
-          && Service("UpscaleService").Contains("bool compact = videoTarget != null")
+          && Service("UpscaleService").Contains("bool compact = adreno || videoTarget != null")
           && Service("UpscaleService").Contains("_cpuPoolShape.W > 0 ? 2 : 1")
           && Service("VideoService").Contains("reuseBudget = Budget(parallel, true)") && Service("VideoService").Contains("MemoryGuard.Require(reuseBudget")
           && Service("VideoService").Contains("if (pairedUpscale && !sameNext)")
@@ -344,7 +560,7 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
           Service("VideoService").Contains("target?.EncoderFps ??") &&
           Service("MediaFrameIO").Contains("CreateVideoSizeCheck") &&
           Service("MediaFrameIO").Contains("video/hevc") && Service("VideoUpscalePlanning").Contains("TryRequestedSize") &&
-          Service("VideoService").Contains("FrameTimebase.PairSlots(intervals, opt.InterpFactor") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
+          Service("VideoService").Contains("int factor = interpolate ? opt.InterpFactor : 1") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
     for (int length = 128; length < 162; length++)
     {
         float[] values = Enumerable.Repeat(.5f,length).ToArray();
@@ -391,7 +607,11 @@ Console.WriteLine("PASS frozen ALH v5 checksums, build tags and flag wiring");
     Console.WriteLine("PASS 5000 adaptive video geometries, 2160-square @60, memory, AVC, approval and disclosure");
 }
 string rife = Service("RifeService"), pipeline = Service("VideoService"), native = Service("NcnnNet");
-Check(pipeline.Contains("leftIndex = totalSrc") && pipeline.Contains("last ? totalSrc : leftIndex") &&
+Check(pipeline.Contains("slots > 2 ? new RifeInputPair() : null") &&
+      pipeline.Contains("span.Phase(i), token, rifePair") && rife.Contains("RifePolicy.ProbeKey(RifeThreads(), BenchmarkSide(spec))") &&
+      rife.Contains("return _output = RunPair(net, _padA!, _padB!") &&
+      pipeline.Contains("wallMs - (Android.OS.SystemClock.UptimeMillis() - awakeStart)"), "RIFE video integration and suspend accounting");
+Check(pipeline.Contains("leftIndex = emitted / factor + 1") && pipeline.Contains("last ? totalSrc : leftIndex") &&
     pipeline.Contains("if (current != reportedIndex)"), "Report active source frame instead of the decoded look-ahead");
 Check(rife.Contains("GetNcnn(fullOnly: true)") && rife.Contains("net.VulkanActive") &&
     rife.Contains("RifePolicy.Next(_backend)") && rife.Contains("net.Dispose()"), "Full precision path");
@@ -458,6 +678,24 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
     "Separate live per-tool log cursors and apply deferred session changes only when idle");
 {
     var upx = Path.Combine(app, "Assets", "models", "upx");
+    var plus = File.ReadAllLines(Path.Combine(upx, "realesrgan-x4plus.param"));
+    using var weights = File.OpenRead(Path.Combine(upx, "realesrgan-x4plus.bin"));
+    Check(plus[0] == "7767517" && plus[1] == "999 1782" && plus.Length == 1001 &&
+          plus[2].EndsWith("0 1 data") && plus[^1].Contains("output 0=3") &&
+          Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(weights)) ==
+              "713EE713B0353AFAA27976F0563A64A5043BD70B9BD8936C2E26E25EBCDBCDDF",
+          "Real-ESRGAN x4plus network and full model weights");
+    var upscaler = Service("UpscaleService");
+    Check(upscaler.IndexOf("realesrgan-x4plus.param", StringComparison.Ordinal) >
+          upscaler.IndexOf("realesr_cugan_up4x_denoise3x.ncnn.param", StringComparison.Ordinal) &&
+          upscaler.Contains("TileInputCap = 192") && upscaler.Contains("runner.Model.LargeWorkspace") &&
+          endpoint.Split("UpscaleService.MaxPhotoModelIndex").Length == 4 &&
+          Service("AppSettings").Contains("UpscaleService.MaxPhotoModelIndex") &&
+          Service("VideoJobModels").Contains("Math.Clamp(UpscaleModel, -1, 1)"),
+          "Append Plus after existing IDs and keep video choices isolated");
+    Check(!upscaler.Contains("sourceMix", StringComparison.OrdinalIgnoreCase) &&
+          !Service("VideoService").Contains("SourceMix"), "No overlay of the source after model inference");
+    Console.WriteLine("PASS photo x4plus assets and settings, video model isolation and pure output");
     var full = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3.ncnn.param"));
     var scaled = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3_video_x2.ncnn.param"));
     Check(scaled[0] == full[0] && scaled[1].Trim() == "75 76" &&
@@ -466,7 +704,8 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
         scaled[^2].StartsWith("Interp") && scaled[^2].Contains("1 1 73 74 0=3 1=0.5 2=0.5") &&
         scaled[^1].Contains("1 1 74 out0 0=0.0 1=1.0") &&
         Service("UpscaleService").Contains("GpuQualify.Compare(array, array3, flag && !mixed") &&
-        Service("UpscaleService").Contains("gpuMixed: runner.GpuMixed"),
+        Service("UpscaleService").Contains("bool mixed = gpu && runner.GpuMixed;") &&
+        Service("UpscaleService").Contains("disableLocalPool: disablePool, gpuMixed: mixed"),
         "Keep full-resolution model layers, downsample only the output, and qualify mixed precision");
 }
 Console.WriteLine("PASS 2x video model, tile headroom, mixed precision, active task settings and logs");
@@ -484,7 +723,8 @@ Check(Service("VideoStream").Contains("decoder.MemoryMode = true") && pipeline.C
       pipeline.Contains("source.SamePixels(previousInput)") && pipeline.Contains("RenderVideoFrameAsync(source.Bitmap"),
       "Direct source and exact upscale reuse");
 Check(pipeline.Contains("enc.PreserveFrameCount = true;") &&
-      pipeline.Contains("FrameTimebase.PairSlots(intervals") && pipeline.Contains("totalSrc - leftIndex, timestampHold") &&
+      pipeline.Contains("span.Append(lastDelta, next.Keep") && pipeline.Contains("span.Phase(i), token") &&
+      pipeline.Contains("a.W, a.H, span.Phases") && flow.Contains("pinPhases.AddrOfPinnedObject()") &&
       pipeline.Contains("FrameTimebase.TrackTail(") && !pipeline.Contains("slots > MaxNkPerPair") &&
       Service("MediaFrameIO").Contains("_bufferInfo.Set(0, 0, presentationUs, MediaCodecBufferFlags.EndOfStream)") &&
       Service("MediaFrameIO").Contains("_muxer.WriteSampleData(_trackIndex, end, _bufferInfo)"),
@@ -530,9 +770,11 @@ var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
             int slots = factor;
             foreach (var gap in selected.Zip(selected.Skip(1), (a,b)=>b-a))
             {
-                var pair = FrameTimebase.PairSlots(gap, factor, session.GridStep, false);
-                Check(pair.Holds==0 && pair.Motion==gap*factor, "No silent hold instead of 4x4 interpolation");
-                slots += pair.Motion;
+                var pair = new InterpolationSpan(factor);
+                for (int j = 1; j <= gap; j++)
+                    Check(pair.Append(1d/24, j == gap, session.GridStep, false) == (j == gap), "Cadence boundary");
+                Check(!pair.Hold && pair.Slots == gap*factor && pair.Phases == null, "No silent hold instead of 4x4 interpolation");
+                slots += pair.Slots;
             }
             Check(slots==48*factor, "Final picture contributes its own factor slots");
         }
@@ -551,9 +793,46 @@ var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
               $"Retain every distinct drawing across a 2-to-3 cadence change and A-B-A returns (prefix {prefix})");
         Check(kept.Length<=26 && kept[^1]==59, "Do not pass all frames or lose the final sample on a cadence change");
     }
-    Check(FrameTimebase.PairSlots(240,4,1,false)==(956,4) &&
-          FrameTimebase.PairSlots(4,4,4,false)==(0,16) &&
-          FrameTimebase.PairSlots(1,2,1,true)==(1,1), "Keep genuine long stills without warping motion over a pause");
+    foreach (int factor in new[]{2,3,4})
+    {
+        var span = new InterpolationSpan(factor);
+        int still = 0;
+        for (int i = 1; i <= 240; i++)
+        {
+            if (!span.Append(1d/24, i==240, 1, false)) continue;
+            Check(span.Slots <= 4 * factor && span.Hold == (i < 240), "Bound long holds");
+            if (span.Hold) still += span.Slots;
+        }
+        Check(still==239*factor && span.Slots==factor, "Motion only on last interval of a still");
+        Check(span.Append(1.25,false,1,true) && span.Hold && span.Slots==factor, "VFR pause preserved");
+        Check(span.Append(.04,true,1,false) && !span.Hold && span.Slots==factor, "Resume immediately after pause");
+        var rng = new Random(323);
+        var clock = new FrameTimebaseState(24*factor,24*factor);
+        long startUs = 0;
+        for (int j = 0; j < 4000; j++)
+        {
+            var lengths = Enumerable.Range(0,1+rng.Next(4)).Select(_=>rng.Next(12000, 99000)).ToArray();
+            for (int k = 0; k < lengths.Length; k++)
+                Check(span.Append(lengths[k]/1e6, k==lengths.Length-1,1,false) == (k==lengths.Length-1),"Window flush");
+            Check(!span.Hold && span.Slots==factor*lengths.Length, "Dedup must fill every slot");
+            long offset = 0;
+            for (int i = 0; i < span.Slots; i++)
+            {
+                double time = offset + lengths[i/factor]*(i%factor)/(double)factor;
+                Check(Math.Abs(clock.PeekNextPtsUs() - startUs - time) <= 1.01,"VFR source sample shifted");
+                if (i>0) Check(Math.Abs(span.Phase(i) - time/lengths.Sum()) < 1e-6, "Optical flow time differs from mux PTS");
+                clock.Commit(new[]{span.Duration(i)},0);
+                if ((i+1)%factor==0) offset+=lengths[i/factor];
+            }
+            startUs += offset;
+            Check(clock.EndUs == startUs,"Accumulated VFR drift");
+        }
+    }
+    var pingPong = Enumerable.Range(0, 8).Select(i =>
+        new DedupGrayFrame(Enumerable.Repeat((byte)(20 + (i%2)*90),256).ToArray(),16,16)).ToArray();
+    var manual = new DedupEngineSession(cfg with {Level=2,ManualAlgo=1},24);
+    Check(manual.FilterBatch(pingPong,0,true).Count==pingPong.Length,"Manual SSIM must preserve A-B-A motion");
+    Console.WriteLine("PASS dedup VFR phase and PTS across 12000 spans, bounded holds, resume, A-B-A");
     var pts = Enumerable.Range(0,24).Select(i=>(long)Math.Round(i*1e6/24)+(i>=12 ? 1000000 : 0)).ToArray();
     double elapsed=0;
     for(int i=1;i<pts.Length;i++){
@@ -676,6 +955,21 @@ for(int mask = 0; mask < 8; mask++)
     try { CodecDeadline.RequireComplete((mask&1)!=0,(mask&2)!=0,(mask&4)!=0); Check(mask==7, "partial published"); }
     catch(InvalidOperationException) when(mask != 7) {}
 }
+using (var paused = new CancellationTokenSource())
+{
+    using var input = new MemoryStream(new byte[200000]);
+    using var output = new MemoryStream();
+    int gates = 0;
+    try {
+        await BatchLifetime.CopyAsync(input, output, paused.Token, _=>{}, token=>{
+            if (++gates==2) paused.Cancel();
+            token.ThrowIfCancellationRequested();
+        });
+        throw new Exception("Paused input continued to EOF");
+    } catch(OperationCanceledException) when(paused.IsCancellationRequested) {}
+    Check(output.Length>0 && output.Length<input.Length && input.Position==output.Length, "Stop before another read while paused");
+    Console.WriteLine("PASS cancellable import and save gate");
+}
 int released=0;
 var lifetime = new BatchLifetime(new Lease(0,()=>released++,()=>throw new Exception("double release")));
 using (var cancel = new CancellationTokenSource())
@@ -701,6 +995,42 @@ Check(RifePolicy.Plan(1920,1080,1,true).Budget - RifePolicy.Plan(1920,1080,1,fal
     && pipeline.Contains("RifeService.PlanForRun(srcW, srcH)") && pipeline.Contains("RifeService.PlanForRun(a.W, a.H)")
     && rife.Contains("RifePolicy.Plan(w, h, QualityWanted, CurrentSpec.HalfResFlow)"), "frozen budget");
 Check(Service("GallerySaver").Contains("Delete(uri2") && Service("GallerySaver").Contains("!ct.IsCancellationRequested"),"no cancellation fallback");
+Check(JobMetrics.DescribeWait("处理", false, true, 3) == "处理" &&
+      JobMetrics.DescribeWait("处理", false, false, 27) == "处理" &&
+      JobMetrics.DescribeWait("处理", true, true, 1) == "正在停止…" &&
+      JobMetrics.DescribeWait("处理", false, true, 7).Contains("7 秒") &&
+      JobMetrics.DescribeWait("处理", true, true, 23).Contains("已请求停止"), "GPU waits and cancellation remain visible");
+{
+    JobMetrics.Reset("视频超分");
+    JobMetrics.Encoded();
+    JobMetrics.BeginVideo(59.94, 200, 100);
+    Check(JobMetrics.Export(900, 100).Output == "输出 59.94 fps" && JobMetrics.Export(900, 100).Speed == "",
+        "Do not report startup spikes or encoder configuration fps");
+    for (int n = 0; n < 25; n++) JobMetrics.Encoded();
+    JobMetrics.SetTile(2, 9);
+    var sample = JobMetrics.Export(4200, 2100);
+    Check(sample.Output == "输出 59.94 fps" && sample.Speed == "平均 12.5 帧/秒" && sample.Tile == "分块 2/9",
+        "Average output rate excludes pauses and previous clips");
+    Check(CompactNotification.WithExport("超分 4/122", sample, false, false) ==
+          ("超分 4/122   输出 59.94 fps", "分块 2/9   平均 12.5 帧/秒") &&
+          CompactNotification.WithExport("超分 已暂停", sample, true, false).Detail == "分块 2/9" &&
+          CompactNotification.WithExport("超分 正在停止", sample, false, true) == ("超分 正在停止", ""),
+          "Notification separates frame counts from active tile and distinguishes playback from speed");
+    JobMetrics.EndVideo();
+    Check(JobMetrics.Export(7000, 0) == new JobMetrics.ExportStats("", "", ""), "No stale rate after cancellation");
+    JobMetrics.SetTile(20, 6);
+    Check(CompactNotification.WithExport("图片放大 96%", JobMetrics.Export(7100, 0), false, false) ==
+          ("图片放大 96%", "分块 6/6"), "Image tile without video FPS");
+    JobMetrics.BeginVideo(double.NaN, 8000, 0);
+    Check(JobMetrics.Export(9500, 0) == new JobMetrics.ExportStats("", "", ""), "Reject bad rates and stale tile");
+    Check(Service("VideoService").Contains("JobMetrics.BeginVideo(fpsTimeline,") &&
+          Service("VideoService").Contains("JobMetrics.EndVideo()") &&
+          Service("UpscaleService").Contains("JobMetrics.SetTile(num7 + 1, num4)") &&
+          Service("UpscaleService").Contains("JobMetrics.SetTile(0, 0)") &&
+          foreground.Contains("builder.SetContentText(detail)") &&
+          endpoint.Contains("outputRate = metrics.Output"), "Flutter and notification delivery");
+    Console.WriteLine("PASS scoped output FPS, pause-adjusted encoding throughput and tile notifications");
+}
 JobMetrics.Reset("test");
 JobMetrics.Infer("CPU", 32, 32, ()=>1);
 Check(JobMetrics.Snapshot(true).Contains("inferred=1"), "inference count");
@@ -746,8 +1076,8 @@ Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit m
     Check(model.Contains("public int ExportQuality") && model.Contains("public bool HighQuality") &&
           model.Contains("VideoExportQuality.Resolve(") && model.Contains("videoOptions.ExportQuality = ExportQuality") &&
           model.Contains("导出质量 {VideoExportQuality.Name(ExportQuality)}") &&
-          model.Contains("原片混合 {SourceMix}%") && !model.Contains("原片占比") && !model.Contains("\"高质量\" : \"标准\""),
-          "VideoJobSpec carries export quality and source-mix wording");
+          !model.Contains("SourceMix") && !model.Contains("原片混合") && !model.Contains("原片占比") && !model.Contains("\"高质量\" : \"标准\""),
+          "VideoJobSpec carries export quality without source mixing");
     string videoSvc = Service("VideoService");
     Check(videoSvc.Contains("public int ExportQuality") && videoSvc.Contains("public bool HighQuality") &&
           videoSvc.Contains("VideoExportQuality.FromLegacy(value)") &&

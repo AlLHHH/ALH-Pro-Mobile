@@ -154,6 +154,11 @@ void main() {
       final api = await start(t);
       await tap(t, label('设置'));
       expect(find.text('主题和样式'), findsOneWidget);
+      expect(find.text('液态玻璃'), findsNothing);
+      await tap(t, find.text('主题和样式'));
+      await tap(t, find.text('丝滑回弹'));
+      expect(api.extras['sliderBounce'], false);
+      expect(api.extras['liquidGlass'], true);
       await tap(t, find.text('液态玻璃'));
       expect(api.extras['liquidGlass'], false);
       expect(api.extras['animations'], true);
@@ -163,6 +168,10 @@ void main() {
       await t.pumpWidget(Studio(engine: api));
       await t.pumpAndSettle();
       expect(t.widget<Dock>(find.byType(Dock)).glass, isFalse);
+      expect(
+        t.widget<BounceMotion>(find.byType(BounceMotion)).enabled,
+        isFalse,
+      );
       expect(
         MediaQuery.disableAnimationsOf(t.element(find.byType(Dock))),
         isTrue,
@@ -176,7 +185,12 @@ void main() {
       expect(t.widget<Dock>(find.byType(Dock)).selected, 1);
       expect(find.byKey(const PageStorageKey('page-1')), findsOneWidget);
       await t.pumpAndSettle();
-      expect(find.byKey(const ValueKey('run-log-1')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('run-log-1'), skipOffstage: false),
+        findsOneWidget,
+      );
+      expect(find.text('sample log'), findsNothing);
+      expect(find.text('暂无运行记录', skipOffstage: false), findsOneWidget);
     },
   );
   testWidgets(
@@ -246,7 +260,7 @@ void main() {
   });
 
   testWidgets(
-    'native labels stay outside the refraction pass and micro-moves do not jitter',
+    'native labels remain separate from icon paths and micro-moves do not jitter',
     (t) async {
       await start(t);
       final first = t.getCenter(label('图片放大'));
@@ -263,7 +277,12 @@ void main() {
         findsNothing,
       );
       expect(
-        find.descendant(of: find.byType(DockLens), matching: find.byType(Icon)),
+        find.descendant(
+          of: find.byType(DockLens),
+          matching: find.byWidgetPredicate(
+            (w) => w is CustomPaint && w.painter is DockGlyph,
+          ),
+        ),
         findsNWidgets(4),
       );
       for (int i = 0; i < 14; i++) {
@@ -311,5 +330,6 @@ void main() {
     final s = restoreOptions({'animations': null, 'liquidGlass': 'never'});
     expect(s['animations'], true);
     expect(s['liquidGlass'], true);
+    expect(s['sliderBounce'], true);
   });
 }

@@ -1,20 +1,20 @@
 ALH kernel build
   ndk      = Android NDK 29.0.14206865
-  build id = g41cbb9a2
-  time     = 2026-12-21 12:26:18
+  build id = gcca8b3c2
+  time     = 2026-12-23 14:02:07
 
 [arm64-v8a]
-  so       = ALHProMobile/Platforms/Android/libs/arm64-v8a/libalhift.so (2977912 bytes)
+  so       = ALHProMobile/Platforms/Android/libs/arm64-v8a/libalhift.so (2988512 bytes)
   exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 [armeabi-v7a]
-  so       = ALHProMobile/Platforms/Android/libs/armeabi-v7a/libalhift.so (2289952 bytes)
+  so       = ALHProMobile/Platforms/Android/libs/armeabi-v7a/libalhift.so (2299004 bytes)
   exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 [x86_64]
-  so       = ALHProMobile/Platforms/Android/libs/x86_64/libalhift.so (2841872 bytes)
+  so       = ALHProMobile/Platforms/Android/libs/x86_64/libalhift.so (2853872 bytes)
   exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 
-tag = alhift-5.0+g41cbb9a2+abi2
-Tier table v19 fingerprints = 90646FDA 1919AA6D CD674033
+tag = alhift-5.1+gcca8b3c2+abi2
+Tier table v21 fingerprints = 5E8D2BBC 6EE8B03F 49173343

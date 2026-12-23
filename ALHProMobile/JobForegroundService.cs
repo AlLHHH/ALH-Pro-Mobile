@@ -583,7 +583,7 @@ public class JobForegroundService : Service
 		self?.TryStopIfNoDemand();
 	}
 
-	public static void Update(string stateText, long owner)
+	public static void Update(string stateText, long owner, string? detail = null)
 	{
 		JobForegroundService? self;
 		bool ready;
@@ -613,7 +613,7 @@ public class JobForegroundService : Service
 				}
 				return;
 			}
-			manager.Notify(NotificationId, MakeNotification(self, stateText));
+			manager.Notify(NotificationId, MakeNotification(self, stateText, detail));
 			lock (Gate)
 			{
 				NotifyCalls++;
@@ -669,7 +669,7 @@ public class JobForegroundService : Service
 		}
 	}
 
-	private static Notification MakeNotification(Context ctx, string? stateText)
+	private static Notification MakeNotification(Context ctx, string? stateText, string? detail = null)
 	{
 		string line = stateText ?? ALHProMobile.Services.CompactNotification.Activity(_title) + " 准备中";
 		NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, "alh_pro_job")
@@ -679,6 +679,7 @@ public class JobForegroundService : Service
 			.SetOngoing(true)
 			.SetOnlyAlertOnce(true)
 			.SetShowWhen(false);
+		if (!string.IsNullOrEmpty(detail)) builder.SetContentText(detail);
 		try
 		{
 			#if FLUTTER_UI

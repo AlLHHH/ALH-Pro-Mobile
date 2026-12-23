@@ -10,8 +10,11 @@ import 'update_dialog.dart';
 import 'launch.dart';
 import 'widgets.dart';
 import 'dock.dart';
+import 'page_slide.dart';
 import 'support_panel.dart';
 import 'settings_help.dart';
+
+const fallbackVersion = '1.1.0';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -45,19 +48,22 @@ class Studio extends StatefulWidget {
   State<Studio> createState() => _StudioState();
 }
 
-class _StudioState extends State<Studio>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+class _StudioState extends State<Studio> with WidgetsBindingObserver {
   final nav = GlobalKey<NavigatorState>();
   final messenger = GlobalKey<ScaffoldMessengerState>();
-  late final AnimationController skipFade;
-  late final arrival = skipFade
-      .drive(CurveTween(curve: Curves.easeOutCubic))
-      .drive(Tween(begin: .65, end: 1.0));
   final files = List.generate(3, (_) => <MapData>[]);
   MapData prefs = {}, x = {...defaults}, info = {}, job = {};
   int tab = 0;
   String? failure, cache;
-  Timer? timer, save;
+  int? _pickingPage;
+  bool _controlling = false;
+  int _cacheReads = 0;
+  int _cacheTicket = 0;
+  int _cachePolls = 0;
+  Timer? timer, save, _nextUpdate;
+  bool _updateDue = true;
+  String? _announcedVersion;
+  int _runs = 0;
   bool locked = false, paused = false, reading = false;
   bool? screenOn;
   int? approvalId;
@@ -65,13 +71,27 @@ class _StudioState extends State<Studio>
   bool? battery, notifications;
   int statusToken = 0;
   bool get running => job['busy'] == true;
+  // Job completion restores the user's choices without writing over them.
+  bool get reduceMotion =>
+      x['animations'] == false ||
+      (running && x['reduceMotionWhileProcessing'] == true);
   final lastJobs = List.generate(3, (_) => <String, dynamic>{});
   bool processing(int page) => running && job['page'] == page;
   bool get busy => running || locked;
   void acceptStatus(MapData state) {
+    if (!running && state['busy'] == true) _runs++;
     final owner = state['page'];
-    if (owner is int && owner >= 0 && owner < lastJobs.length)
+    if (owner is int && owner >= 0 && owner < lastJobs.length) {
       lastJobs[owner] = state;
+    }
+    final history = state['history'];
+    if (history is List && prefs['logs'] == true) {
+      for (var i = 0; i < lastJobs.length && i < history.length; i++) {
+        if (i == owner && state['busy'] == true) continue;
+        if (history[i] is String)
+          lastJobs[i] = {...lastJobs[i], 'log': history[i]};
+      }
+    }
     job = state;
   }
 
@@ -81,11 +101,6 @@ class _StudioState extends State<Studio>
   @override
   void initState() {
     super.initState();
-    skipFade = AnimationController(
-      vsync: this,
-      value: 1,
-      duration: const Duration(milliseconds: 205),
-    );
     WidgetsBinding.instance.addObserver(this);
     init();
   }
@@ -93,9 +108,10 @@ class _StudioState extends State<Studio>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _nextUpdate?.cancel();
+    releases.dispose();
     timer?.cancel();
     save?.cancel();
-    skipFade.dispose();
     super.dispose();
   }
 
@@ -107,8 +123,11 @@ class _StudioState extends State<Studio>
       flush();
     } else {
       if (running) poll();
-      if (tab == 3) readBackground();
-      if (info['showChanges'] == true) _queueStartupCheck();
+      if (tab == 3) {
+        readBackground();
+        readCache();
+      }
+      if (_updateDue || info['showChanges'] == true) _queueStartupCheck();
     }
   }
 
@@ -119,6 +138,13 @@ class _StudioState extends State<Studio>
       setState(() {
         failure = null;
         info = value;
+        final saved = AppRelease.fromCache(info['announcement']);
+        releases.value = (
+          release: saved,
+          loading: false,
+          offline: false,
+          cached: saved != null,
+        );
         prefs = info['prefs'];
         acceptStatus(MapData.from(info['status']));
         x = readOptions(info['extra']);
@@ -143,18 +169,77 @@ class _StudioState extends State<Studio>
   bool _checking = false, _manualRequested = false;
 
   AppRelease? available;
+  final releases = ValueNotifier<ReleaseStatus>((
+    release: null,
+    loading: false,
+    offline: false,
+    cached: false,
+  ));
+
+  void openUpdateDetails() {
+    detail(
+      '更新详情',
+      UpdateDetails(
+        current: info['version'] ?? fallbackVersion,
+        status: releases,
+        refresh: () => _checkUpdates(manual: true, details: true),
+        openPage: _openReleaseUrl,
+      ),
+    );
+  }
+
+  Future<void> _openReleaseUrl(String url) async {
+    try {
+      await api.native('openUpdate', url);
+    } catch (e) {
+      if (mounted) toast(e);
+    }
+  }
+
+  Future<void> _cacheNotes(AppRelease item) async {
+    try {
+      await api.call('cacheAnnouncement', {
+        'tag_name': item.tag,
+        'body': item.notes,
+      });
+    } catch (_) {
+      // Storage pressure should not interrupt a version check or a download.
+    }
+  }
+
+  // Only one timer per session. A long stay in the background can leave
+  // one check due, never a queue of missed requests.
+  void _scheduleUpdate() {
+    _nextUpdate?.cancel();
+    _updateDue = false;
+    if (x['muteUpdates'] == true || agreement || info['version'] is! String)
+      return;
+    _nextUpdate = Timer(const Duration(hours: 2), () {
+      _updateDue = true;
+      if (mounted && !paused) unawaited(_checkUpdates());
+    });
+  }
+
   bool _showingChanges = false;
   void _queueStartupCheck() {
-    if (agreement || running || _showingChanges) return;
+    if (agreement || _showingChanges) return;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted || paused || agreement || running || _showingChanges) return;
-      if (info['showChanges'] == true && nav.currentState != null) {
+      if (!mounted || paused || agreement || _showingChanges) return;
+      if (info['showChanges'] == true &&
+          !running &&
+          !locked &&
+          nav.currentState?.canPop() == false) {
         _showingChanges = true;
         try {
+          final saved = releases.value.release;
           await nav.currentState!.push(
             DialogRoute<void>(
               context: nav.currentState!.context,
-              builder: (_) => ChangesDialog(version: info['version']),
+              builder: (_) => ChangesDialog(
+                version: info['version'],
+                notes: saved?.version == info['version'] ? saved?.notes : null,
+                onDetails: openUpdateDetails,
+              ),
             ),
           );
           if (!mounted) return;
@@ -166,28 +251,44 @@ class _StudioState extends State<Studio>
           _showingChanges = false;
         }
       }
-      if (mounted && x['muteUpdates'] != true) unawaited(_checkUpdates());
+      if (mounted && _updateDue) unawaited(_checkUpdates());
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  Future<void> _checkUpdates({bool manual = false}) async {
+  Future<void> _checkUpdates({
+    bool manual = false,
+    bool details = false,
+  }) async {
     final current = info['version'];
     if (current is! String ||
         agreement ||
-        locked ||
-        (running && !manual) ||
+        (locked && manual) ||
         paused ||
         (!manual && x['muteUpdates'] == true))
       return;
     if (_checking) {
-      if (manual) setState(() => _manualRequested = true);
+      if (manual && !details) setState(() => _manualRequested = true);
       return;
     }
+    final quiet =
+        running ||
+        locked ||
+        _pickingPage != null ||
+        nav.currentState?.canPop() != false;
+    final runsAtRequest = _runs;
+    _scheduleUpdate();
     setState(() {
       _checking = true;
       _manualRequested = manual;
     });
+    final previous = releases.value;
+    releases.value = (
+      release: previous.release,
+      loading: true,
+      offline: false,
+      cached: previous.cached,
+    );
     AppRelease? release;
     bool newer = false;
     try {
@@ -199,24 +300,51 @@ class _StudioState extends State<Studio>
     }
     if (!mounted) return;
     final requested = _manualRequested;
+    final cached = previous.release;
+    final remote = release;
+    final reuseNotes =
+        remote != null &&
+        remote.notes.isEmpty &&
+        cached != null &&
+        remote.version == cached.version &&
+        cached.notes.isNotEmpty;
+    if (reuseNotes) release = remote.withNotes(cached.notes);
+    if (remote != null &&
+        remote.notes.isNotEmpty &&
+        (remote.notes != cached?.notes || remote.version != cached?.version)) {
+      unawaited(_cacheNotes(remote));
+    }
+    releases.value = (
+      release: release ?? cached,
+      loading: false,
+      offline: release == null,
+      cached: reuseNotes || release == null && cached != null,
+    );
     setState(() {
       if (release != null) available = newer ? release : null;
       _checking = false;
       _manualRequested = false;
     });
+    if (details) return;
     final navigator = nav.currentState;
     if (paused ||
         locked ||
-        (running && !requested) ||
+        _runs != runsAtRequest ||
+        (!requested && (running || quiet || _pickingPage != null)) ||
         agreement ||
         navigator == null ||
         navigator.canPop())
       return;
-    if (!requested && (x['muteUpdates'] == true || !newer)) return;
+    if (!requested &&
+        (x['muteUpdates'] == true ||
+            !newer ||
+            release?.version == _announcedVersion))
+      return;
     if (release != null && !newer) {
       toast('当前已是最新版本 $current');
       return;
     }
+    if (newer) _announcedVersion = release?.version;
     await _showUpdate(release);
   }
 
@@ -228,16 +356,14 @@ class _StudioState extends State<Studio>
       DialogRoute<String>(
         context: navigator.context,
         animationStyle: motionStyle(navigator.context),
-        builder: (_) => UpdateDialog(current: current, release: release),
+        builder: (_) => UpdateDialog(
+          current: current,
+          release: release,
+          onDetails: openUpdateDetails,
+        ),
       ),
     );
-    if (url != null && mounted) {
-      try {
-        await api.native('openUpdate', url);
-      } catch (e) {
-        toast(e);
-      }
-    }
+    if (url != null && mounted) await _openReleaseUrl(url);
   }
 
   String errorText(Object e) =>
@@ -383,14 +509,19 @@ class _StudioState extends State<Studio>
   }
 
   Future<void> reloadLog() async {
-    final state = await api.call('status');
-    if (mounted &&
-        !running &&
-        prefs['logs'] == true &&
-        state is Map &&
-        state['busy'] == false) {
-      setState(() => acceptStatus({...job, ...MapData.from(state)}));
-    }
+    final state = await api.call('status', true);
+    if (!mounted || prefs['logs'] != true || state is! Map) return;
+    // The job may have finished or changed during this read. Only the regular
+    // status loop owns progress, completion dialogs and pause controls.
+    if (running != (state['busy'] == true) || job['page'] != state['page'])
+      return;
+    setState(
+      () => acceptStatus({
+        ...job,
+        'history': state['history'],
+        'log': state['log'] ?? '',
+      }),
+    );
   }
 
   void change(String key, dynamic value, {bool rebuild = true}) {
@@ -411,12 +542,16 @@ class _StudioState extends State<Studio>
     } else {
       update();
     }
+    if (key == 'muteUpdates') _scheduleUpdate();
     if (isExtra) {
       save?.cancel();
       save = Timer(const Duration(milliseconds: 240), flush);
       if (running ||
           key == 'animations' ||
+          key == 'reduceMotionWhileProcessing' ||
           key == 'liquidGlass' ||
+          key == 'sliderBounce' ||
+          key == 'swipePages' ||
           key == 'muteUpdates')
         unawaited(flush());
     } else {
@@ -445,12 +580,20 @@ class _StudioState extends State<Studio>
     }
   }
 
-  Future<void> readCache() async {
+  Future<void> readCache({bool periodic = false}) async {
+    if (periodic && _cacheReads >= 2) return;
+    _cacheReads++;
+    final ticket = ++_cacheTicket;
+    _cachePolls = 0;
     try {
       final v = await api.call('cache');
-      if (mounted) setState(() => cache = v);
+      if (mounted && ticket == _cacheTicket && cache != v) {
+        setState(() => cache = v);
+      }
     } catch (e) {
-      toast(e);
+      if (mounted && ticket == _cacheTicket) toast(e);
+    } finally {
+      _cacheReads--;
     }
   }
 
@@ -480,37 +623,60 @@ class _StudioState extends State<Studio>
     if (i == tab || i < 0 || i >= titles.length) return;
     // Selection is committed on release, even if the OS suppresses animation frames.
     setState(() => tab = i);
-    if (x['animations'] == false ||
-        MediaQuery.maybeDisableAnimationsOf(nav.currentContext!) == true) {
-      skipFade.value = 1;
-    } else {
-      skipFade.forward(from: 0);
-    }
     if (i == 3) {
       unawaited(readCache());
       unawaited(readBackground());
     }
   }
 
-  Future<void> pick(int i) => guard(() async {
-    if (processing(i)) return;
-    final list = await api.native('pick', i == 0);
-    if (list == null || !mounted) return;
-    final seen = {for (final f in files[i]) f['uri']};
-    final added = <MapData>[];
-    for (final item in list) {
-      if (item is! Map || item['uri'] is! String || !seen.add(item['uri']))
-        continue;
-      added.add(MapData.from(item));
-      if (added.length % 64 == 0) {
-        await Future<void>.delayed(Duration.zero);
-        if (!mounted) return;
+  Future<void> pick(int i) async {
+    if (_pickingPage != null || locked || processing(i)) return;
+    setState(() => _pickingPage = i);
+    try {
+      final list = await api.native('pick', i == 0);
+      if (list == null || !mounted) return;
+      final seen = {for (final f in files[i]) f['uri']};
+      final added = <MapData>[];
+      for (final item in list) {
+        if (item is! Map || item['uri'] is! String || !seen.add(item['uri']))
+          continue;
+        added.add(MapData.from(item));
+        if (added.length % 64 == 0) {
+          await Future<void>.delayed(Duration.zero);
+          if (!mounted) return;
+        }
       }
+      if (added.isNotEmpty) setState(() => files[i].addAll(added));
+    } catch (e) {
+      if (mounted) toast(e);
+    } finally {
+      if (mounted) setState(() => _pickingPage = null);
     }
-    if (added.isNotEmpty) setState(() => files[i].addAll(added));
-  });
+  }
+
+  // A slow file picker or share destination must not prevent stopping a job.
+  Future<void> control(bool stop) async {
+    if (!running || _controlling) return;
+    _controlling = true;
+    final run = _runs;
+    try {
+      if (stop) {
+        await api.call('cancel');
+      } else {
+        final state = await api.call('pause', job['paused'] != true);
+        if (mounted && running && run == _runs && state['busy'] == true) {
+          setState(() => acceptStatus(MapData.from(state)));
+        }
+      }
+    } catch (e) {
+      if (mounted) toast(e);
+    } finally {
+      _controlling = false;
+    }
+  }
+
   Future<void> start(int i) => guard(() async {
-    if (files[i].isEmpty || running) return;
+    if (files[i].isEmpty || running || _pickingPage == i) return;
     if (i == 1 &&
         prefs['engine'] == 1 &&
         prefs['tier'] == 2 &&
@@ -537,10 +703,23 @@ class _StudioState extends State<Studio>
           job['pct'] != state['pct'] ||
           job['message'] != state['message'] ||
           job['log'] != state['log'] ||
+          job['outputRate'] != state['outputRate'] ||
+          job['speed'] != state['speed'] ||
           job['paused'] != state['paused'] ||
           job['approvalId'] != state['approvalId'] ||
           job['pending'] != state['pending']) {
-        setState(() => acceptStatus(MapData.from(state)));
+        final backgroundProgress =
+            running &&
+            state['busy'] == true &&
+            state['page'] == job['page'] &&
+            state['paused'] == job['paused'] &&
+            tab != job['page'];
+        if (backgroundProgress) {
+          // Other pages only show the task name and pause state.
+          acceptStatus(MapData.from(state));
+        } else {
+          setState(() => acceptStatus(MapData.from(state)));
+        }
       }
       updateApproval();
       final keep = running && prefs['keep'] == true;
@@ -553,8 +732,10 @@ class _StudioState extends State<Studio>
         }
       }
       if (!mounted) return;
+      if (tab == 3 && (!running || ++_cachePolls >= 5)) {
+        unawaited(readCache(periodic: running));
+      }
       if (!running) {
-        if (tab == 3) readCache();
         if (tab == job['page'] &&
             !locked &&
             nav.currentState?.canPop() == false) {
@@ -626,18 +807,19 @@ class _StudioState extends State<Studio>
       darkTheme: darkTheme,
       themeMode: ThemeMode.values[prefs['theme'] ?? 0],
       themeAnimationDuration:
-          x['animations'] == false ||
-              MediaQuery.maybeDisableAnimationsOf(context) == true
+          reduceMotion || MediaQuery.maybeDisableAnimationsOf(context) == true
           ? Duration.zero
           : const Duration(milliseconds: 240),
       builder: (ctx, child) {
         final media = MediaQuery.of(ctx);
         return MediaQuery(
           data: media.copyWith(
-            disableAnimations:
-                media.disableAnimations || x['animations'] == false,
+            disableAnimations: media.disableAnimations || reduceMotion,
           ),
-          child: child!,
+          child: BounceMotion(
+            enabled: x['sliderBounce'] != false,
+            child: child!,
+          ),
         );
       },
       home: Builder(
@@ -684,21 +866,18 @@ class _StudioState extends State<Studio>
 
   Widget home(BuildContext c) => Column(
     children: [
-      const Padding(
-        padding: EdgeInsets.fromLTRB(20, 10, 20, 12),
-        child: Brand(),
-      ),
+      const Padding(padding: EdgeInsets.fromLTRB(18, 7, 18, 8), child: Brand()),
       Expanded(
         child: Stack(
           fit: StackFit.expand,
           children: [
-            // Tabs change via the dock. Keep the page free for list and slider gestures.
-            FadeTransition(
-              opacity: arrival,
-              child: KeyedSubtree(
-                key: const ValueKey('active-page'),
-                child: _activePage(tab),
-              ),
+            PageSlide(
+              key: const ValueKey('active-page'),
+              index: tab,
+              count: titles.length,
+              swipe: x['swipePages'] == true,
+              onSelect: go,
+              child: _activePage(tab),
             ),
             // Fade only the last few pixels of the scrolling page. The gesture
             // inset stays clear, and content behind the floating dock can scroll.
@@ -706,14 +885,14 @@ class _StudioState extends State<Studio>
               left: 0,
               right: 0,
               bottom: 0,
-              height: 92,
+              height: 28,
               child: IgnorePointer(
                 child: DecoratedBox(
                   decoration: BoxDecoration(
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.bottomCenter,
-                      stops: const [0, .44, .90, 1],
+                      stops: const [0, .52, .92, 1],
                       colors: [
                         for (final a in const [0.0, .30, .96, 1.0])
                           Theme.of(
@@ -726,8 +905,8 @@ class _StudioState extends State<Studio>
               ),
             ),
             Positioned(
-              left: 22,
-              right: 22,
+              left: 14,
+              right: 14,
               bottom: 12,
               child: Center(
                 child: ConstrainedBox(
@@ -750,14 +929,13 @@ class _StudioState extends State<Studio>
     children: [
       if (running && i < 3 && !processing(i))
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          padding: const EdgeInsets.fromLTRB(16, 7, 16, 0),
           child: otherTaskNotice(i),
         ),
       Expanded(
-        child: ListView(
-          key: PageStorageKey('page-$i'),
-          primary: false,
-          padding: const EdgeInsets.fromLTRB(16, 0, 16, 102),
+        child: PageList(
+          page: i,
+          belowNotice: running && i < 3 && !processing(i),
           children: [if (i < 3) ...task(i) else ...settings()],
         ),
       ),
@@ -812,7 +990,7 @@ class _StudioState extends State<Studio>
             change: (enabled) => setState(() => x['muteUpdates'] = !enabled),
           ),
         ),
-        const Hint('开启后会连接 GitHub 查询版本。关闭不影响本地处理，可随时在设置中更改。'),
+        const Hint('启动时和前台使用期间每两小时向 GitHub 查询版本。处理时不自动弹窗，可在设置中关闭。'),
         const SizedBox(height: 18),
         FilledButton(
           onPressed: locked
@@ -845,6 +1023,7 @@ class _StudioState extends State<Studio>
     List<String> options, {
     int offset = 0,
     bool sheet = false,
+    List<String>? details,
     VoidCallback? help,
   }) => Choice(
     key: ValueKey(key),
@@ -853,6 +1032,7 @@ class _StudioState extends State<Studio>
     items: options,
     index: ((prefs[key] ?? x[key]) as int) - offset,
     sheet: sheet,
+    details: details,
     onChanged: (v) => change(key, v + offset),
   );
   Widget toggle(String label, String key) =>
@@ -866,7 +1046,6 @@ class _StudioState extends State<Studio>
     int places = 0,
   }) => Adjustment(
     key: ValueKey(key),
-    suffix: key == 'sourceMixPercent' ? '%' : '',
     label: label,
     v: (x[key] as num).toDouble(),
     min: min,
@@ -929,18 +1108,23 @@ class _StudioState extends State<Studio>
     final fixedRepair = ratios.contains(repair);
     final entries = files[i];
     final owner = processing(i);
-    final other = running && !owner;
     final result = lastJobs[i];
+    final log = (result['log'] as String? ?? '').trim();
     return [
       ImportPanel(
         engine: api,
         image: image,
         files: entries,
-        locked: locked || owner,
+        locked: locked || owner || _pickingPage != null,
         add: () => pick(i),
         remove: (j) => setState(() => entries.removeAt(j)),
         clear: () => setState(entries.clear),
       ),
+      if (_pickingPage == i)
+        const Padding(
+          padding: EdgeInsets.only(bottom: 12),
+          child: Hint('正在读取素材…'),
+        ),
       IgnorePointer(
         ignoring: locked || owner,
         child: Column(
@@ -950,7 +1134,19 @@ class _StudioState extends State<Studio>
               children: [
                 select(interp ? '补帧倍率' : '放大倍率', 'scale$i', ['2×', '3×', '4×']),
                 if (image) ...[
-                  select('超分模型', 'photoModel', ['通用', '动漫', '细节', '高清']),
+                  select(
+                    '超分模型',
+                    'photoModel',
+                    const ['通用', '动漫', '细节', '高清', '超高清'],
+                    sheet: true,
+                    details: const [
+                      'realesr-general-x4v3',
+                      'realesr-animevideov3',
+                      '4xLSDIRCompactR3',
+                      'Real-CUGAN up4x-denoise3x',
+                      'Real-ESRGAN x4plus',
+                    ],
+                  ),
                   Choice(
                     label: '模糊图智能修复',
                     items: const ['自动', '固定缩放', '关'],
@@ -1013,7 +1209,10 @@ class _StudioState extends State<Studio>
                   ),
                 ] else ...[
                   select('超分模型', 'videoModel', ['通用', '动漫']),
-                  slider('原片混合', 'sourceMixPercent', 0, 75, 75),
+                  select('分块大小', 'videoTile', [
+                    for (final size in videoTiles)
+                      size == 0 ? '自动' : '$size × $size px',
+                  ], sheet: true),
                 ],
               ],
             ),
@@ -1102,26 +1301,9 @@ class _StudioState extends State<Studio>
               Panel(
                 animate: false,
                 children: [
-                  ExpansionTile(
+                  ExpandableSettings(
                     key: const PageStorageKey('photo-enhance'),
-                    expansionAnimationStyle: AnimationStyle(
-                      curve: settleCurve,
-                      reverseCurve: const Cubic(.3, 0, .4, 1),
-                      duration: motion(nav.currentContext!, 380),
-                      reverseDuration: motion(nav.currentContext!, 295),
-                    ),
-                    tilePadding: EdgeInsets.zero,
-                    clipBehavior: Clip.antiAlias,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    collapsedShape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(14),
-                    ),
-                    title: const Text(
-                      '画面增强',
-                      style: TextStyle(fontWeight: FontWeight.w600),
-                    ),
+                    title: '画面增强',
                     children: [
                       select('降噪', 'denoise', ['关闭', '轻度', '中度', '强度']),
                       for (final field in {
@@ -1143,6 +1325,7 @@ class _StudioState extends State<Studio>
                   select('输出格式', 'jpeg', ['PNG', 'JPG'])
                 else
                   select('导出质量', 'export$i', ['低', '中', '高', '极高']),
+                if (i == 2) toggle('保留音频', 'keepAudio'),
               ],
             ),
           ],
@@ -1150,7 +1333,7 @@ class _StudioState extends State<Studio>
       ),
       if (!owner && entries.isNotEmpty)
         FilledButton.icon(
-          onPressed: busy ? null : () => start(i),
+          onPressed: busy || _pickingPage == i ? null : () => start(i),
           icon: const Icon(Icons.play_arrow_rounded),
           label: const Text('开始处理'),
         ),
@@ -1158,6 +1341,36 @@ class _StudioState extends State<Studio>
         Panel(
           key: ValueKey('active-job-$i'),
           title: titles[i],
+          trailing: !image && (job['outputRate'] ?? '').isNotEmpty
+              ? Expanded(
+                  flex: 2,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      Text(
+                        job['outputRate'],
+                        textAlign: TextAlign.end,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                        ),
+                      ),
+                      if (job['paused'] != true &&
+                          (job['speed'] ?? '').isNotEmpty)
+                        Text(
+                          job['speed'],
+                          textAlign: TextAlign.end,
+                          style: TextStyle(
+                            color: Theme.of(
+                              nav.currentContext!,
+                            ).colorScheme.onSurfaceVariant,
+                            fontSize: 12,
+                          ),
+                        ),
+                    ],
+                  ),
+                )
+              : null,
           children: [
             Text(job['message'] ?? ''),
             const SizedBox(height: 10),
@@ -1170,21 +1383,14 @@ class _StudioState extends State<Studio>
               children: [
                 Expanded(
                   child: OutlinedButton(
-                    onPressed: () => guard(() async {
-                      final state = await api.call('pause', !job['paused']);
-                      if (mounted && running && state['busy'] == true) {
-                        setState(() => acceptStatus(MapData.from(state)));
-                      }
-                    }),
+                    onPressed: () => control(false),
                     child: Text(job['paused'] ? '继续' : '暂停'),
                   ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: FilledButton(
-                    onPressed: () => guard(() async {
-                      await api.call('cancel');
-                    }),
+                    onPressed: () => control(true),
                     child: const Text('停止'),
                   ),
                 ),
@@ -1197,23 +1403,50 @@ class _StudioState extends State<Studio>
           padding: const EdgeInsets.all(12),
           child: Text(result['message']),
         ),
-      if (!other && prefs['logs'] && (result['log'] ?? '').isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.only(top: 12),
-          child: Panel(
-            key: ValueKey('run-log-$i'),
-            animate: false,
-            title: '运行日志',
-            children: [
+      if (prefs['logs'] == true &&
+          !owner &&
+          entries.isNotEmpty &&
+          (result['message'] ?? '').isEmpty)
+        const SizedBox(height: 12),
+      if (prefs['logs'] == true)
+        Panel(
+          key: ValueKey('run-log-$i'),
+          animate: false,
+          title: '运行日志',
+          trailing: TextButton(onPressed: viewLogs, child: const Text('查看日志')),
+          children: [
+            if (log.isEmpty)
+              Text(
+                owner ? '正在准备任务…' : '暂无运行记录',
+                style: TextStyle(
+                  color: Theme.of(
+                    nav.currentContext!,
+                  ).colorScheme.onSurfaceVariant,
+                  fontSize: 13,
+                ),
+              )
+            else
               SelectableText(
-                result['log'],
+                log,
                 style: const TextStyle(fontSize: 12, height: 1.55),
               ),
-            ],
-          ),
+          ],
         ),
     ];
   }
+
+  Future<void> viewLogs() => guard(() async {
+    final text = await api.call('logs');
+    if (mounted) {
+      detail(
+        '运行日志',
+        ListView(
+          padding: const EdgeInsets.all(16),
+          children: [SelectableText(text.isEmpty ? '暂无日志' : text)],
+        ),
+      );
+    }
+  });
 
   void detail(String title, Widget content) {
     Widget page(BuildContext ctx) => Scaffold(
@@ -1232,6 +1465,71 @@ class _StudioState extends State<Studio>
     );
   }
 
+  static const themeChoices = ['跟随系统', '浅色', '深色'];
+
+  void openAppearance() {
+    detail(
+      '主题和样式',
+      StatefulBuilder(
+        builder: (context, refresh) {
+          void apply(String key, dynamic value) {
+            change(key, value);
+            // The route lives above the home scaffold. Update its controls too.
+            refresh(() {});
+          }
+
+          Widget option(String label, String key) => Toggle(
+            label,
+            value: prefs[key] ?? x[key],
+            change: (v) => apply(key, v),
+          );
+          return Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 640),
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+                children: [
+                  Panel(
+                    children: [
+                      Choice(
+                        label: '主题',
+                        items: themeChoices,
+                        index: prefs['theme'] ?? 0,
+                        onChanged: (v) => apply('theme', v),
+                      ),
+                    ],
+                  ),
+                  Panel(
+                    title: '动效与手势',
+                    children: [
+                      option('界面动画', 'animations'),
+                      option('液态玻璃', 'liquidGlass'),
+                      Toggle(
+                        '丝滑回弹',
+                        value: BounceMotion.of(context),
+                        change: MediaQuery.disableAnimationsOf(context)
+                            ? null
+                            : (v) => apply('sliderBounce', v),
+                      ),
+                      option('左右滑动切换页面', 'swipePages'),
+                    ],
+                  ),
+                  Panel(children: [option('显示运行日志', 'logs')]),
+                  Panel(
+                    children: [
+                      option('处理时削弱界面动效', 'reduceMotionWhileProcessing'),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
   Future<void> backgroundGuide() async {
     final done = x['lockConfirmed'] == true;
     final accepted = await confirm(
@@ -1247,6 +1545,14 @@ class _StudioState extends State<Studio>
       ignoring: locked,
       child: Column(
         children: [
+          SupportPanel(
+            onSponsor: () => guard(() async {
+              await api.native('sponsor');
+            }),
+            onSave: () => guard(() async {
+              if (await api.native('saveSponsor') == true) toast('赞赏码已保存到相册');
+            }),
+          ),
           Reveal(
             show:
                 battery == false ||
@@ -1280,12 +1586,12 @@ class _StudioState extends State<Studio>
             ),
           ),
           Panel(
-            title: '主题和样式',
             children: [
-              select('主题', 'theme', ['跟随系统', '浅色', '深色']),
-              toggle('界面动画', 'animations'),
-              toggle('液态玻璃', 'liquidGlass'),
-              toggle('显示运行日志', 'logs'),
+              Line(
+                '主题和样式',
+                value: themeChoices[prefs['theme'] ?? 0],
+                tap: openAppearance,
+              ),
             ],
           ),
           Panel(
@@ -1317,7 +1623,7 @@ class _StudioState extends State<Studio>
                     : () => guard(() async {
                         if (await confirm(
                           '清理缓存',
-                          '将删除临时处理文件，保留原片、相册中的成品和本机诊断日志。',
+                          '将删除临时处理文件和 GPU 编译缓存，保留原片、相册中的成品、模型和本机诊断日志。下次首次使用 GPU 时可能稍慢。',
                           '清理',
                         )) {
                           await api.call('clean');
@@ -1326,22 +1632,7 @@ class _StudioState extends State<Studio>
                         }
                       }),
               ),
-              Line(
-                '查看日志',
-                tap: () => guard(() async {
-                  final text = await api.call('logs');
-                  if (mounted)
-                    detail(
-                      '运行日志',
-                      ListView(
-                        padding: const EdgeInsets.all(16),
-                        children: [
-                          SelectableText(text.isEmpty ? '暂无日志' : text),
-                        ],
-                      ),
-                    );
-                }),
-              ),
+              Line('查看日志', tap: viewLogs),
               Line(
                 '分享日志',
                 tap: () => guard(() async {
@@ -1356,17 +1647,9 @@ class _StudioState extends State<Studio>
               ),
             ],
           ),
-          SupportPanel(
-            onSponsor: () => guard(() async {
-              await api.native('sponsor');
-            }),
-            onSave: () => guard(() async {
-              if (await api.native('saveSponsor') == true) toast('赞赏码已保存到相册');
-            }),
-          ),
           Panel(
             title: '关于 ALH Pro',
-            trailing: VersionBadge(info['version'] ?? '1.0.1'),
+            trailing: VersionBadge(info['version'] ?? fallbackVersion),
             children: [
               UpdateControls(
                 hasUpdate: available != null,
@@ -1377,6 +1660,7 @@ class _StudioState extends State<Studio>
                 onMute: (value) => change('muteUpdates', value),
                 checking: _checking && _manualRequested,
               ),
+              Line('更新详情', tap: openUpdateDetails),
               if (info['qqGroup'] case final String group)
                 Line('官方Q群', value: group, tap: () => showCommunity(group)),
               Line(
@@ -1384,6 +1668,12 @@ class _StudioState extends State<Studio>
                 value: 'alhpro.cn',
                 tap: () => guard(() async {
                   await api.native('website');
+                }),
+              ),
+              Line(
+                '查看 GitHub',
+                tap: () => guard(() async {
+                  await api.native('github');
                 }),
               ),
               Line('使用协议与免责声明', tap: () => detail('使用协议', terms(false))),

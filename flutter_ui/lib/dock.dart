@@ -1,8 +1,11 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/physics.dart'
+    show SpringSimulation, SpringDescription, Tolerance;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'engine.dart';
 import 'dock_lens.dart';
+import 'dock_glass.dart';
 import 'widgets.dart' show settleCurve;
 
 class Dock extends StatefulWidget {
@@ -30,18 +33,26 @@ double filterDockSpeed(double previous, double delta, double seconds) {
 
 class _DockState extends State<Dock> with TickerProviderStateMixin {
   static const height = 64.0, inset = 5.0;
-  static const icons = [
-    Icons.photo_outlined,
-    Icons.slow_motion_video_rounded,
-    Icons.video_settings_outlined,
-    Icons.tune_rounded,
-  ];
   late final press = AnimationController(vsync: this);
+  late final recoil = AnimationController.unbounded(vsync: this);
   late final position = AnimationController.unbounded(
     vsync: this,
     value: widget.selected.toDouble(),
   );
+  late final highlight = ValueNotifier<int>(widget.selected);
   final speed = ValueNotifier<double>(0);
+
+  @override
+  void initState() {
+    super.initState();
+    // Text changes only at a slot boundary, never on each frame of a drag.
+    position.addListener(() {
+      if ((position.value - highlight.value).abs() > .53 || !dragging) {
+        highlight.value = position.value.round().clamp(0, titles.length - 1);
+      }
+    });
+  }
+
   late final Ticker flow = createTicker(_advance);
   Duration _lastTime = Duration.zero;
   double _lastPlace = 0;
@@ -63,6 +74,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     if (!glass) {
       flow.stop();
       speed.value = 0;
+      recoil.value = 0;
     }
     if (still) {
       press.value = 0;
@@ -74,8 +86,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   void didUpdateWidget(Dock old) {
     super.didUpdateWidget(old);
     if (widget.glass != old.glass) _applyPreferences();
-    // The body cannot swipe between pages. Its scroll animation must not
-    // feed intermediate page offsets back into the user's dock gesture.
+    // Only a committed page change should retarget the capsule.
     if (widget.selected != old.selected &&
         pointer == null &&
         widget.selected != goal) {
@@ -88,7 +99,9 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     flow.dispose();
     speed.dispose();
     position.dispose();
+    highlight.dispose();
     press.dispose();
+    recoil.dispose();
     super.dispose();
   }
 
@@ -140,6 +153,13 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     if (!step.isFinite || step <= 0) return;
     pointer = e.pointer;
     origin = e.localPosition;
+    if (recoil.isAnimating) {
+      recoil.animateTo(
+        0,
+        duration: const Duration(milliseconds: 72),
+        curve: Curves.easeOut,
+      );
+    }
     dragging = false;
     final initial = _slot(origin.dx);
     // Preserve where the finger grabbed the capsule, including off-centre presses.
@@ -181,6 +201,20 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
         : dragging
         ? position.value.round()
         : goal;
+    // Apply the spring to the shape only. The centre and hit targets never
+    // overshoot a slot, even if the previous drag is interrupted.
+    if (glass && dragging && !cancel) {
+      recoil.animateWith(
+        SpringSimulation(
+          const SpringDescription(mass: 1, stiffness: 470, damping: 19),
+          recoil.value,
+          0,
+          19 + 13 * speed.value.abs(),
+          tolerance: const Tolerance(distance: .012, velocity: .24),
+          snapToEnd: true,
+        ),
+      );
+    }
     pointer = null;
     dragging = false;
     _move(index);
@@ -218,6 +252,9 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     final dark = colors.brightness == Brightness.dark;
     final surface = dark ? const Color(0xff222328) : const Color(0xfffdfdfe);
     final solid = dark ? const Color(0xff383a40) : const Color(0xffe8eaee);
+    final secondary = glass
+        ? DockSurface.secondaryInk(dark)
+        : colors.onSurfaceVariant;
     final radius = BorderRadius.circular(height / 2);
     return SizedBox(
       height: height,
@@ -251,171 +288,148 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   borderRadius: radius,
-                  color: surface,
                   boxShadow: [
                     BoxShadow(
                       color: Colors.black.withValues(alpha: dark ? .20 : .105),
-                      blurRadius: 19,
+                      blurRadius: 15,
+                      spreadRadius: -2,
                       offset: const Offset(0, 5),
                     ),
                   ],
                 ),
-                child: ClipRRect(
-                  borderRadius: radius,
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      ExcludeSemantics(
-                        child: AnimatedBuilder(
-                          animation: Listenable.merge([position, press, speed]),
-                          child: row(
-                            (i) => _TabGlyph(
-                              index: i,
-                              position: position,
-                              child: Icon(icons[i], size: 22),
-                            ),
-                          ),
-                          builder: (ctx, iconsLayer) {
-                            final depth = glass ? press.value : 0.0;
-                            final center = inset + (position.value + .5) * step;
-                            final bend = speed.value * depth;
-                            final travel = bend.abs();
-                            final w = math.min(
-                              step - 2 + depth * 4 + travel * 8,
-                              2.0 *
-                                  math.min(center - 1.5, width - center - 1.5),
-                            );
-                            final h =
-                                height - 2 * inset + depth * 4 - travel * 1.8;
-                            final rect = Rect.fromCenter(
-                              center: Offset(center, height / 2),
-                              width: w,
-                              height: h,
-                            );
-                            final tint = Color.lerp(
-                              solid,
-                              dark
-                                  ? const Color(0xff444852)
-                                  : const Color(0xffdfe4ec),
-                              depth,
-                            )!;
-                            return Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                Positioned.fromRect(
-                                  rect: rect,
-                                  child: DecoratedBox(
-                                    key: const ValueKey('selection-capsule'),
-                                    decoration: BoxDecoration(
-                                      borderRadius: radius,
-                                      color: tint,
+                // Only the frosted backdrop requires the outer clip. The
+                // moving capsule needs room for its soft, concentric shadow.
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  fit: StackFit.expand,
+                  children: [
+                    ClipRRect(
+                      borderRadius: radius,
+                      child: glass
+                          ? AnimatedBuilder(
+                              animation: press,
+                              builder: (_, _) => DockSurface(
+                                dark: dark,
+                                depth: press.value,
+                                surface: surface,
+                              ),
+                            )
+                          : ColoredBox(color: surface),
+                    ),
+                    ExcludeSemantics(
+                      child: AnimatedBuilder(
+                        animation: Listenable.merge([
+                          position,
+                          press,
+                          speed,
+                          recoil,
+                        ]),
+                        // Lay out native labels once and paint them under the
+                        // lens. Hit targets stay in the fixed semantics row.
+                        child: ValueListenableBuilder<int>(
+                          valueListenable: highlight,
+                          builder: (_, slot, _) => row(
+                            (i) => Padding(
+                              padding: const EdgeInsets.only(top: 28),
+                              child: Center(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  child: Text(
+                                    titles[i],
+                                    maxLines: 1,
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: slot == i
+                                          ? colors.primary
+                                          : secondary,
                                     ),
                                   ),
                                 ),
-                                DockLens(
-                                  bounds: rect,
-                                  depth: depth,
-                                  bend: bend,
-                                  child: iconsLayer!,
-                                ),
-                              ],
-                            );
-                          },
-                        ),
-                      ),
-                      // Text is always native-resolution Flutter text. Never put it
-                      // through the icon mask or the glass fragment shader.
-                      ExcludeSemantics(
-                        child: row(
-                          (i) => _TabGlyph(
-                            index: i,
-                            position: position,
-                            selected: widget.selected == i,
-                            child: Text(titles[i], maxLines: 1),
+                              ),
+                            ),
                           ),
                         ),
+                        builder: (ctx, labels) {
+                          final depth = glass ? press.value : 0.0;
+                          final center = inset + (position.value + .5) * step;
+                          final bend = speed.value * depth;
+                          final travel = bend.abs();
+                          final pulse = glass ? recoil.value : 0.0;
+                          final w = math.min(
+                            math.max(
+                              1.0,
+                              step - 2 + depth * 3 + travel * 24 - pulse * 10,
+                            ),
+                            2.0 * math.min(center - 1.5, width - center - 1.5),
+                          );
+                          final h =
+                              height -
+                              2 * inset +
+                              depth * 2.5 -
+                              travel * 10.5 +
+                              pulse * 3.2;
+                          final rect = Rect.fromCenter(
+                            center: Offset(center, height / 2),
+                            width: w,
+                            height: h,
+                          );
+                          Widget symbols(bool refractVectors) => DockLens(
+                            count: titles.length,
+                            position: position.value,
+                            size: rect.size,
+                            depth: depth,
+                            bend: bend,
+                            inset: inset,
+                            step: step,
+                            refractVectors: refractVectors,
+                            secondary: secondary,
+                          );
+                          if (glass) {
+                            return GlassSelection(
+                              rect: rect,
+                              dark: dark,
+                              depth: depth,
+                              bend: bend,
+                              solid: solid,
+                              labels: labels!,
+                              child: symbols,
+                            );
+                          }
+                          return Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              Positioned.fromRect(
+                                rect: rect,
+                                child: DecoratedBox(
+                                  key: const ValueKey('selection-capsule'),
+                                  decoration: BoxDecoration(
+                                    borderRadius: radius,
+                                    color: solid,
+                                  ),
+                                ),
+                              ),
+                              symbols(false),
+                              labels!,
+                            ],
+                          );
+                        },
                       ),
-                      row(
-                        (i) => Semantics(
-                          label: titles[i],
-                          button: true,
-                          selected: i == widget.selected,
-                          onTap: () {
-                            _move(i);
-                            widget.onSelect(i);
-                          },
-                          child: const SizedBox.expand(),
-                        ),
+                    ),
+                    row(
+                      (i) => Semantics(
+                        label: titles[i],
+                        button: true,
+                        selected: i == widget.selected,
+                        onTap: () {
+                          _move(i);
+                          widget.onSelect(i);
+                        },
+                        child: const SizedBox.expand(),
                       ),
-                    ],
-                  ),
+                    ),
+                  ],
                 ),
-              ),
-            );
-          },
-        ),
-      ),
-    );
-  }
-}
-
-class _TabGlyph extends StatelessWidget {
-  const _TabGlyph({
-    required this.index,
-    required this.position,
-    required this.child,
-    this.selected,
-  });
-  final int index;
-  final Animation<double> position;
-  final bool? selected;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) {
-    final c = Theme.of(context).colorScheme;
-    if (selected != null) {
-      return Padding(
-        padding: const EdgeInsets.only(top: 28),
-        child: Center(
-          child: FittedBox(
-            fit: BoxFit.scaleDown,
-            child: DefaultTextStyle(
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.w600,
-                color: selected! ? c.primary : c.onSurfaceVariant,
-              ),
-              child: child,
-            ),
-          ),
-        ),
-      );
-    }
-    return Center(
-      child: Transform.translate(
-        offset: const Offset(0, -9),
-        child: AnimatedBuilder(
-          animation: position,
-          child: child,
-          builder: (ctx, glyph) {
-            final lens = DockLens.of(ctx);
-            final offset = (position.value - index).clamp(-1.0, 1.0);
-            final focus = 1.0 - offset.abs();
-            final amount = (lens?.depth ?? 0) * focus * focus;
-            final bend = (lens?.bend ?? 0) * focus;
-            return Transform(
-              alignment: Alignment.center,
-              transform: Matrix4.identity()
-                ..setEntry(0, 0, 1 + amount * .10 + bend.abs() * .06)
-                ..setEntry(1, 1, 1 + amount * .075)
-                ..setEntry(0, 1, -.045 * bend)
-                ..setEntry(0, 3, offset * amount * 5 - bend * .8),
-              child: IconTheme(
-                data: IconThemeData(
-                  color: Color.lerp(c.onSurfaceVariant, c.primary, focus),
-                ),
-                child: glyph!,
               ),
             );
           },

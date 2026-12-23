@@ -34,11 +34,16 @@ public final class FlutterHome extends FlutterActivity {
     private static final Uri ENGINE_URI = Uri.parse("content://com.alhhh.alhpro.engine");
     private static final String NOTIFY_CHANNEL = "alh_pro_job";
     private static final String SPONSOR_URL = "https://www.ifdian.net/a/AlL666";
+    private static final String GITHUB_URL = "https://github.com/AlLHHH/ALH-Pro-Mobile";
     private static final String WEBSITE_URL = "https://alhpro.cn";
     private static final int PICK = 4701, PERMISSION = 4702, EXPORT = 4703, SAVE_PERMISSION = 4704, NOTIFY_PERMISSION = 4705;
     private static final ExecutorService work = Executors.newSingleThreadExecutor();
     // Slow document providers must not hold up job status, cancellation or settings.
     private static final ExecutorService documents = Executors.newSingleThreadExecutor();
+    private static final ExecutorService files = Executors.newSingleThreadExecutor();
+    // A provider may ignore cancellation. Keep at most one lookup and no backlog.
+    private static final ExecutorService metadata = new ThreadPoolExecutor(
+        0, 1, 30L, TimeUnit.SECONDS, new SynchronousQueue<Runnable>());
     private static final ExecutorService lifecycle = Executors.newSingleThreadExecutor();
     private MethodChannel.Result pending, savePending, notifyPending;
     private MethodChannel bridge;
@@ -291,6 +296,9 @@ public final class FlutterHome extends FlutterActivity {
                         if (isReleaseUrl(url)) openLink(url, reply);
                         else reply.error("update", "无效的更新链接", null);
                         return;
+                    case "github":
+                        openLink(GITHUB_URL, reply);
+                        return;
                     case "website":
                         website(reply);
                         return;
@@ -454,7 +462,7 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     private static boolean isReleaseUrl(String url) {
-        String releases = "https://github.com/AlLHHH/ALH-Pro-Mobile/releases";
+        String releases = GITHUB_URL + "/releases";
         String mirror = "https://gh-proxy.com/";
         String version = "[0-9]{1,9}(?:\\.[0-9]{1,9}){2}";
         if (url.equals(releases) || url.matches(java.util.regex.Pattern.quote(releases) + "/tag/[vV]?" + version)) return true;
@@ -482,7 +490,7 @@ public final class FlutterHome extends FlutterActivity {
             return;
         }
         logSharing = true;
-        work.execute(new Runnable() { public void run() {
+        files.execute(new Runnable() { public void run() {
             File created = null;
             try {
                 final File dir = ShareProvider.shareDir(FlutterHome.this);
@@ -559,7 +567,7 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     private void performSaveSponsor(final MethodChannel.Result reply) {
-        work.execute(new Runnable() { public void run() {
+        files.execute(new Runnable() { public void run() {
             try {
                 saveSponsorNow();
                 runOnUiThread(new Runnable() { public void run() {
@@ -682,7 +690,8 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     private void dispatch(String method,String json,MethodChannel.Result reply) {
-        work.execute(new Runnable(){ public void run(){
+        ExecutorService queue = ("cache".equals(method) || "writeLog".equals(method)) ? files : work;
+        queue.execute(new Runnable(){ public void run(){
             try {
                 Bundle b = getContentResolver().call(Uri.parse("content://com.alhhh.alhpro.engine"), method, json, null);
                 if (b == null) throw new IllegalStateException("无法连接处理引擎");
@@ -693,6 +702,31 @@ public final class FlutterHome extends FlutterActivity {
                 runOnUiThread(new Runnable(){ public void run(){ if (bridge != null) reply.error("engine", e.getMessage(),null); }});
             }
         }});
+    }
+
+    private static List<Map<String,Object>> describeFiles(ContentResolver resolver, List<Uri> uris, String fallback) {
+        List<Map<String,Object>> items = new ArrayList<>(uris.size());
+        for (Uri u : uris) {
+            String name = fallback + " " + (items.size() + 1);
+            long size = 0;
+            if (resolver != null) {
+                if (Thread.currentThread().isInterrupted()) break;
+                try(Cursor c=resolver.query(u,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)) {
+                    if(c!=null && c.moveToFirst()) {
+                        int n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        int bytes = c.getColumnIndex(OpenableColumns.SIZE);
+                        if(n>=0 && !c.isNull(n)) name=c.getString(n);
+                        if(bytes>=0 && !c.isNull(bytes)) size=Math.max(0,c.getLong(bytes));
+                    }
+                } catch(Exception ignored) {}
+            }
+            Map<String,Object> item = new HashMap<>();
+            item.put("uri",u.toString());
+            item.put("name",name);
+            item.put("size",size);
+            items.add(item);
+        }
+        return items;
     }
 
     @Override protected void onActivityResult(int code,int status,Intent data) {
@@ -718,22 +752,26 @@ public final class FlutterHome extends FlutterActivity {
                 if (clips != null) {
                     for(int i=0;i<clips.getItemCount();i++) uris.add(clips.getItemAt(i).getUri());
                 } else if (data.getData()!=null) uris.add(data.getData());
+                final List<Uri> valid = new ArrayList<>();
                 for (Uri u : uris) {
-                    if (isDestroyed()) return;
-                    if (u==null || !"content".equals(u.getScheme())) continue;
-                    String name=fallback+" "+(items.size()+1);
-                    long size=0;
-                    try(Cursor c=resolver.query(u,new String[]{OpenableColumns.DISPLAY_NAME,OpenableColumns.SIZE},null,null,null)) {
-                        if(c!=null && c.moveToFirst()) {
-                            int n = c.getColumnIndex(OpenableColumns.DISPLAY_NAME);
-                            int bytes = c.getColumnIndex(OpenableColumns.SIZE);
-                            if(n>=0 && !c.isNull(n)) name=c.getString(n);
-                            if(bytes>=0 && !c.isNull(bytes)) size=Math.max(0,c.getLong(bytes));
+                    if (u != null && "content".equals(u.getScheme())) valid.add(u);
+                }
+                if (isDestroyed()) return;
+                Future<List<Map<String,Object>>> lookup = null;
+                try {
+                    lookup = metadata.submit(new Callable<List<Map<String,Object>>>() {
+                        public List<Map<String,Object>> call() {
+                            return describeFiles(resolver, valid, fallback);
                         }
-                    } catch(Exception ignored) {}
-                    Map<String,Object> m=new HashMap<>();
-                    m.put("uri",u.toString()); m.put("name",name); m.put("size",size);
-                    items.add(m);
+                    });
+                    items.addAll(lookup.get(1200, TimeUnit.MILLISECONDS));
+                } catch (TimeoutException | RejectedExecutionException | ExecutionException unavailable) {
+                    if (lookup != null) lookup.cancel(true);
+                    items.addAll(describeFiles(null, valid, fallback));
+                } catch (InterruptedException interrupted) {
+                    if (lookup != null) lookup.cancel(true);
+                    Thread.currentThread().interrupt();
+                    items.addAll(describeFiles(null, valid, fallback));
                 }
                 runOnUiThread(new Runnable(){ public void run(){
                     if (bridge==owner && !isDestroyed()) reply.success(items);

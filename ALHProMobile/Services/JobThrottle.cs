@@ -14,6 +14,9 @@ public static class JobThrottle
 
 	private static double _sleptMs;
 
+	private static double _carryMs;
+	private static bool _lastVisible;
+
 	private static string? _gearText;
 
 	private static readonly double[] _win = new double[8];
@@ -134,13 +137,15 @@ public static class JobThrottle
 			_loggedGear = text;
 			AppDebug.LogD($"[速率] {text} · {AppSettings.PerfGearName(gear)}");
 		}
-		return ThrottlePolicy.Delay(visible, gear, head, ms);
+		if (_lastVisible != visible) _carryMs = 0;
+		_lastVisible = visible;
+		return ThrottlePolicy.PacedDelay(visible, gear, head, ms, ref _carryMs);
 	}
 
 	internal static void ResetSamples()
 	{
 		_gear = AppSettings.PerfGear;
-		_lastFrameMs = _sleptMs = 0;
+		_lastFrameMs = _sleptMs = _carryMs = 0;
 		_winI = _winN = 0;
 		_loggedGear = "";
 		_gearText = null;

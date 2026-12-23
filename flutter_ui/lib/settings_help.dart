@@ -5,7 +5,10 @@ const performanceHelp = (
   title: '性能模式',
   intro: '性能模式控制前后台的处理节奏与应用温控策略，不改变所选模型、放大倍率、补帧倍率或导出质量。',
   entries: [
-    ('保守', '前台常温时全速运行。切到后台后，每个处理周期通常增加约 10% 的等待时间，减少对其他应用的影响。温度升高时会较早降低处理速度。'),
+    (
+      '保守',
+      '常温下，前台按计算耗时增加约 4% 的等待，切到后台后增加约 30%，为其他应用留出更多资源。温度升高时会进一步放缓。等待时长有上限，不影响导出视频的播放速度。',
+    ),
     ('均衡', '前台和后台在常温下均以全速运行。当系统报告温度升高时，逐步增加等待时间。温度回落后恢复正常速度，适合日常使用。'),
     ('全速', '前台和后台均不额外等待，关闭应用自身的温控调速。长时间运行可能增加耗电与发热，系统仍可限制处理速度或结束任务。'),
     (
@@ -36,12 +39,8 @@ const alhHelp = (
 typedef Help = ({String title, String intro, List<(String, String)> entries});
 
 Future<void> showHelp(BuildContext context, Help help, {bool half = true}) =>
-    showModalBottomSheet<void>(
-      sheetAnimationStyle: motionStyle(context),
+    showPanelSheet<void>(
       context: context,
-      useSafeArea: true,
-      isScrollControlled: true,
-      showDragHandle: true,
       builder: (ctx) => SafeArea(
         top: false,
         child: ConstrainedBox(

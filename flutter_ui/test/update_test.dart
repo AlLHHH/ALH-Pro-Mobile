@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ui' as ui;
 import 'package:alh_mobile/engine.dart';
 import 'package:alh_mobile/main.dart';
 import 'package:alh_mobile/updates.dart';
@@ -23,9 +24,20 @@ AppRelease stable(String tag) => AppRelease.parse({
 })!;
 
 class UpdateDevice extends Device {
+  bool processing = false;
+  MapData get task => {
+    'busy': processing,
+    'page': 2,
+    'paused': false,
+    'pct': 26,
+    'message': '正在超分',
+    'log': '',
+    'pending': '',
+  };
   bool first = false, muted = false, saveFailed = false, showChanges = false;
   List<List<Object>> terms = [];
-  String? opened;
+  String? opened, saved;
+  String version = '1.0.0';
   int requests = 0;
   AppRelease? release = stable('v1.1.0');
   Completer<AppRelease?>? pending;
@@ -39,16 +51,27 @@ class UpdateDevice extends Device {
 
   @override
   Future<dynamic> call(String action, [Object? data]) async {
+    if (action == 'start') {
+      processing = true;
+      return task;
+    }
+    if (action == 'status') return task;
     if (action == 'init') {
       return <String, dynamic>{
         ...await super.call(action),
-        'version': '1.0.0',
+        'version': version,
+        'status': task,
+        'announcement': saved,
         'extra': jsonEncode({'muteUpdates': muted}),
         'agreement': first,
         'showChanges': showChanges,
         'terms': terms,
         'qqGroup': '767832870',
       };
+    }
+    if (action == 'cacheAnnouncement') {
+      saved = jsonEncode(data);
+      return true;
     }
     if (action == 'changesSeen') {
       showChanges = false;
@@ -94,6 +117,180 @@ Future<void> tap(WidgetTester t, String label) async {
 }
 
 void main() {
+  AppRelease note(String tag, String body) => AppRelease.parse({
+    'tag_name': tag,
+    'assets': [asset(tag)],
+    'body': body,
+  })!;
+  test(
+    'installation block is omitted from API, cached and feed announcements only',
+    () {
+      const text =
+          '## 修复\n- 修复安装时闪退\n## 安装\n请下载下方的 ALH-Pro-Mobile.apk\n'
+          '### 兼容\n签名轮换\n安装包 SHA-256 为 0e6b\n## 说明\n保留后续公告';
+      const expected = '## 修复\n• 修复安装时闪退\n## 说明\n保留后续公告';
+      final release = note('v1.0.1', text);
+      expect(release.notes, expected);
+      expect(release.apk, isNotNull);
+      expect(release.sha256, 'a' * 64);
+      expect(
+        AppRelease.fromCache(
+          jsonEncode({'tag_name': 'v1.0.1', 'body': text}),
+        )!.notes,
+        expected,
+      );
+      expect(note('v1.0.1', '优化性能\n安装\n请下载下方的 APK').notes, '优化性能');
+      expect(note('v1.0.1', '## 安装时的修复\n- 安装包无法打开').notes, contains('安装包无法打开'));
+      expect(note('v1.0.1', '## 安装\n请下载').notes, isEmpty);
+      final feed =
+          '<feed><entry><link href="${release.page}"/><content type="html">'
+          '&lt;p&gt;优化性能&lt;/p&gt;&lt;h2&gt;安装&lt;/h2&gt;&lt;p&gt;证书说明&lt;/p&gt;'
+          '&lt;h2&gt;已知问题&lt;/h2&gt;&lt;p&gt;保留&lt;/p&gt;</content></entry></feed>';
+      expect(notesFromFeed(feed, release), '优化性能\n## 已知问题\n保留');
+    },
+  );
+  test('GitHub announcements use stable metadata and readable content', () {
+    final a = note(
+      'v2.1.0',
+      '## ALH Pro 手机版 2.1.0\r\n- **优化**预览\r\n- [详情](https://example.com/x)\n<img src="x"/>',
+    );
+    expect(a.notes, '• 优化预览\n• 详情');
+    expect(note('v2.1.0', 'a' * 13000).notes.length, lessThan(12100));
+    expect(AppRelease.fromCache('bad'), isNull);
+    expect(
+      AppRelease.fromCache('{"tag_name":"v1.2.3-beta","body":"test"}'),
+      isNull,
+    );
+    final cached = AppRelease.fromCache(
+      jsonEncode({
+        'tag_name': a.tag,
+        'assets': [asset(a.tag)],
+        'body': a.notes,
+      }),
+    )!;
+    expect(cached.notes, a.notes);
+    expect(cached.apk, isNull);
+    expect(cached.sha256, isNull);
+    expect(
+      AppRelease.parse({'tag_name': 'v1.0.1', 'body': 42})!.notes,
+      isEmpty,
+    );
+  });
+  testWidgets(
+    'announcement titles remove Markdown and local records stay version-specific',
+    (t) async {
+      const content = '## 优化体验\n• 更流畅';
+      expect(previewText(content), '优化体验\n更流畅');
+      expect(previewText('· 导出 · 更清晰'), '导出  更清晰');
+      await t.pumpWidget(
+        const MaterialApp(home: Scaffold(body: AnnouncementText(content))),
+      );
+      expect(find.textContaining('##', findRichText: true), findsNothing);
+      expect(find.textContaining('优化体验', findRichText: true), findsWidgets);
+      expect(installedNotes('1.0.1'), isNot(contains('超高清')));
+      expect(installedNotes('1.0.2'), contains('超高清'));
+      expect(installedNotes('1.0.2'), contains('ALH Frame 升级到 5.1'));
+      expect(installedNotes('2.0.0'), isNot(contains('超高清')));
+    },
+  );
+  testWidgets(
+    '1.1.0 shows its local notes once and ignores older GitHub releases',
+    (t) async {
+      final d = UpdateDevice()
+        ..version = '1.1.0'
+        ..showChanges = true
+        ..release = stable('v1.0.1');
+      await launch(t, d);
+      expect(find.text('更新详情  1.1.0'), findsOneWidget);
+      expect(find.textContaining('默认保留音频', findRichText: true), findsWidgets);
+      await tap(t, '知道了');
+      expect(d.requests, 1);
+      expect(d.showChanges, isFalse);
+      expect(find.byType(UpdateDialog), findsNothing);
+      await t.pumpWidget(const SizedBox());
+      await launch(t, d);
+      expect(find.byType(ChangesDialog), findsNothing);
+      expect(d.requests, 2);
+      expect(stable('v1.1.0').newerThan('1.0.1'), isTrue);
+      expect(stable('v1.1.0').newerThan('1.0.2'), isTrue);
+      expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
+    },
+  );
+
+  test('Atom fallback selects exact redirect tag in out of order feeds', () {
+    String entry(String tag, String text) =>
+        '<entry><link rel="alternate" href="$releasesUrl/tag/$tag"/><content type="html">&lt;li&gt;$text&lt;/li&gt;</content></entry>';
+    final xml =
+        '<feed>' +
+        entry('v2.0.0-rc', 'preview') +
+        entry('v2.0.0', 'one &amp;amp; two') +
+        entry('v1.0.0', 'old') +
+        '</feed>';
+    expect(notesFromFeed(xml, stable('v2.0.0')), '• one & two');
+    expect(notesFromFeed(xml, stable('v3.0.0')), isEmpty);
+    expect(notesFromFeed('<entry>', stable('v2.0.0')), isEmpty);
+  });
+  testWidgets(
+    'full notes preserve download dialog then restore after install',
+    (t) async {
+      final d = UpdateDevice()
+        ..release = note(
+          'v1.1.0',
+          '- 修复导入卡顿\n- 提升导出速度\n- 支持高刷\n- 降低耗电\n- 更多改进',
+        );
+      await launch(t, d);
+      expect(find.text('更新公告'), findsOneWidget);
+      expect(find.textContaining('SHA-256'), findsNothing);
+      expect(find.textContaining('由浏览器下载'), findsNothing);
+      expect(find.text('GitHub 直连'), findsOneWidget);
+      expect(find.text('镜像下载'), findsOneWidget);
+      await tap(t, '查看全文');
+      expect(find.byType(UpdateDetails), findsOneWidget);
+      expect(find.text('新版本公告'), findsOneWidget);
+      expect(find.textContaining('更多改进', findRichText: true), findsWidgets);
+      expect(d.requests, 1);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      await tap(t, '镜像下载');
+      expect(d.opened, d.release!.mirror);
+      await t.pumpWidget(const SizedBox.shrink());
+      d.version = '1.1.0';
+      d.muted = true;
+      d.showChanges = true;
+      await launch(t, d);
+      expect(find.textContaining('修复导入卡顿'), findsOneWidget);
+      await tap(t, '查看详情');
+      expect(find.text('当前版本'), findsOneWidget);
+      expect(find.text('新版本公告'), findsNothing);
+      expect(d.requests, 1);
+    },
+  );
+  testWidgets('muted offline detail refreshes only on request', (t) async {
+    final d = UpdateDevice()
+      ..muted = true
+      ..version = '1.0.2'
+      ..release = null
+      ..saved = '{"tag_name":"v1.0.1","body":"已保存的旧公告"}';
+    await launch(t, d);
+    await tap(t, '设置');
+    await tap(t, '更新详情');
+    expect(find.text('最近发布'), findsOneWidget);
+    expect(d.requests, 0);
+    await tap(t, '刷新公告');
+    expect(find.textContaining('已显示本机记录'), findsOneWidget);
+    expect(find.textContaining('已保存的旧公告', findRichText: true), findsWidgets);
+    d.release = note('v1.1.0', '- 新公告');
+    await tap(t, '刷新公告');
+    expect(d.requests, 2);
+    expect(find.byType(UpdateDialog), findsNothing);
+    expect(find.text('新版本公告'), findsOneWidget);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    await tap(t, '有新版本');
+    expect(find.text('查看全文'), findsOneWidget);
+    expect(d.muted, true);
+  });
+
   testWidgets(
     'local release notes only appear after consent and once, even offline',
     (t) async {
@@ -174,6 +371,12 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('767832870'), findsOneWidget);
       expect(find.text('官方网站'), findsOneWidget);
+      expect(
+        t.getTopLeft(find.text('查看 GitHub')).dy,
+        greaterThan(t.getTopLeft(find.text('官方网站')).dy),
+      );
+      await tap(t, '查看 GitHub');
+      expect(d.calls.where((v) => v == 'github'), hasLength(1));
       await tap(t, '官方Q群');
       expect(
         find.descendant(
@@ -201,6 +404,82 @@ void main() {
     },
   );
 
+  Widget updateButton({
+    bool available = true,
+    bool reduce = false,
+    bool contrast = false,
+    VoidCallback? check,
+  }) => MaterialApp(
+    home: Scaffold(
+      body: MediaQuery(
+        data: MediaQueryData(disableAnimations: reduce, highContrast: contrast),
+        child: UpdateControls(
+          hasUpdate: available,
+          checking: false,
+          check: check ?? () {},
+          muted: false,
+          onMute: (_) {},
+        ),
+      ),
+    ),
+  );
+
+  testWidgets('update light bends, varies on each pass and comes to rest', (
+    t,
+  ) async {
+    var clicks = 0;
+    await t.pumpWidget(updateButton(check: () => clicks++));
+    final light = find.byKey(const ValueKey('update-sheen'));
+    final painter = t.widget<CustomPaint>(light).painter!;
+    Future<List<int>?> sample() => t.runAsync(() async {
+      final recorder = ui.PictureRecorder();
+      painter.paint(Canvas(recorder), const Size(120, 40));
+      final picture = recorder.endRecording();
+      final frame = await picture.toImage(120, 40);
+      picture.dispose();
+      final pixels = (await frame.toByteData())!;
+      frame.dispose();
+      return List<int>.generate(120 * 40, (i) => pixels.getUint8(i * 4 + 3));
+    });
+    await t.pump(const Duration(milliseconds: 1800));
+    final pixels = (await sample())!;
+    int peak(int y) {
+      final row = pixels.sublist(y * 120, (y + 1) * 120);
+      final max = row.reduce((a, b) => a > b ? a : b);
+      expect(max, inInclusiveRange(30, 83));
+      return row.indexOf(max);
+    }
+
+    expect((peak(2) + peak(37) - 2 * peak(20)).abs(), greaterThan(8));
+    await t.pump(const Duration(milliseconds: 3600));
+    expect(await sample(), isNot(equals(pixels)));
+    await t.tap(find.text('有新版本'));
+    expect(clicks, 1);
+    await t.pump(); // Start the press feedback before advancing the clock.
+    await t.pump(const Duration(seconds: 6));
+    expect(await sample(), everyElement(0));
+    await t.pump(const Duration(milliseconds: 300));
+    expect(t.binding.hasScheduledFrame, isFalse);
+  });
+
+  testWidgets(
+    'update light stays off without an update or when motion is reduced',
+    (t) async {
+      for (final button in [
+        updateButton(available: false),
+        updateButton(reduce: true),
+        updateButton(contrast: true),
+      ]) {
+        await t.pumpWidget(button);
+        final target = t.widget<FilledButton>(
+          find.byWidgetPredicate((w) => w is FilledButton),
+        );
+        expect(target.style?.backgroundBuilder, isNull);
+        expect(target.enabled, isTrue);
+      }
+    },
+  );
+
   testWidgets('version and update actions fit smaller screens and large text', (
     t,
   ) async {
@@ -224,6 +503,7 @@ void main() {
                           muted: true,
                           onMute: (_) {},
                           checking: scale == 1.5,
+                          hasUpdate: scale != 1.5,
                         ),
                       ],
                     ),
@@ -368,6 +648,110 @@ void main() {
       expect(d.muted, isTrue);
     },
   );
+
+  testWidgets('foreground cadence and same release only prompts once', (
+    t,
+  ) async {
+    final d = UpdateDevice()..release = stable('v1.0.0');
+    await launch(t, d);
+    expect(d.requests, 1);
+    d.release = stable('v1.0.1');
+    await t.pump(const Duration(hours: 1, minutes: 59));
+    expect(d.requests, 1);
+    await t.pump(const Duration(minutes: 1));
+    await t.pumpAndSettle();
+    expect(d.requests, 2);
+    expect(find.text('发现新版本 1.0.1'), findsOneWidget);
+    await tap(t, '稍后再说');
+    await t.pump(const Duration(hours: 2));
+    await t.pumpAndSettle();
+    expect(d.requests, 3);
+    expect(find.byType(UpdateDialog), findsNothing);
+    await tap(t, '设置');
+    await tap(t, '不再提示更新');
+    await t.pump(const Duration(hours: 4));
+    expect(d.requests, 3);
+    await tap(t, '不再提示更新');
+    await t.pump(const Duration(hours: 2));
+    expect(d.requests, 4);
+    await t.pumpWidget(const SizedBox());
+    await t.pump(const Duration(hours: 4));
+    expect(d.requests, 4);
+  });
+
+  testWidgets('long background stay defers checks and resumes once', (t) async {
+    final d = UpdateDevice()..release = null;
+    await launch(t, d);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump(const Duration(hours: 9));
+    expect(d.requests, 1);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(d.requests, 2);
+    await t.pump(const Duration(hours: 2));
+    expect(d.requests, 3);
+    expect(find.byType(UpdateDialog), findsNothing);
+  });
+
+  testWidgets('startup and periodic checks during exports only update badge', (
+    t,
+  ) async {
+    final d = UpdateDevice()..processing = true;
+    await launch(t, d);
+    expect(d.requests, 1);
+    expect(find.byType(UpdateDialog), findsNothing);
+    await tap(t, '设置');
+    expect(find.text('有新版本'), findsOneWidget);
+    d.pending = Completer<AppRelease?>();
+    await t.pump(const Duration(hours: 2));
+    expect(d.requests, 2);
+    d.processing = false;
+    await t.pump(const Duration(seconds: 1));
+    d.pending!.complete(stable('v1.2.0'));
+    await t.pumpAndSettle();
+    expect(find.byType(UpdateDialog), findsNothing);
+    await tap(t, '有新版本');
+    expect(find.text('发现新版本 1.2.0'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('an in-flight startup response cannot interrupt a new export', (
+    t,
+  ) async {
+    final d = UpdateDevice()..pending = Completer<AppRelease?>();
+    await launch(t, d);
+    await tap(t, '视频超分');
+    await tap(t, '选择视频');
+    await tap(t, '开始处理');
+    expect(d.processing, true);
+    d.pending!.complete(d.release);
+    await t.pumpAndSettle();
+    expect(find.byType(UpdateDialog), findsNothing);
+    expect(find.text('暂停'), findsOneWidget);
+    await tap(t, '设置');
+    expect(find.text('有新版本'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('current release notes wait until the job is finished', (
+    t,
+  ) async {
+    final d = UpdateDevice()
+      ..processing = true
+      ..showChanges = true;
+    await launch(t, d);
+    expect(find.byType(ChangesDialog), findsNothing);
+    expect(d.requests, 1);
+    await tap(t, '设置');
+    d.processing = false;
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+    expect(find.byType(ChangesDialog), findsOneWidget);
+    await tap(t, '知道了');
+    expect(d.showChanges, false);
+    expect(d.requests, 1);
+    expect(find.byType(UpdateDialog), findsNothing);
+  });
 
   testWidgets('wait for consent, notify once, open only the selected mirror', (
     t,

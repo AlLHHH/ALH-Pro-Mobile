@@ -42,6 +42,11 @@ public static class RifeService
 	private static bool _cfgHalfResFlow;
 
 	private static bool _cfgAutoFlow;
+	private static int _cfgThreads;
+	private static int _cfgProbeSide;
+	private static long _inputHits;
+	private static RifeInputStamp _prepared;
+	internal static long ReusedInputs => Interlocked.Read(ref _inputHits);
 
 	private static long _statSame;
 
@@ -132,6 +137,8 @@ public static class RifeService
 		_padAlign = 32;
 		_forceCpu = false;
 		_output = _padA = _padB = _padT = null;
+		_prepared = default;
+		_cfgThreads = _cfgProbeSide = 0;
 		_cfgCaptured = false;
 		_cfgHalfResFlow = false;
 		_cfgAutoFlow = false;
@@ -364,7 +371,7 @@ public static class RifeService
 					{
 						_cacheHit = true;
 						_backend = RifeBackend.Cpu;
-						_backendChoiceText = (cached.Note ?? "") + " · 缓存命中(跳过探针)";
+						_backendChoiceText = cached.Note ?? "";
 						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · CPU · {FormatProbePair(cached.CpuMs, cached.GpuMs)}（跳过重型探针）");
 						NcnnNet hitCpu = CreateNet(spec, param, bin, wantVulkan: false, gpuFp16: true);
 						AppDebug.Log("补帧运行在:CPU(后端缓存命中)");
@@ -377,7 +384,7 @@ public static class RifeService
 						_cacheHit = true;
 						_backend = cached.GpuFp16 ? RifeBackend.Half : RifeBackend.Full;
 						string gpuPrecision = cached.GpuFp16 ? "半精度" : "全精度";
-						_backendChoiceText = (cached.Note ?? "") + " · 缓存命中(跳过探针)";
+						_backendChoiceText = cached.Note ?? "";
 						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · GPU({gpuPrecision}) · {FormatProbePair(cached.CpuMs, cached.GpuMs)}（跳过重型探针）");
 						AppDebug.Log("补帧运行在:GPU(" + gpuPrecision + ",后端缓存命中)");
 						AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",GPU/缓存命中): " + hitGpu.Note);
@@ -391,8 +398,8 @@ public static class RifeService
 				}
 			}
 
-			// Keep the same amount of flow work in both graphs, including automatic full-size synthesis.
-			int side = spec.HalfResFlow ? ProbeSide * 2 : ProbeSide;
+			int side = BenchmarkSide(spec);
+			AppDebug.LogD($"RIFE 后端测速 {side}×{side} · 线程 {RifeThreads()}");
 			float[] input = GpuQualify.MakeInput(side, side);
 			NcnnNet? cpuNet2 = null;
 			NcnnNet? gpuNet = null;
@@ -652,10 +659,16 @@ public static class RifeService
 		return halfResFlow ? Math.Max(_padAlign, 64) : _padAlign;
 	}
 
-	private static int RifeThreads()
+	private static int RifeThreads() => _cfgThreads > 0 ? _cfgThreads : DeviceCapabilities.RifeThreads;
+
+	private static int PixelWorkers()
 	{
-		return DeviceCapabilities.RifeThreads;
+		int all = Math.Max(1, Environment.ProcessorCount);
+		return _cfgThreads > 0 && _cfgThreads < DeviceCapabilities.RifeThreads ? Math.Min(all, _cfgThreads) : all;
 	}
+
+	private static int BenchmarkSide(RifeModelSpec spec) =>
+		_cfgProbeSide > 0 ? _cfgProbeSide : (spec.HalfResFlow ? ProbeSide * 2 : ProbeSide);
 
 	private static string BackendCachePath()
 	{
@@ -731,7 +744,8 @@ public static class RifeService
 		string paramFp = RifeBackendCache.ComputeFileFingerprint(param);
 		string binFp = RifeBackendCache.ComputeFileFingerprint(bin);
 		string modeText = mode == InferenceBackendMode.Gpu ? "gpu" : ((mode == InferenceBackendMode.Cpu) ? "cpu" : "auto");
-		return RifeBackendCache.BuildKey(appVersion, dev, soc, sdk, abi, ncnnFp + ":" + warpTag, warpFp, vulkanDevices.ToString(CultureInfo.InvariantCulture), spec.Key, spec.HalfResFlow, paramFp, binFp, modeText);
+		return RifeBackendCache.BuildKey(appVersion, dev, soc, sdk, abi, ncnnFp + ":" + warpTag, warpFp, vulkanDevices.ToString(CultureInfo.InvariantCulture), spec.Key, spec.HalfResFlow, paramFp, binFp, modeText)
+			+ RifePolicy.ProbeKey(RifeThreads(), BenchmarkSide(spec));
 	}
 
 	private static void SaveBackendCacheEntry(string key, bool useGpu, bool gpuFp16, string note, double cpuMs, double gpuMs, string reason)
@@ -827,7 +841,7 @@ public static class RifeService
 			}
 			string halfRes = spec.HalfResFlow ? "开" : "关";
 			if (_cfgAutoFlow) halfRes += "(标准档自动)";
-			return $"模型 {spec.Label} · 半分辨率光流加速 {halfRes} · TimestepPlane={(spec.HalfResFlow ? "半尺寸平面" : "原尺寸平面")} · 推理后端 {AppSettings.InferenceBackendName(mode)}{built} · 质量档 {(_cfgAutoFlow ? "标准（保留画面细节）" : spec.HalfResFlow ? "光流模式" : qualityWanted == 1 ? "快速（整帧缩小）" : "标准（大图自动缩放）")} · 线程 {RifeThreads()}({DeviceCapabilities.RifeThreadsNote})";
+			return $"模型 {spec.Label} · 半分辨率光流加速 {halfRes} · TimestepPlane={(spec.HalfResFlow ? "半尺寸平面" : "原尺寸平面")} · 推理后端 {AppSettings.InferenceBackendName(mode)}{built} · 质量档 {(_cfgAutoFlow ? "标准（保留画面细节）" : spec.HalfResFlow ? "光流模式" : qualityWanted == 1 ? "快速（整帧缩小）" : "标准（大图自动缩放）")} · 线程 {RifeThreads()}({(RifeThreads() < DeviceCapabilities.RifeThreads ? "按原生大核数与性能模式留出系统余量" : DeviceCapabilities.RifeThreadsNote)})";
 		}
 		catch
 		{
@@ -857,13 +871,25 @@ public static class RifeService
 				nextHalf = false;
 			}
 			int preset = quality < 0 ? AppSettings.InterpQuality : quality;
+			long? available = MemoryGuard.AvailableBytes();
 			bool autoFlow = !nextHalf && w > 0 && h > 0 &&
-				RifePolicy.PreferDetail(w, h, preset, MemoryGuard.AvailableBytes());
+				RifePolicy.PreferDetail(w, h, preset, available);
+			long pixels = (long)w * h;
+			int requested = DeviceCapabilities.RifeThreads;
+			int nativeBig = pixels >= 1_000_000 && JobThrottle.ActiveGear < 3
+				? DeviceCapabilities.NcnnThreads : requested;
+			int threads = RifePolicy.Threads(requested, nativeBig, JobThrottle.ActiveGear, pixels);
+			int side = RifePolicy.BenchmarkSide(nextHalf || autoFlow, pixels, available);
+			if (threads < requested)
+				AppDebug.LogD($"RIFE 大画面线程 {requested} → {threads} · 原生大核 {nativeBig} · {JobThrottle.GearText}");
 			if (autoFlow) AppDebug.Log($"RIFE 标准档 {w}×{h}：仅缩小光流估计，保留更高分辨率画面合成");
-			if (_cfgModel != next || _cfgHalfResFlow != nextHalf || _cfgAutoFlow != autoFlow)
+			if (_cfgModel != next || _cfgHalfResFlow != nextHalf || _cfgAutoFlow != autoFlow ||
+				_cfgThreads != threads || _cfgProbeSide != side)
 			{
 				ResetSession();
 			}
+			_cfgThreads = threads;
+			_cfgProbeSide = side;
 			_cfgModel = next;
 			_cfgQuality = preset;
 			_cfgAutoFlow = autoFlow;
@@ -885,6 +911,7 @@ public static class RifeService
 	{
 		Interlocked.Exchange(ref _statSame, 0L);
 		Interlocked.Exchange(ref _statRan, 0L);
+		Interlocked.Exchange(ref _inputHits, 0L);
 		Interlocked.Exchange(ref _cfgLogged, 0);
 	}
 
@@ -921,7 +948,7 @@ public static class RifeService
 		}
 	}
 
-	private static SKBitmap? RunCoreNcnn(NcnnNet net, SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, int quality, CancellationToken ct)
+	private static SKBitmap? RunCoreNcnn(NcnnNet net, SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, int quality, CancellationToken ct, RifeInputPair? pair)
 	{
 		if (time <= 0.0001f)
 		{
@@ -963,15 +990,8 @@ public static class RifeService
 		{
 			bool halfResFlow = CurrentSpec.HalfResFlow;
 			var plan = RifePolicy.Plan(width, height, quality, halfResFlow);
-			if (plan.W != width || plan.H != height)
-			{
-				sKBitmap = ScaleTo(img0, plan.W, plan.H);
-				sKBitmap2 = ScaleTo(img1, plan.W, plan.H);
-				img0 = sKBitmap;
-				img1 = sKBitmap2;
-			}
-			int w = img0.Width;
-			int h = img0.Height;
+			int w = plan.W;
+			int h = plan.H;
 			int padAlign = PadAlignFor(halfResFlow);
 			int ow3;
 			int oh3;
@@ -1028,9 +1048,28 @@ public static class RifeService
 			{
 				int num = (w + align - 1) / align * align;
 				int num2 = (h + align - 1) / align * align;
-				float[] array2 = ToPadded(img0, w, h, num, num2, ref _padA);
-				float[] array3 = ToPadded(img1, w, h, num, num2, ref _padB);
-				return _output = RunPair(net, array2, array3, num, num2, time, halfResFlow,
+				var stamp = new RifeInputStamp(pair, w, h, num, num2);
+				// PairLock protects both scratch planes and their stamp. Invalidate
+				// before any write, including alignment retries and partial failures.
+				if (_prepared.CanReuse(stamp))
+				{
+					Interlocked.Increment(ref _inputHits);
+				}
+				else
+				{
+					_prepared = default;
+					if (w != width || h != height)
+					{
+						sKBitmap ??= ScaleTo(img0, w, h);
+						sKBitmap2 ??= ScaleTo(img1, w, h);
+					}
+					ToPadded(sKBitmap ?? img0, w, h, num, num2, ref _padA);
+					ct.ThrowIfCancellationRequested();
+					ToPadded(sKBitmap2 ?? img1, w, h, num, num2, ref _padB);
+					_prepared = stamp;
+				}
+				ct.ThrowIfCancellationRequested();
+				return _output = RunPair(net, _padA!, _padB!, num, num2, time, halfResFlow,
 					ref _padT, out ow2, out oh2, out oc2, _output);
 			}
 		}
@@ -1043,12 +1082,15 @@ public static class RifeService
 	}
 
 	public static SKBitmap? InterpBitmap(SKBitmap img0, SKBitmap img1, float time, CancellationToken ct = default)
+		=> InterpBitmap(img0, img1, time, ct, null);
+
+	internal static SKBitmap InterpBitmap(SKBitmap img0, SKBitmap img1, float time, CancellationToken ct, RifeInputPair? pair)
 	{
 		EnterInfer();
 		try
 		{
 			ct.ThrowIfCancellationRequested();
-			return InterpCoreBits(img0, img1, time, null, jpeg: true, ct);
+			return InterpCoreBits(img0, img1, time, null, jpeg: true, ct, pair)!;
 		}
 		finally
 		{
@@ -1091,7 +1133,7 @@ public static class RifeService
 				array = (scratch = new float[num]);
 			}
 			long plane = (long)hp * (long)wp;
-			int bands = Math.Min(Math.Max(1, Environment.ProcessorCount), hp);
+			int bands = Math.Min(PixelWorkers(), hp);
 			GCHandle gCHandle = GCHandle.Alloc(array, GCHandleType.Pinned);
 			try
 			{
@@ -1147,7 +1189,7 @@ public static class RifeService
 		long plane = (long)oh * (long)ow;
 		int n = Math.Min(w, ow);
 		nint pixels = sKBitmap.GetPixels();
-		int bands = Math.Min(Math.Max(1, Environment.ProcessorCount), h);
+		int bands = Math.Min(PixelWorkers(), h);
 		GCHandle gCHandle = GCHandle.Alloc(outp, GCHandleType.Pinned);
 		try
 		{
@@ -1185,11 +1227,13 @@ public static class RifeService
 		}
 	}
 
-	private static SKBitmap? InterpCoreBits(SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, CancellationToken ct = default)
+	private static SKBitmap? InterpCoreBits(SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, CancellationToken ct = default, RifeInputPair? pair = null)
 	{
 		NativeProbe.RequireNcnn();
 		int qualityWanted = QualityWanted;
-		if (SamePixels(img0, img1))
+		bool identical = pair?.Identical ?? SamePixels(img0, img1);
+		if (pair != null) pair.Identical = identical;
+		if (identical)
 		{
 			LogConfigOnce(img0.Width, img0.Height);
 			Interlocked.Increment(ref _statSame);
@@ -1224,7 +1268,7 @@ public static class RifeService
 		{
 			try
 			{
-				var result = RunCoreNcnn(net, img0, img1, time, outputPath, jpeg, qualityWanted, ct);
+				var result = RunCoreNcnn(net, img0, img1, time, outputPath, jpeg, qualityWanted, ct, pair);
 				Interlocked.Increment(ref _statRan);
 				return result;
 			}

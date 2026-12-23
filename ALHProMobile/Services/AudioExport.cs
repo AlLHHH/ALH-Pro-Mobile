@@ -35,6 +35,15 @@ internal static class AudioExport
         return mux.AddTrack(format);
     }
 
+    internal static void FinishTrack(MediaMuxer mux, int track, long previous, long last, long durationUs)
+    {
+        if (!AudioPolicy.EndsInsidePacket(previous, last, durationUs)) return;
+        using var eos = new MediaCodec.BufferInfo();
+        using var empty = ByteBuffer.AllocateDirect(1);
+        eos.Set(0, 0, durationUs, End);
+        mux.WriteSampleData(track, empty, eos);
+    }
+
     internal static int Convert(MediaMuxer mux, int track, MediaExtractor source, int sourceTrack,
         long startUs, long durationUs, CancellationToken token)
     {
@@ -49,13 +58,18 @@ internal static class AudioExport
         using var encoder = MediaCodec.CreateEncoderByType(Aac) ?? throw new IOException("没有可用的 AAC 编码器");
         using var decoded = new MediaCodec.BufferInfo();
         using var encoded = new MediaCodec.BufferInfo();
-        long last = -1, next = 0;
+        long previous = -1, last = -1, next = 0;
         int written = 0;
         long deadline = Environment.TickCount64 + 15000;
         void Progress() => deadline = Environment.TickCount64 + 15000;
         void Check()
         {
             token.ThrowIfCancellationRequested();
+            if (JobPause.Paused)
+            {
+                JobPause.Wait(token);
+                Progress();
+            }
             if (Environment.TickCount64 > deadline) throw new TimeoutException("音频转码超时");
         }
         bool Drain(long wait)
@@ -74,6 +88,7 @@ internal static class AudioExport
                         using var data = encoder.GetOutputBuffer(index) ?? throw new IOException("缺少 AAC 数据");
                         encoded.Set(encoded.Offset, encoded.Size, pts, encoded.Flags);
                         mux.WriteSampleData(track, data, encoded);
+                        previous = last;
                         last = pts;
                         written++;
                         JobMetrics.Audio();
@@ -172,6 +187,7 @@ internal static class AudioExport
             }
             encoder.QueueInputBuffer(GetInput(), 0, 0, next, End);
             while (!Drain(10000)) { }
+            FinishTrack(mux, track, previous, last, durationUs);
             return written;
         }
         finally

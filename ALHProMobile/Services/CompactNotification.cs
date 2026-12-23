@@ -13,6 +13,16 @@ internal static class CompactNotification
         _ => "处理"
     };
 
+    internal static (string Title, string Detail) WithExport(string title, JobMetrics.ExportStats stats, bool paused, bool stopping)
+    {
+        if (stopping) return (title, "");
+        if (!string.IsNullOrEmpty(stats.Output)) title += "   " + stats.Output;
+        string detail = stats.Tile ?? "";
+        if (!paused && !string.IsNullOrEmpty(stats.Speed))
+            detail += (detail.Length == 0 ? "" : "   ") + stats.Speed;
+        return (title, detail);
+    }
+
     internal static string Format(string title, string stage, int current, int total, int percent, bool paused, bool stopping)
     {
         string action = stage is "超分" or "补帧" or "增强" or "输出" ? stage : Activity(title);

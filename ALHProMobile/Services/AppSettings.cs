@@ -339,14 +339,14 @@ public static class AppSettings
 		get
 		{
 			// build 54: 图片页默认模型改为 0=通用（不再默认 1=动漫）；已主动保存过偏好的旧用户保留原值。
-			return Math.Clamp(Preferences.Default.Get("upscale_model", 0), 0, 3);
+			return Math.Clamp(Preferences.Default.Get(KeyUpscaleModel, 0), 0, UpscaleService.MaxPhotoModelIndex);
 		}
 		set
 		{
-			int num = Math.Clamp(value, 0, 3);
-			if (Preferences.Default.Get("upscale_model", 0) != num)
+			int num = Math.Clamp(value, 0, UpscaleService.MaxPhotoModelIndex);
+			if (Preferences.Default.Get(KeyUpscaleModel, 0) != num)
 			{
-				Preferences.Default.Set("upscale_model", num);
+				Preferences.Default.Set(KeyUpscaleModel, num);
 				UpscaleService.ResetSession();
 			}
 		}

@@ -1,5 +1,9 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'updates.dart';
 import 'widgets.dart';
 
@@ -51,16 +55,37 @@ class UpdateControls extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final baseButton = FilledButton.icon(
+    final animate =
+        hasUpdate &&
+        !checking &&
+        !MediaQuery.disableAnimationsOf(context) &&
+        !MediaQuery.highContrastOf(context);
+    final button = FilledButton.icon(
       onPressed: checking ? null : check,
-      style: FilledButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 15),
-        minimumSize: const Size(112, 40),
-        disabledBackgroundColor: colors.primary.withValues(alpha: .82),
-        disabledForegroundColor: colors.onPrimary,
-        shape: const StadiumBorder(),
-        textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-      ),
+      style:
+          FilledButton.styleFrom(
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            minimumSize: const Size(112, 40),
+            disabledBackgroundColor: colors.primary.withValues(alpha: .82),
+            disabledForegroundColor: colors.onPrimary,
+            shape: const StadiumBorder(),
+            textStyle: const TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.w600,
+            ),
+          ).copyWith(
+            backgroundBuilder: animate
+                ? (context, states, child) => Stack(
+                    alignment: Alignment.center,
+                    children: [
+                      const Positioned.fill(
+                        child: IgnorePointer(child: _UpdateGlow()),
+                      ),
+                      ?child,
+                    ],
+                  )
+                : null,
+          ),
       icon: checking && !MediaQuery.disableAnimationsOf(context)
           ? SizedBox.square(
               dimension: 16,
@@ -81,9 +106,6 @@ class UpdateControls extends StatelessWidget {
             : '检查更新',
       ),
     );
-    final button = hasUpdate && !MediaQuery.disableAnimationsOf(context)
-        ? _UpdateGlow(child: baseButton)
-        : baseButton;
     final toggle = MergeSemantics(
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
@@ -142,7 +164,13 @@ class UpdateControls extends StatelessWidget {
 }
 
 class UpdateDialog extends StatelessWidget {
-  const UpdateDialog({super.key, required this.current, required this.release});
+  const UpdateDialog({
+    super.key,
+    required this.current,
+    required this.release,
+    this.onDetails,
+  });
+  final VoidCallback? onDetails;
   final String current;
   final AppRelease? release;
 
@@ -166,7 +194,6 @@ class UpdateDialog extends StatelessWidget {
         ],
       );
     }
-    final hash = latest.sha256;
     return AlertDialog(
       scrollable: true,
       title: Text('发现新版本 ${latest.version}'),
@@ -174,13 +201,15 @@ class UpdateDialog extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         mainAxisSize: MainAxisSize.min,
         children: [
+          if (latest.notes.isNotEmpty)
+            AnnouncementPreview(latest.notes, onDetails: onDetails),
           if (latest.apk == null)
             Text('当前版本 $current。安装包暂未就绪，请稍后到发布页查看。')
           else ...[
             Text(
               latest.bytes <= 0
                   ? '当前版本 $current'
-                  : '当前版本 $current　·　${(latest.bytes / 1048576).toStringAsFixed(1)} MB',
+                  : '当前版本 $current　${(latest.bytes / 1048576).toStringAsFixed(1)} MB',
             ),
             const SizedBox(height: 16),
             FilledButton.icon(
@@ -193,26 +222,6 @@ class UpdateDialog extends StatelessWidget {
               onPressed: () => Navigator.pop(context, latest.mirror),
               child: const Text('镜像下载'),
             ),
-            const SizedBox(height: 8),
-            const Hint(
-              '由浏览器下载。使用第三方镜像 $mirrorHost 时，请对照 GitHub 发布页核验文件。校验不一致时请勿安装。',
-            ),
-            if (hash != null)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () async {
-                    await Clipboard.setData(ClipboardData(text: hash));
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已复制安装包 SHA-256')),
-                      );
-                    }
-                  },
-                  icon: const Icon(Icons.copy_rounded, size: 15),
-                  label: const Text('复制 SHA-256'),
-                ),
-              ),
           ],
         ],
       ),
@@ -231,8 +240,7 @@ class UpdateDialog extends StatelessWidget {
 }
 
 class _UpdateGlow extends StatefulWidget {
-  const _UpdateGlow({required this.child});
-  final Widget child;
+  const _UpdateGlow();
   @override
   State<_UpdateGlow> createState() => _UpdateGlowState();
 }
@@ -241,8 +249,9 @@ class _UpdateGlowState extends State<_UpdateGlow>
     with SingleTickerProviderStateMixin {
   late final AnimationController light = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 2650),
-  )..repeat(count: 3);
+    duration: const Duration(milliseconds: 10800),
+  )..forward();
+
   @override
   void dispose() {
     light.dispose();
@@ -251,15 +260,9 @@ class _UpdateGlowState extends State<_UpdateGlow>
 
   @override
   Widget build(BuildContext context) => RepaintBoundary(
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(100),
-      child: CustomPaint(
-        foregroundPainter: _Sheen(
-          light,
-          Theme.of(context).colorScheme.onPrimary,
-        ),
-        child: widget.child,
-      ),
+    child: CustomPaint(
+      key: const ValueKey('update-sheen'),
+      painter: _Sheen(light, Theme.of(context).colorScheme.onPrimary),
     ),
   );
 }
@@ -268,29 +271,81 @@ class _Sheen extends CustomPainter {
   _Sheen(this.progress, this.color) : super(repaint: progress);
   final Animation<double> progress;
   final Color color;
+
+  // A soft trailing fold and a narrower crest. Deform each row of this
+  // profile continuously, then interpolate between rows in one draw call.
+  static const _profile = [
+    0.0,
+    .04,
+    .18,
+    .36,
+    .39,
+    .31,
+    .35,
+    .56,
+    .86,
+    1.0,
+    .84,
+    .51,
+    .24,
+    .07,
+    0.0,
+  ];
+  static const _rows = 18;
+  static final _indices = Uint16List.fromList([
+    for (var y = 0; y < _rows; y++)
+      for (
+        var i = y * _profile.length;
+        i < (y + 1) * _profile.length - 1;
+        i++
+      ) ...[
+        i,
+        i + 1,
+        i + _profile.length,
+        i + 1,
+        i + _profile.length + 1,
+        i + _profile.length,
+      ],
+  ]);
+  final _points = Float32List((_rows + 1) * _profile.length * 2);
+  final _colors = Int32List((_rows + 1) * _profile.length);
+  final _paint = Paint();
+
   @override
   void paint(Canvas canvas, Size size) {
-    final x = size.width * (progress.value * 2.3 - .45);
-    if (x > size.width * 1.5) return;
-    final stripe = Rect.fromCenter(
-      center: Offset(x, size.height / 2),
-      width: size.width * .8,
-      height: size.height,
+    final time = 3 * progress.value;
+    final t = time % 1;
+    if (t == 0 || size.isEmpty) return;
+    // Only the travel wraps. The wave phase continues across all three
+    // passes so the same fold never repeats, even after a dropped frame.
+    final phase = 4.4 * time;
+    final center = 1.98 * t - .49 + .042 * math.sin(2 * math.pi * t);
+    final strength =
+        (color.computeLuminance() > .5 ? .32 : .23) *
+        math.min(1.0, 7 * math.min(t, 1 - t));
+    final rgb = color.toARGB32() & 0xffffff;
+    var index = 0;
+    for (var row = 0; row <= _rows; row++) {
+      final y = row / _rows;
+      final bend = math.sin(4.9 * y + phase);
+      final swell = math.cos(3.6 * y - 1.24 * phase);
+      final x = center + .22 * (.5 - y) + .095 * bend + .045 * swell;
+      final step = .050 + .014 * swell - .006 * bend;
+      final alpha = 255 * strength * (.82 + .18 * math.sin(3.8 * y - phase));
+      for (var i = 0; i < _profile.length; i++) {
+        _points[2 * index] = size.width * (x + (i - 9) * step);
+        _points[2 * index + 1] = size.height * y;
+        _colors[index++] = rgb | ((alpha * _profile[i]).round() << 24);
+      }
+    }
+    final mesh = ui.Vertices.raw(
+      ui.VertexMode.triangles,
+      _points,
+      colors: _colors,
+      indices: _indices,
     );
-    canvas.drawRect(
-      Offset.zero & size,
-      Paint()
-        ..shader = LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            color.withValues(alpha: 0),
-            color.withValues(alpha: .23),
-            color.withValues(alpha: 0),
-          ],
-          stops: const [.23, .5, .77],
-        ).createShader(stripe),
-    );
+    canvas.drawVertices(mesh, BlendMode.dst, _paint);
+    mesh.dispose();
   }
 
   @override
@@ -298,32 +353,258 @@ class _Sheen extends CustomPainter {
       color != old.color || progress != old.progress;
 }
 
+// The installed version always has a local changelog, even on first launch
+// without network access or when startup checks are turned off.
+String installedNotes(String version) => switch (version) {
+  '1.0.1' =>
+    '''• 修复部分设备切换页面卡住和导入闪退的问题。
+• 修复部分视频导出无声的问题。
+• 新增版本更新提示。''',
+  '1.1.0' =>
+    '''• 视频超分支持自动或手动分块，默认保留音频。
+• 图片放大新增「超高清」模型，菜单显示模型原名。
+• ALH Frame 升级到 5.1，去重补帧保留原片时间戳。
+• 优化骁龙设备超分、批量导入和后台处理。
+• 调整底栏与页面动效，支持处理时削弱动效。
+• 完善运行日志和通知，显示输出帧率与分块进度。
+• 自动检查更新在启动时和前台每两小时进行，处理时不弹窗。''',
+  '1.0.2' =>
+    '''• 图片放大新增「超高清」，菜单显示模型原名。视频超分移除原片混合。
+• ALH Frame 升级到 5.1，去重补帧保留原片时间戳。
+• 优化底栏折射和滑动手感，调整桌面图标。
+• 「主题和样式」支持左右滑动切页和处理时削弱动效。
+• 视频超分支持选择分块大小，默认自动分块并保留音频。
+• 优化骁龙超分、素材导入和暂停处理。
+• 新增更新详情。自动检查在启动时和前台每两小时进行，处理时不弹窗。''',
+  _ => '暂无本地记录，可刷新公告查看最新发布内容。',
+};
+
 class ChangesDialog extends StatelessWidget {
-  const ChangesDialog({super.key, required this.version});
+  const ChangesDialog({
+    super.key,
+    required this.version,
+    this.notes,
+    this.onDetails,
+  });
   final String version;
+  final String? notes;
+  final VoidCallback? onDetails;
 
   @override
   Widget build(BuildContext context) => AlertDialog(
     scrollable: true,
     title: Text('更新详情  $version'),
-    content: const Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('修复部分设备切换页面时卡住、底栏显示异常和闪退的问题。'),
-        SizedBox(height: 12),
-        Text('优化批量导入和缩略图加载，减少滑动卡顿。'),
-        SizedBox(height: 12),
-        Text('修复部分视频导出后没有声音的问题，兼容更多音频格式。'),
-        SizedBox(height: 12),
-        Text('发现新版本后，设置页会保留更新入口。'),
-      ],
-    ),
+    content: notes == null
+        ? AnnouncementText(installedNotes(version))
+        : Text(
+            previewText(notes!),
+            maxLines: 7,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(height: 1.6),
+          ),
     actions: [
+      if (onDetails != null)
+        TextButton(onPressed: onDetails, child: const Text('查看详情')),
       FilledButton(
         onPressed: () => Navigator.of(context).pop(),
         child: const Text('知道了'),
       ),
     ],
+  );
+}
+
+String _announcementLine(String text) =>
+    text.replaceFirst(RegExp(r'^[•·]\s*'), '').replaceAll(' · ', '  ');
+
+String previewText(String notes) => notes
+    .split('\n')
+    .map((l) => _announcementLine(l).replaceFirst(RegExp(r'^#{1,6}\s+'), ''))
+    .take(4)
+    .join('\n');
+
+class AnnouncementPreview extends StatelessWidget {
+  const AnnouncementPreview(this.notes, {super.key, this.onDetails});
+  final String notes;
+  final VoidCallback? onDetails;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final summary = previewText(notes).split('\n').take(3).toList();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Material(
+        color: scheme.surface.withValues(alpha: .78),
+        borderRadius: BorderRadius.circular(16),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onDetails,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(
+                      child: Text(
+                        '更新公告',
+                        style: TextStyle(fontWeight: FontWeight.w700),
+                      ),
+                    ),
+                    if (onDetails != null) ...[
+                      Text(
+                        '查看全文',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                      const Icon(Icons.chevron_right_rounded, size: 16),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 6),
+                for (final line in summary)
+                  Text(
+                    line,
+                    maxLines: summary.length == 1 ? 3 : 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13.5, height: 1.5),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class AnnouncementText extends StatelessWidget {
+  const AnnouncementText(this.notes, {super.key});
+  final String notes;
+  @override
+  Widget build(BuildContext context) {
+    final lines = notes.split('\n');
+    final heading = RegExp(r'^#{1,6}\s+');
+    return Text.rich(
+      TextSpan(
+        children: [
+          for (final (i, line) in lines.indexed) ...[
+            if (i > 0)
+              const TextSpan(text: '\n', style: TextStyle(height: 1.85)),
+            TextSpan(
+              text: _announcementLine(line).replaceFirst(heading, ''),
+              style: heading.hasMatch(line)
+                  ? const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
+                      height: 2.15,
+                    )
+                  : null,
+            ),
+          ],
+        ],
+      ),
+      style: const TextStyle(height: 1.65, fontSize: 14.5),
+    );
+  }
+}
+
+typedef ReleaseStatus = ({
+  AppRelease? release,
+  bool loading,
+  bool offline,
+  bool cached,
+});
+
+class UpdateDetails extends StatelessWidget {
+  const UpdateDetails({
+    super.key,
+    required this.current,
+    required this.status,
+    required this.refresh,
+    required this.openPage,
+  });
+  final String current;
+  final ValueListenable<ReleaseStatus> status;
+  final VoidCallback refresh;
+  final ValueChanged<String> openPage;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<ReleaseStatus>(
+    valueListenable: status,
+    builder: (context, state, _) {
+      final release = state.release;
+      final same = release?.version == current;
+      final newest = release?.newerThan(current) ?? false;
+      final local = Panel(
+        title: '当前版本',
+        trailing: VersionBadge(current),
+        children: [AnnouncementText(installedNotes(current))],
+      );
+      final showLocal = !same || release!.notes.isEmpty;
+      return Align(
+        alignment: Alignment.topCenter,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 640),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 28),
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Hint(
+                      state.loading
+                          ? '正在获取公告…'
+                          : state.offline
+                          ? '暂时无法联网，已显示本机记录'
+                          : state.cached
+                          ? '上次保存的公告'
+                          : release == null
+                          ? '本机更新记录'
+                          : '来自 GitHub 发布页',
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: state.loading ? null : refresh,
+                    icon: const Icon(Icons.refresh_rounded, size: 18),
+                    label: const Text('刷新公告'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              if (!newest && showLocal) local,
+              if (release != null && (release.notes.isNotEmpty || !same))
+                Panel(
+                  title: same
+                      ? '当前版本'
+                      : newest
+                      ? '新版本公告'
+                      : '最近发布',
+                  trailing: VersionBadge(release.version),
+                  children: [
+                    if (release.notes.isEmpty)
+                      const Hint('暂无公告正文，可前往发布页查看。')
+                    else
+                      SelectionArea(child: AnnouncementText(release.notes)),
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton.icon(
+                        onPressed: () => openPage(release.page),
+                        icon: const Icon(Icons.open_in_new_rounded, size: 16),
+                        label: const Text('查看发布页'),
+                      ),
+                    ),
+                  ],
+                ),
+              if (newest) local,
+            ],
+          ),
+        ),
+      );
+    },
   );
 }

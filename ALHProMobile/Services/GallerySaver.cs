@@ -49,7 +49,7 @@ public static class GallerySaver
 		ct.ThrowIfCancellationRequested();
 		using var input = System.IO.File.OpenRead(src);
 		var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
-		try { using (output) await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved).ConfigureAwait(false); }
+		try { using (output) await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false); }
 		catch { try { System.IO.File.Delete(path); } catch { } throw; }
 	}
 
@@ -76,7 +76,7 @@ public static class GallerySaver
 				{
 					using FileStream input = System.IO.File.OpenRead(srcPath);
 					using Stream output = context.ContentResolver.OpenOutputStream(uri2) ?? throw new InvalidOperationException("无法打开输出流");
-					await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved).ConfigureAwait(false);
+					await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false);
 				}
 				catch
 				{

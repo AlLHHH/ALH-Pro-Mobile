@@ -73,7 +73,7 @@ try {
     }
     foreach($a in $architectures){
      $platform=$abi[$a]
-     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
+     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_glass.frag","assets/models/upx/realesrgan-x4plus.param","assets/models/upx/realesrgan-x4plus.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
       if(!$zip.GetEntry($entry)){throw "APK missing $entry"}
      }
     }

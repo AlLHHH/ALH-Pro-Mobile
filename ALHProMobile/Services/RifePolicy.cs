@@ -1,11 +1,42 @@
+#nullable enable
 using System;
 
 namespace ALHProMobile.Services;
 
 internal enum RifeBackend { Half, Full, Cpu }
 
+// One token per immutable pair, even when the video pool recycles both bitmaps.
+// No image references are retained by the scratch-buffer cache.
+internal sealed class RifeInputPair
+{
+    internal bool? Identical;
+}
+
+internal readonly record struct RifeInputStamp(RifeInputPair? Pair, int W, int H, int PaddedW, int PaddedH)
+{
+    internal bool CanReuse(RifeInputStamp requested) => Pair != null && this == requested;
+}
+
 internal static class RifePolicy
 {
+    // Some phones expose identical frequencies for every cluster. Reserve
+    // system headroom only for sustained large jobs where the native topology
+    // contradicts the total-core estimate. Never raise a smaller budget.
+    internal static int Threads(int requested, int nativeBig, int gear, long pixels)
+    {
+        if (gear >= 3 || pixels < 1_000_000 || nativeBig <= 0 || nativeBig >= requested)
+            return requested;
+        return Math.Min(requested, Math.Max(2, nativeBig + (gear == 1 ? 1 : 2)));
+    }
+
+    internal static string ProbeKey(int threads, int side) => $"|threads={threads}|side={side}";
+
+    // Large half-flow jobs need a more representative CPU/GPU comparison.
+    // Both validation networks can coexist, so keep the small probe on tight RAM.
+    internal static int BenchmarkSide(bool halfFlow, long pixels, long? available) =>
+        !halfFlow ? 320 :
+        pixels >= 1_300_000 && available >= (1792L << 20) && Environment.Is64BitProcess ? 896 : 640;
+
     // Half-res-flow + full-res-original-warp target: keep up to 2.1 MP / long side 1920 at full
     // resolution (flow estimator runs at 1/2 inside the .param). Larger sources are pre-scaled
     // preserving aspect ratio instead of the legacy 960x540-style whole-image shrink.

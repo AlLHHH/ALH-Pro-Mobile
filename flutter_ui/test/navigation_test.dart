@@ -70,6 +70,116 @@ void main() {
     expect(t.takeException(), isNull);
   }
 
+  testWidgets(
+    'appearance opens its own page, updates immediately and preserves return navigation',
+    (t) async {
+      final api = await start(t);
+      await tap(t, '设置');
+      expect(find.text('液态玻璃'), findsNothing);
+      expect(
+        t.getTopLeft(find.text('支持开发者')).dy,
+        lessThan(t.getTopLeft(find.text('后台保活')).dy),
+      );
+      expect(find.byKey(const ValueKey('header-fade')), findsOneWidget);
+      await tap(t, '主题和样式');
+      expect(find.byType(BackButton), findsOneWidget);
+      expect(find.text('处理设置'), findsNothing);
+      await tap(t, '深色');
+      expect(api.last['theme'], 2);
+      expect(Theme.of(t.element(find.text('主题'))).brightness, Brightness.dark);
+      await tap(t, '界面动画');
+      expect(api.last['extra']['animations'], false);
+      await t.tap(find.byType(BackButton));
+      await t.pumpAndSettle();
+      expect(find.text('处理设置'), findsOneWidget);
+      expect(find.text('深色'), findsOneWidget);
+      await tap(t, '主题和样式');
+      await tap(t, '跟随系统');
+      expect(api.last['theme'], 0);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('处理设置'), findsOneWidget);
+    },
+  );
+  testWidgets(
+    'Plus can be selected on a narrow screen and remains exclusive to photos',
+    (t) async {
+      final api = await start(t);
+      t.view.physicalSize = const Size(320, 760);
+      await t.pumpAndSettle();
+      expect(find.text('超高清'), findsNothing);
+      expect(find.text('通用'), findsOneWidget);
+      await tap(t, '超分模型');
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.byType(ListTile),
+        ),
+        findsNWidgets(5),
+      );
+      expect(
+        t.widget<ListTile>(find.widgetWithText(ListTile, '通用')).selected,
+        isTrue,
+      );
+      for (final entry in const {
+        '通用': 'realesr-general-x4v3',
+        '动漫': 'realesr-animevideov3',
+        '细节': '4xLSDIRCompactR3',
+        '高清': 'Real-CUGAN up4x-denoise3x',
+        '超高清': 'Real-ESRGAN x4plus',
+      }.entries) {
+        final row = find.widgetWithText(ListTile, entry.key);
+        final detail = find.descendant(
+          of: row,
+          matching: find.text(entry.value),
+        );
+        expect(t.widget<Text>(detail).style!.fontSize, lessThan(16));
+      }
+      await tap(t, 'Real-ESRGAN x4plus');
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.text('超高清'), findsOneWidget);
+      expect(find.text('通用'), findsNothing);
+      expect(api.last['photoModel'], 4);
+      await tap(t, '视频超分');
+      expect(find.text('超高清'), findsNothing);
+      expect(find.text('原片混合'), findsNothing);
+      await tap(t, '图片放大');
+      expect(api.prefs['photoModel'], 4);
+      await tap(t, '超高清');
+      expect(
+        t.widget<ListTile>(find.widgetWithText(ListTile, '超高清')).selected,
+        isTrue,
+      );
+      expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(api.prefs['photoModel'], 4);
+      await tap(t, '超分模型');
+      await tap(t, '高清');
+      expect(api.last['photoModel'], 3);
+    },
+  );
+  testWidgets(
+    'photo model menu scrolls on short screens and leaves video independent',
+    (t) async {
+      final api = await start(t, height: 460);
+      await tap(t, '超分模型');
+      for (final label in ['细节', '动漫', '通用', '超高清']) {
+        final option = find.widgetWithText(ListTile, label);
+        await t.ensureVisible(option);
+        await t.pumpAndSettle();
+        await t.tap(option);
+        await t.pumpAndSettle();
+        expect(
+          api.prefs['photoModel'],
+          ['通用', '动漫', '细节', '高清', '超高清'].indexOf(label),
+        );
+        expect(api.prefs['videoModel'], 1);
+        if (label != '超高清') await tap(t, '超分模型');
+      }
+    },
+  );
   testWidgets('rapid dock taps select the actual body on the very next frame', (
     t,
   ) async {
@@ -121,11 +231,11 @@ void main() {
       expect(find.text('设备与系统限制'), findsOneWidget);
       await tap(t, '知道了');
       expect(find.text('经典界面'), findsNothing);
-      await t.drag(find.text('处理设置'), const Offset(0, -750));
-      await t.pumpAndSettle();
       expect(find.text('支持开发者'), findsOneWidget);
       await tap(t, '前往爱发电');
       await tap(t, '保存赞赏码');
+      await t.drag(find.text('处理设置'), const Offset(0, -750));
+      await t.pumpAndSettle();
       await tap(t, '官方网站');
       expect(
         api.calls,
@@ -140,7 +250,13 @@ void main() {
       await tap(t, '视频超分');
       expect(find.text('自动适配可变帧率'), findsNothing);
       expect(find.text('内存管线'), findsNothing);
-      expect(find.text('原片混合'), findsOneWidget);
+      expect(find.text('原片混合'), findsNothing);
+      expect(find.byType(Slider), findsNothing);
+      await tap(t, '极高');
+      await t.pump(const Duration(milliseconds: 260));
+      expect(api.last['extra']['export2'], 3);
+      expect(api.last['extra'].containsKey('sourceMixPercent'), isFalse);
+      await tap(t, '视频补帧');
       final slider = find.byType(Slider);
       final drag = await t.startGesture(t.getCenter(slider));
       await t.pump();
@@ -149,11 +265,8 @@ void main() {
       expect(t.widget<Slider>(slider).value, greaterThan(40));
       await drag.up();
       await t.pumpAndSettle();
-      await tap(t, '极高');
       await t.pump(const Duration(milliseconds: 260));
-      expect(api.last['extra']['export2'], 3);
-      expect(api.last['extra']['sourceMixPercent'], greaterThan(40));
-      await tap(t, '视频补帧');
+      expect(api.last['extra']['sceneCut'], greaterThan(40));
       expect(find.text('质量'), findsOneWidget);
       expect(find.text('质量档'), findsNothing);
       expect(find.text('内存管线'), findsNothing);

@@ -525,7 +525,7 @@ public class SettingsPage : ContentPage
 		Label perfGearHint = PerfGearHint;
 		perfGearHint.Text = gear switch
 		{
-			1 => "常温前台满速，后台稍慢，过热时主动降速",
+			1 => "前台轻微让速，后台更多让速，过热时主动降速",
 			3 => "关闭应用温控，系统仍可能降频",
 			_ => "常温前后台满速，过热时适当降速",
 		};

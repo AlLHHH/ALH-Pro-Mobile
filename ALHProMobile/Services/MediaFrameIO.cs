@@ -747,12 +747,12 @@ public static class MediaFrameIO
 		}
 
 		public static FrameEncodeSession Open(string? firstFrame, string output, double fps, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)), SKBitmap? firstBitmap = null, byte[]? firstPlanes = null, int width = 0, int height = 0,
-			bool upscale = false, bool preferSoftware = false, int bitrateFloor = 0)
+			bool upscale = false, bool preferSoftware = false, int bitrateFloor = 0, bool keepAudio = true)
 		{
 			FrameEncodeSession frameEncodeSession = new FrameEncodeSession(output, fps, fpsTimeline);
 			try
 			{
-				frameEncodeSession.OpenCore(firstFrame, exportQuality, audioSource, rotationDegrees, ct, decodedTags, firstBitmap, firstPlanes, width, height, upscale, preferSoftware, bitrateFloor);
+				frameEncodeSession.OpenCore(firstFrame, exportQuality, audioSource, rotationDegrees, ct, decodedTags, firstBitmap, firstPlanes, width, height, upscale, preferSoftware, bitrateFloor, keepAudio);
 				return frameEncodeSession;
 			}
 			catch
@@ -763,7 +763,7 @@ public static class MediaFrameIO
 		}
 
 		private void OpenCore(string? firstFrame, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, (int Std, int Trc, int Rng) decodedTags, SKBitmap? firstBitmap, byte[]? firstPlanes, int width, int height,
-			bool upscale, bool preferSoftware, int bitrateFloor)
+			bool upscale, bool preferSoftware, int bitrateFloor, bool keepAudio)
 		{
 			ct.ThrowIfCancellationRequested();
 			int quality = VideoExportQuality.Clamp(exportQuality);
@@ -778,6 +778,12 @@ public static class MediaFrameIO
 				string item2 = tuple.Tags;
 				_mat = item;
 				_colorOrigin = item2;
+			}
+			// Both encoders need the original colour metadata, even for silent exports.
+			if (!keepAudio)
+			{
+				audioSource = null;
+				AudioNote = "已关闭保留音频";
 			}
 			// 首帧源只解码/缩放一次;读不出源帧直接抛出,不能当编码器候选失败吞掉重试。
 			using Bitmap firstDecoded = firstBitmap == null && firstPlanes == null ? DecodeToSize(firstFrame, _w, _h) : null;
@@ -2353,12 +2359,14 @@ public static class MediaFrameIO
 		long num3 = -1L;
 		long num4 = -1L;
 		long num5 = -1L;
+		long previousPts = -1;
 		using var bufferInfo = new MediaCodec.BufferInfo();
 		using ByteBuffer byteBuffer = ByteBuffer.AllocateDirect(262144);
 		ex.SelectTrack(srcTrack);
 		do
 		{
 			ct.ThrowIfCancellationRequested();
+			JobPause.Wait(ct);
 			// AAC priming samples may precede video time zero. Only the track
 			// index signals end of input, a negative PTS is not necessarily EOS.
 			if (ex.SampleTrackIndex < 0) break;
@@ -2394,11 +2402,13 @@ public static class MediaFrameIO
 			{
 				num4 = num6;
 			}
+			previousPts = num5;
 			num5 = num6;
 			num++;
 		} while (ex.Advance());
 		if (num > 0)
 		{
+			AudioExport.FinishTrack(muxer, audioTrackIndex, previousPts, num5, maxPtsUs);
 			if (maxPtsUs - num5 > 80000)
 			{
 				AppDebug.Log($"⚠ 音频比画面短 {(maxPtsUs - num5) / 1000} ms,成片末尾会是静音");

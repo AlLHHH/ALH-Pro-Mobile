@@ -18,9 +18,13 @@ class Engine {
 }
 
 const titles = ['图片放大', '视频补帧', '视频超分', '设置'];
+const videoTiles = [0, 128, 256, 384, 512];
 const defaults = <String, dynamic>{
   'animations': true,
+  'reduceMotionWhileProcessing': true,
   'liquidGlass': true,
+  'sliderBounce': true,
+  'swipePages': false,
   'muteUpdates': false,
   'scale0': 0,
   'scale1': 0,
@@ -28,8 +32,9 @@ const defaults = <String, dynamic>{
   'jpeg': 0,
   'export1': 2,
   'export2': 2,
+  'videoTile': 0,
+  'keepAudio': true,
   'lockConfirmed': false,
-  'sourceMixPercent': 0,
   'scene': true,
   'sceneCut': 40,
   'dedup': false,
@@ -76,6 +81,7 @@ MapData restoreOptions(MapData saved) {
     'jpeg': (0, 1),
     'export1': (0, 3),
     'export2': (0, 3),
+    'videoTile': (0, 4),
     'sceneCut': (0, 100),
     'mode': (0, 2),
     'smart': (0, 2),
@@ -111,11 +117,6 @@ MapData restoreOptions(MapData saved) {
       options[key] = value;
     }
   }
-  // Earlier versions saved the entire form, including the implicit 40% mix.
-  // A distinct key keeps a new, explicitly selected 40% across restarts.
-  final legacy = saved['sourceMix'];
-  final mix = saved['sourceMixPercent'] ?? (legacy == 40 ? 0 : legacy);
-  options['sourceMixPercent'] = mix is int ? mix.clamp(0, 75) : 0;
   return options;
 }
 
@@ -150,7 +151,8 @@ MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
       },
       if (page == 2) ...{
         'UpscaleModel': prefs['videoModel'],
-        'SourceMix': x['sourceMixPercent'],
+        'UpscaleTileSize': videoTiles[x['videoTile'] as int],
+        'KeepAudio': x['keepAudio'],
       },
       if (page == 1) ...{
         'InterpFactor': scale,

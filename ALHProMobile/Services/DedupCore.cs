@@ -1220,9 +1220,10 @@ internal sealed class DedupEngineSession
 					sadThr: Math.Clamp(_cfg.SadThr, 0.5, 10.0),
 					ssimThr: Math.Clamp(_cfg.SsimThr, 0.90, 0.999),
 					protectRatio: DedupAlgorithms.ManualProtectRatio,
-					window: DedupAlgorithms.DefaultWindow,
+					// An A-B-A return is motion, even if A appeared in the recent past.
+					window: 1,
 					blockThr: DedupAlgorithms.DefaultBlockThr,
-					segSsim: DedupAlgorithms.ManualSegSsim,
+					segSsim: _cfg.ProtectSmallMotion ? 0 : DedupAlgorithms.ManualSegSsim,
 					segSad: DedupAlgorithms.ManualSegSad,
 					protectSmallMotion: _cfg.ProtectSmallMotion);
 				ExecutionKind = DedupExecutionKind.SsimPerFrame;

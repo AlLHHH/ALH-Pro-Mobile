@@ -133,7 +133,7 @@ public static partial class VideoService
         }
     }
 
-    private static bool StreamCut(VideoBuffer left, VideoBuffer right, double threshold, List<double> history)
+    private static bool StreamCut(VideoBuffer left, VideoBuffer right, double threshold, List<double> history, bool record = true)
     {
         static byte[] Probe(VideoBuffer f, out int r, out int g, out int b) =>
             f.Bitmap != null ? ProbeBitmap(f.Bitmap, out r, out g, out b)
@@ -143,8 +143,11 @@ public static partial class VideoService
         double delta = MeanAbsDiff(a, b) / 255.0;
         bool cut = SceneDetector.IsCut(threshold, delta, history.Count >= 8 ? Median(history) : 0,
             HistCorr(a, b), Math.Abs(ar-br) + Math.Abs(ag-bg) + Math.Abs(ab-bb));
-        history.Add(delta);
-        if (history.Count > 30) history.RemoveAt(0);
+        if (record)
+        {
+            history.Add(delta);
+            if (history.Count > 30) history.RemoveAt(0);
+        }
         return cut;
     }
 }

@@ -10,6 +10,13 @@ internal static class AudioPolicy
     internal static bool CanCopy(string mime, bool hasConfig, bool adts) =>
         mime.Equals(Aac, StringComparison.OrdinalIgnoreCase) && hasConfig && !adts;
 
+    // The MP4 muxer otherwise repeats the preceding packet duration.
+    // Only shorten a partial packet at the picture boundary. Never lengthen
+    // a short source track or infer a frame duration from a discontinuity.
+    internal static bool EndsInsidePacket(long previous, long last, long end) =>
+        previous >= 0 && last > previous && last - previous <= 150000 &&
+        end > last && end - last < last - previous && end - last >= 250;
+
     internal static byte[] AacConfig(int rate, int channels)
     {
         int index = Array.IndexOf(Rates, rate);

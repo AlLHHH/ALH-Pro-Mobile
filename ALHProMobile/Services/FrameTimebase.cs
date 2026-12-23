@@ -51,17 +51,6 @@ internal static class FrameTimebase
 		return trackUs > 0 && lastUs >= firstUs && remainingUs > 0 ? remainingUs / UsPerSecond : fallback;
 	}
 
-	internal static (int Holds, int Motion) PairSlots(int intervals, int multiplier, double gridStep, bool timestampHold)
-	{
-		int slots = checked(intervals * multiplier);
-		if (timestampHold) return (slots - 1, 1);
-		// Fixed-rate/cadence sampling deliberately spans multiple source frames.
-		// For an extended static run from per-frame comparison keep the still until
-		// the final source interval instead of stretching a single motion over it.
-		int motion = intervals > Math.Max(4, Math.Ceiling(gridStep)) ? multiplier : slots;
-		return (slots - motion, motion);
-	}
-
 	public static long ToUs(double seconds)
 	{
 		if (double.IsNaN(seconds) || double.IsInfinity(seconds) || seconds <= 0.0)
@@ -156,6 +145,64 @@ internal static class FrameTimebase
 		}
 		return result;
 	}
+}
+
+// A kept source pair can span unequal source intervals. Retain only the
+// current cadence window, never the whole clip. Timestamp gaps and extended
+// stills flush as holds, without flattening neighboring VFR intervals.
+internal sealed class InterpolationSpan
+{
+	private readonly int _factor;
+	private readonly List<double> _steps = new(4);
+	private float[]? _phases;
+	private bool _ready, _longStill;
+	public bool Hold { get; private set; }
+	public int Slots => checked(_steps.Count * _factor);
+	public float[]? Phases { get; private set; }
+
+	public InterpolationSpan(int factor)
+	{
+		if (factor < 1) throw new ArgumentOutOfRangeException(nameof(factor));
+		_factor = factor;
+	}
+
+	// true means emit now. The next interval starts a new span.
+	public bool Append(double seconds, bool keep, double gridStep, bool pause)
+	{
+		if (_ready) _steps.Clear();
+		_steps.Add(seconds / _factor);
+		// A genuine drawing at the cadence boundary is a motion endpoint.
+		// Another discarded picture there means an extended stationary run.
+		int limit = (int)Math.Clamp(Math.Ceiling(gridStep), 4, 240);
+		_ready = keep || pause || _longStill || _steps.Count >= limit;
+		if (!_ready) return false;
+		_longStill = !keep && !pause;
+		Hold = pause || !keep;
+		Phases = null;
+		if (Hold || _steps.Count == 1) return true;
+		double total = 0;
+		bool uniform = true;
+		foreach (double step in _steps)
+		{
+			uniform &= step == _steps[0];
+			total += step * _factor;
+		}
+		if (!uniform)
+		{
+			if (_phases == null || _phases.Length < Slots - 1) _phases = new float[Slots - 1];
+			double elapsed = 0;
+			for (int i = 1; i < Slots; i++)
+			{
+				elapsed += Duration(i - 1);
+				_phases[i - 1] = (float)(elapsed / total);
+			}
+			Phases = _phases;
+		}
+		return true;
+	}
+
+	public double Duration(int slot) => _steps[slot / _factor];
+	public float Phase(int slot) => Phases == null ? (float)slot / Slots : Phases[slot - 1];
 }
 
 /// <summary>

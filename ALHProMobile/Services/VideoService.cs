@@ -21,12 +21,12 @@ public static partial class VideoService
 
 		public double UpscaleScale { get; set; } = 2.0;
 
-		public int SourceMix { get; set; }
-
 		internal VideoUpscalePlan? UpscalePlan { get; set; }
 
 		/// <summary>-1 = 沿用设置里的「视频模型」;0/1 = 该作业指定模型。补帧作业固定为 -1。</summary>
 		public int UpscaleModel { get; set; } = -1;
+		public int UpscaleTileSize { get; set; }
+		public bool KeepAudio { get; set; } = true;
 
 		public bool Interpolate { get; set; }
 
@@ -559,6 +559,8 @@ public static partial class VideoService
 		if (MemoryGuard.Constrained) TrimIdleInference();
 		using var activeRun = new VideoRun();
 		long tTask = Stopwatch.GetTimestamp();
+		long wallStart = Android.OS.SystemClock.ElapsedRealtime();
+		long awakeStart = Android.OS.SystemClock.UptimeMillis();
 		JobThrottle.ResetSamples();
 		AppDebug.LogD("开始处理视频");
 		try
@@ -612,7 +614,7 @@ public static partial class VideoService
 				AppDebug.Log("探测失败: " + ex.Message);
 				progress?.Report((1, ""));
 			}
-			int upModel = ((opt.UpscaleModel >= 0) ? Math.Clamp(opt.UpscaleModel, 0, UpscaleService.ModelList.Length - 1) : UpscaleService.VideoModelIndex);
+			int upModel = ((opt.UpscaleModel >= 0) ? Math.Clamp(opt.UpscaleModel, 0, 1) : UpscaleService.VideoModelIndex);
 			var target = opt.Upscale
 				? ResolveUpscale(opt, tuple2.w, tuple2.h, Math.Max(1, (int)Math.Round(srcFps)), upModel) : null;
 			px = (long)(tuple2.w > 0 ? tuple2.w : 1920) * (tuple2.h > 0 ? tuple2.h : 1080);
@@ -711,7 +713,7 @@ public static partial class VideoService
 				}
 				RifeService.BeginRun(opt.RifeModel, opt.RifeQuality, opt.RifeHalfResFlow, srcW, srcH);
 
-				// RIFE 按补边尺寸估算激活张量。v5 内核 1080p 约 77–83 MB，保留原安全余量以覆盖中间帧和分配峰值。
+				// RIFE 按补边尺寸估算激活张量。ALH 5.1 继续预留中间帧与原生分配峰值。
 				long pixels = checked((long)srcW * srcH);
 				if (pixels > 0)
 				{
@@ -784,7 +786,7 @@ public static partial class VideoService
 			var tileBuffer = opt.Upscale ? new VideoTileBuffer() : null;
 			var history = new List<double>(31);
 			var tailDurs = new List<double>(5);
-			int totalSrc = 0, reuseHits = 0, cutPairs = 0, interpMadeAll = 0, interpDegradedAll = 0;
+			int totalSrc = 0, reuseHits = 0, cutPairs = 0, recoveredCuts = 0, interpMadeAll = 0, interpDegradedAll = 0;
 			int totalEstSafe = Math.Max(1, totalEst);
 			emitted = 0;
 			long emitPrev = 0, emitPrevPaused = 0;
@@ -792,6 +794,9 @@ public static partial class VideoService
 			double nominal = 1.0 / Math.Max(1, srcFps);
 			(int Std, int Trc, int Rng) tags = default;
 			AppDebug.LogD($"视频内存滑窗: {(parallel ? "解码 ∥ 推理 ∥ 编码，队列各 1 帧" : "串行")}，{(planar ? "优先 I420" : "BGRA")}，无中间文件");
+			// Display the source timeline rate, including fractional rates and
+			// interpolation. Codec throughput limits do not define playback FPS.
+			JobMetrics.BeginVideo(fpsTimeline, Environment.TickCount64, JobPause.TotalPausedMs);
 			JobMetrics.Stage("解码");
 			JobHost.PushUnit(-1, -1);
 			progress?.Report((1, "开始解码"));
@@ -802,7 +807,8 @@ public static partial class VideoService
 			if (detector != null)
 			{
 				dedup.Seen = detector.Seen;
-				dedup.Kept = detector.Kept;
+				dedup.Kept = detector.Kept + recoveredCuts;
+				if (recoveredCuts > 0) AppDebug.LogD($"去重保留了 {recoveredCuts} 个原始切点");
 				if (!string.IsNullOrEmpty(detector.Warning)) AppDebug.Log(detector.Warning);
 			}
 			AppDebug.LogD("视频帧目录未创建，帧文件 0 B，JPEG 0 张");
@@ -813,7 +819,7 @@ public static partial class VideoService
 				var frame = packet.Frame;
 				enc ??= MediaFrameIO.FrameEncodeSession.Open(null, output, encKeyFps, opt.ExportQuality, input,
 					rotDeg, token, fpsTimeline, tags, frame.Bitmap, frame.Planes, frame.W, frame.H,
-					target != null, target?.SoftwareHevc == true, bitrateFloor);
+					target != null, target?.SoftwareHevc == true, bitrateFloor, keepAudio: opt.KeepAudio);
 				enc.FeedBorrowed(frame.Bitmap, frame.Planes, packet.Duration, packet.Last, token, packet.RepeatOutput);
 				msEncode += Ms(started);
 				encoded?.Release();
@@ -824,9 +830,9 @@ public static partial class VideoService
 				VideoBuffer left = null, previousInput = null, previousOutput = null;
 				long lastPts = 0, firstPts = 0;
 				double lastDelta = nominal;
-				double span = 0;
-				bool timestampHold = false;
-				int lastPct = -1, leftIndex = 0, reportedIndex = -1;
+				int factor = interpolate ? opt.InterpFactor : 1;
+				var span = new InterpolationSpan(factor);
+				int lastPct = -1, reportedIndex = -1;
 				int completed = 0;
 				bool draining = false;
 				try
@@ -866,24 +872,29 @@ public static partial class VideoService
 						else
 						{
 							lastDelta = FrameTimebase.SourceStep(lastPts, next.Pts, nominal, vfrActive);
-							timestampHold |= lastDelta > 4 * nominal;
-							span += lastDelta;
 						}
 						lastPts = next.Pts;
-						if (!next.Keep) continue;
 						if (left != null)
 						{
 							if (left.W != next.W || left.H != next.H || (left.Planes == null) != (next.Planes == null))
 								throw new InvalidOperationException("视频中途变更尺寸或格式，请分段处理");
+							// A cadence grid may skip the first frame of a new shot.
+							// Restore that exact anchor without polluting the cut history.
+							if (!next.Keep && opt.SceneCutEnabled &&
+								StreamCut(left, next, opt.SceneCut / 100.0, history, record: false))
+							{
+								next.Keep = true;
+								recoveredCuts++;
+							}
+							if (!span.Append(lastDelta, next.Keep, dedup?.GridStep ?? 1,
+								interpolate && lastDelta > 4 * nominal)) continue;
 							if (emitted == 0) AppDebug.LogD($"滑窗首对就绪: 作业开始后 {Ms(tTask)} ms，JPEG 0 张");
 							if (opt.Interpolate && emitted > 0) PerfCounters.InterpDecodeReuse();
-							Pair(left, next, span, totalSrc - leftIndex, timestampHold);
+							Pair(left, next);
+							if (!next.Keep) continue;
 						}
 						left?.Dispose();
 						left = next.Retain();
-						leftIndex = totalSrc;
-						span = 0;
-						timestampHold = false;
 					}
 					if (left != null)
 					{
@@ -892,9 +903,8 @@ public static partial class VideoService
 							firstPts, lastPts, lastDelta > nominal * 4 ? nominal : lastDelta) : nominal;
 						// Keep the last source picture for its true duration. Emit all
 						// factor slots here so the muxer never guesses a VFR tail length.
-						int ending = interpolate ? checked((1 + totalSrc - leftIndex) * opt.InterpFactor) : 1;
-						for (int i = 0; i < ending; i++)
-							Emit(left, (span + tail) / ending, i == ending - 1);
+						for (int i = 0; i < factor; i++)
+							Emit(left, tail / factor, i == factor - 1);
 					}
 				}
 				finally
@@ -905,50 +915,55 @@ public static partial class VideoService
 					previousOutput?.Dispose();
 				}
 
-				void Pair(VideoBuffer a, VideoBuffer b, double duration, int intervals, bool hold)
+				void Pair(VideoBuffer a, VideoBuffer b)
 				{
-					var (holds, slots) = interpolate
-						? FrameTimebase.PairSlots(intervals, opt.InterpFactor, dedup?.GridStep ?? 1, hold)
-						: (0, 1);
-					double dt = duration / (holds + slots);
-					for (int i = 0; i < holds; i++) Emit(a, dt, false);
-					Emit(a, dt, false, pairedUpscale ? b : null);
+					int slots = span.Slots;
+					Emit(a, span.Duration(0), false, pairedUpscale ? b : null);
 					if (slots == 1) return;
-					bool cut = opt.SceneCutEnabled && StreamCut(a, b, opt.SceneCut / 100.0, history);
+					bool cut = !span.Hold && opt.SceneCutEnabled && StreamCut(a, b, opt.SceneCut / 100.0, history);
 					if (cut) cutPairs++;
 					// Exact duplicates require no optical flow, but still own every output timestamp.
-					if (cut || a.SamePixels(b))
+					if (span.Hold || cut || a.SamePixels(b))
 					{
-						for (int i = 1; i < slots; i++) Emit(a, dt, false);
+						for (int i = 1; i < slots; i++) Emit(a, span.Duration(i), false);
 						return;
 					}
 					if (useAlh && ((a.W | a.H) & 1) == 0 && AlhFlowService.CanInterpPair(a.W, a.H, slots))
 					{
-						int got = 0;
+						int got = 0, cursor = 1;
+						// A rejected native frame must not move subsequent frames to
+						// earlier timestamps or jump back to the start of the pair.
+						void Output(int index, VideoBuffer result)
+						{
+							while (cursor < index)
+							{
+								Emit(got == 0 ? a : result, span.Duration(cursor++), false);
+							}
+							Emit(result, span.Duration(cursor++), false);
+							got++;
+						}
 						long start = Stopwatch.GetTimestamp();
 						AlhFlowService.InterpPair(a.Bitmap, b.Bitmap, slots, null, null,
-							(_, bitmap) =>
+							(index, bitmap) =>
 							{
 								msInterp += Ms(start);
 								using var result = new VideoBuffer(bitmap);
-								Emit(result, dt, false);
-								got++;
+								Output(index, result);
 								start = Stopwatch.GetTimestamp();
 							},
-							(_, bytes, offset) =>
+							(index, bytes, offset) =>
 							{
 								if (a.Planes == null) return false;
 								msInterp += Ms(start);
 								using var result = new VideoBuffer(bytes, offset, a.W, a.H, pool);
-								Emit(result, dt, false);
-								got++;
+								Output(index, result);
 								start = Stopwatch.GetTimestamp();
 								return true;
-							}, a.Planes, b.Planes, a.W, a.H);
+							}, a.Planes, b.Planes, a.W, a.H, span.Phases);
 						token.ThrowIfCancellationRequested();
 						interpMadeAll += got;
 						interpDegradedAll += slots - 1 - got;
-						for (int j = got + 1; j < slots; j++) Emit(a, dt, false);
+						while (cursor < slots) Emit(got == 0 ? a : b, span.Duration(cursor++), false);
 						return;
 					}
 					// Exceptional ALH spans can exceed the native 64 MiB output cap.
@@ -962,15 +977,18 @@ public static partial class VideoService
 					if (useAlh) AppDebug.LogD($"ALH Frame 当前尺寸单对最多 {AlhFlowService.MaxPairFrames(a.W, a.H)} 帧，超限或尺寸不符，改走 RIFE 补帧");
 					using var rgbA = a.Planes == null ? null : ToRgb(a);
 					using var rgbB = b.Planes == null ? null : ToRgb(b);
+					// Input buffers stay immutable until this span finishes. Never
+					// reuse a token for another span, even with identical dimensions.
+					var rifePair = slots > 2 ? new RifeInputPair() : null;
 					for (int i = 1; i < slots; i++)
 					{
 						token.ThrowIfCancellationRequested();
 						JobPause.Wait(token);
 						long started = Stopwatch.GetTimestamp();
-						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA ?? a.Bitmap, rgbB ?? b.Bitmap, (float)i / slots, token));
+						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA ?? a.Bitmap, rgbB ?? b.Bitmap, span.Phase(i), token, rifePair));
 						token.ThrowIfCancellationRequested();
 						msInterp += Ms(started);
-						Emit(interpolated, dt, false);
+						Emit(interpolated, span.Duration(i), false);
 						interpMadeAll++;
 					}
 				}
@@ -987,6 +1005,7 @@ public static partial class VideoService
 					if (!opt.Upscale) JobThrottle.WaitAsync(token).GetAwaiter().GetResult();
 					// The right side is a look-ahead frame. Report the source frame
 					// being rendered, not the one already decoded for the next pair.
+					int leftIndex = emitted / factor + 1;
 					int current = Math.Min(last ? totalSrc : leftIndex, totalEstSafe);
 					int pct = PctIn(2, 98, current, totalEstSafe);
 					string stage = opt.Upscale ? "超分" : opt.Interpolate ? "补帧" : opt.HasEnhance ? "增强" : "输出";
@@ -1090,8 +1109,10 @@ public static partial class VideoService
 				LogPhase("补帧", msInterp, emitted);
 				(long same, long ran) tuple7 = RifeService.StatsSnapshot();
 				long num41 = tuple7.ran + tuple7.same;
+				if (RifeService.ReusedInputs > 0)
+					AppDebug.LogD($"RIFE 输入复用 {RifeService.ReusedInputs} 次 · 仅复用同一对画面的缩放、转换与补边");
 				AppDebug.LogD($"RIFE 统计: 共 {num41} 次请求 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关，静止画面与时间戳停顿保留"));
-				AppDebug.Log($"补帧完成:新增 {interpMadeAll} 帧" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
+				AppDebug.Log($"补帧完成:净增 {outputFrames - totalSrc} 帧，实际生成 {interpMadeAll} 张中间画面" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
 			}
 			if (opt.Upscale)
 			{
@@ -1149,7 +1170,14 @@ public static partial class VideoService
 				{
 					AppDebug.LogD($"帧明细日志: 共 {frameLog.Seen} 帧 · 实写 {frameLog.Written} 条 · 省略 {frameLog.SuppressedTotal} 条(首/末帧及每10帧且≥2秒采样；批均值/阶段汇总/异常日志不受影响)");
 				}
-				AppDebug.Log($"总耗时: {(double)num43 / 1000.0:0.##} 秒 · 源 {srcDur:0.###} 秒 → 成片 {num45:0.###} 秒(差 {num45 - srcDur:+0.000;-0.000;0.000} 秒)· {totalSrc} 源帧 → {outputFrames} 输出帧" + ((tailHoldFrames > 0) ? $"(内容 {contentFrames} + 尾保持补 {tailHoldFrames})" : ""));
+				long wallMs = Android.OS.SystemClock.ElapsedRealtime() - wallStart;
+				long sleepMs = wallMs - (Android.OS.SystemClock.UptimeMillis() - awakeStart);
+				if (sleepMs >= 2000)
+					AppDebug.Log($"处理期间系统休眠约 {sleepMs / 1000.0:0.#} 秒，可检查后台耗电限制和电池优化设置");
+				string elapsedText = sleepMs >= 2000
+					? $"总耗时: {wallMs / 1000.0:0.##} 秒（不含系统休眠 {num43 / 1000.0:0.##} 秒）"
+					: $"总耗时: {num43 / 1000.0:0.##} 秒";
+				AppDebug.Log($"{elapsedText} · 源 {srcDur:0.###} 秒 → 成片 {num45:0.###} 秒(差 {num45 - srcDur:+0.000;-0.000;0.000} 秒)· {totalSrc} 源帧 → {outputFrames} 输出帧" + ((tailHoldFrames > 0) ? $"(内容 {contentFrames} + 尾保持补 {tailHoldFrames})" : ""));
 				try
 				{
 					AppDebug.LogD($"GC(自进程启动): gen0 {GC.CollectionCount(0)} · gen1 {GC.CollectionCount(1)} · gen2 {GC.CollectionCount(2)} · 当前占用 {GC.GetTotalMemory(forceFullCollection: false) / 1024 / 1024} MB");
@@ -1223,6 +1251,7 @@ public static partial class VideoService
 			catch
 			{
 			}
+			JobMetrics.EndVideo();
 			if (opt.Interpolate) AlhFlowService.EndRun();
 			if (jobFailed || ct.IsCancellationRequested)
 			{
@@ -1274,7 +1303,7 @@ public static partial class VideoService
 
 	private static string ModelLabelFor(VideoOptions o)
 	{
-		int num = ((o.UpscaleModel >= 0) ? Math.Clamp(o.UpscaleModel, 0, UpscaleService.ModelList.Length - 1) : UpscaleService.VideoModelIndex);
+		int num = ((o.UpscaleModel >= 0) ? Math.Clamp(o.UpscaleModel, 0, 1) : UpscaleService.VideoModelIndex);
 		return UpscaleService.ModelList[num].Label;
 	}
 

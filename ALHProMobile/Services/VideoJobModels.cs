@@ -129,13 +129,12 @@ public sealed class VideoJobSpec
 
 	public double UpscaleScale { get; set; } = 2.0;
 
-	// Existing jobs without this field retain pure model output.
-	public int SourceMix { get; set; }
-
 	internal VideoUpscalePlan? UpscalePlan { get; set; }
 
 	/// <summary>-1=沿用设置里的「视频模型」;0/1 对应 UpscaleService.ModelList 前两项。</summary>
 	public int UpscaleModel { get; set; } = -1;
+	public int UpscaleTileSize { get; set; }
+	public bool KeepAudio { get; set; } = true;
 
 	public int Denoise { get; set; }
 
@@ -208,7 +207,7 @@ public sealed class VideoJobSpec
 		SceneCut = Math.Clamp(SceneCut, 0, 100);
 		UpscaleScale = ClampDouble(UpscaleScale, 1.0, 4.0, 2.0);
 		UpscaleModel = Math.Clamp(UpscaleModel, -1, 1);
-		SourceMix = Math.Clamp(SourceMix, 0, 75);
+		UpscaleTileSize = InferenceMemoryPolicy.VideoTileSize(UpscaleTileSize);
 		Denoise = Math.Clamp(Denoise, 0, 3);
 		Sharpen = Math.Clamp(Sharpen, 0, 100);
 		Clarity = Math.Clamp(Clarity, 0, 100);
@@ -303,9 +302,10 @@ public sealed class VideoJobSpec
 		}
 		videoOptions.Upscale = true;
 		videoOptions.UpscaleScale = UpscaleScale;
-		videoOptions.SourceMix = SourceMix;
 		videoOptions.UpscalePlan = UpscalePlan;
 		videoOptions.UpscaleModel = UpscaleModel;
+		videoOptions.UpscaleTileSize = UpscaleTileSize;
+		videoOptions.KeepAudio = KeepAudio;
 		videoOptions.Interpolate = false;
 		videoOptions.InterpFactor = 2;
 		videoOptions.SceneCutEnabled = false;
@@ -353,7 +353,7 @@ public sealed class VideoJobSpec
 		}
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.ModelList[Math.Clamp(modelIndex, 0, UpscaleService.ModelList.Length - 1)].Label;
-		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 原片混合 {SourceMix}% · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
+		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
 	}
 
 	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>

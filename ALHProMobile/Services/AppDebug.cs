@@ -37,6 +37,13 @@ public static class AppDebug
 	private static readonly List<string> Buffer = new List<string>();
 
 	private static readonly object Lock = new object();
+	private static TaskLogTail _taskLogs = new();
+
+	internal static string[] RecentTasks()
+	{
+		EnsureTailLoaded();
+		lock (Lock) return _taskLogs.Snapshot();
+	}
 
 	private static StreamWriter? _writer;
 
@@ -215,6 +222,8 @@ public static class AppDebug
 				string[] array = text.Split('\n');
 				foreach (string text2 in array)
 				{
+					if (!IsDetailLine(text2) || text2.Contains("] · 明细 ===== ", StringComparison.Ordinal))
+						_taskLogs.Observe(ShortForUi(text2));
 					// Older logs contain startup headers with internal package revisions.
 					// Keep the diagnostic file intact, but omit those headers from the UI.
 					if (text2.Length > 0 && !IsDetailLine(text2)
@@ -224,6 +233,7 @@ public static class AppDebug
 						Buffer.Add(ShortForUi(text2));
 					}
 				}
+				_taskLogs.Finish();
 				if (Buffer.Count > 400)
 				{
 					Buffer.RemoveRange(0, Buffer.Count - 400);
@@ -254,12 +264,18 @@ public static class AppDebug
 			// 同一行同时进 logcat(tag ALHPro):发布包不是 debuggable,run-as 读不到 App 私有目录,
 			//   真机取证只能靠这个。`adb logcat -d -s ALHPro` 一条命令就能看全。
 			try { Android.Util.Log.Debug("ALHPro", line); } catch { }
-			if (target == LogTarget.Ui || IsWarnOrError(line))
+			bool visible = target == LogTarget.Ui || IsWarnOrError(line);
+			if (visible || msg.StartsWith("===== ", StringComparison.Ordinal))
 			{
+				string compact = ShortForUi(line);
 				lock (Lock)
 				{
-					Buffer.Add(ShortForUi(line));
-					_uiLogSequence++;
+					_taskLogs.Observe(compact);
+					if (visible)
+					{
+						Buffer.Add(compact);
+						_uiLogSequence++;
+					}
 					if (Buffer.Count > 400)
 					{
 						Buffer.RemoveAt(0);
@@ -868,6 +884,7 @@ public static class AppDebug
 			_live = null;
 			lock (Lock)
 			{
+				_taskLogs = new();
 				Buffer.Clear();
 			}
 		}

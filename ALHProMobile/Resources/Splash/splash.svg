@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <!-- AP bounds 24..104 by 41..87. Preserve (64,64) under Android launcher masks. -->
-  <g transform="translate(64 64) scale(1) translate(-64 -64)">
+  <!-- Match the two-unit optical baseline offset of the in-app and splash marks. -->
+  <g transform="translate(64 64) scale(1) translate(-64 -62)">
     <path fill="#FFFFFF" fill-rule="evenodd" d="M24 87 L40.5 41 H50.5 L67 87 H56.5 L53.5 78 H37.5 L34.5 87 Z M40.4 69.5 H50.6 L45.5 54 Z M72 87 V41 H88 C98 41 104 47 104 56 C104 65 98 71 88 71 H82 V87 Z M82 62 H88 C92 62 94 60 94 56 C94 52 92 50 88 50 H82 Z"/>
   </g>
 </svg>
