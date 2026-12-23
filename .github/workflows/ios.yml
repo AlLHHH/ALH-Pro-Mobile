@@ -49,7 +49,7 @@ jobs:
           dart analyze lib test
           flutter test --no-pub
       - name: Fetch native deps (ncnn + MoltenVK xcframeworks)
-        run: ./tools/fetch_native_deps.sh
+        run: bash ./tools/fetch_native_deps.sh
       - name: Build unsigned iOS app
         run: flutter build ios --release --no-codesign
       - name: Package unsigned IPA
