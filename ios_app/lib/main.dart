@@ -18,6 +18,13 @@ const fallbackVersion = '1.1.1';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  FlutterError.onError = (details) => FlutterError.presentError(details);
+  ErrorWidget.builder = (details) => Material(
+    child: Padding(
+      padding: const EdgeInsets.all(16),
+      child: Text('界面出现异常，已隔离：${details.exception}'),
+    ),
+  );
   LicenseRegistry.addLicense(() async* {
     const notices = {
       'ALH Pro 手机版': 'LICENSE',
@@ -146,7 +153,23 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           offline: false,
           cached: saved != null,
         );
-        prefs = info['prefs'];
+        prefs = info['prefs'] is Map ? info['prefs'] : {};
+        // Clamp every native pref: an out-of-range value must never
+        // index a choice list (theme/gear/backend crash class).
+        int clampPref(String k, int lo, int hi, int fb) {
+          final v = prefs[k];
+          return v is num ? v.toInt().clamp(lo, hi) : fb;
+        }
+        prefs['theme'] = clampPref('theme', 0, 2, 0);
+        prefs['gear'] = clampPref('gear', 1, 3, 2);
+        prefs['backend'] = clampPref('backend', 0, 2, 0);
+        prefs['photoModel'] = clampPref('photoModel', 0, 5, 0);
+        prefs['repair'] = clampPref('repair', 0, 5, 0);
+        prefs['tier'] = clampPref('tier', 0, 2, 1);
+        prefs['rife'] = clampPref('rife', 0, 1, 0);
+        prefs['quality'] = clampPref('quality', 0, 2, 0);
+        prefs['keep'] = prefs['keep'] != false;
+        prefs['logs'] = prefs['logs'] != false;
         prefs['videoModel'] = videoModel(prefs['videoModel']);
         prefs['engine'] = interpolationEngine(
           prefs['engine'],
@@ -637,9 +660,38 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   Future<void> pick(int i) async {
     if (_pickingPage != null || locked || processing(i)) return;
+    var source = (x['pickSource'] as num?)?.toInt() ?? 0;
+    if (source == 2) {
+      final picked = await showDialog<int>(
+        context: nav.currentContext!,
+        builder: (c) => AlertDialog(
+          title: const Text('选择来源'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ListTile(
+                leading: const Icon(Icons.photo_library_outlined),
+                title: const Text('相册'),
+                onTap: () => Navigator.pop(c, 0),
+              ),
+              ListTile(
+                leading: const Icon(Icons.folder_outlined),
+                title: const Text('文件管理'),
+                onTap: () => Navigator.pop(c, 1),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (picked == null || !mounted) return;
+      source = picked;
+    }
     setState(() => _pickingPage = i);
     try {
-      final list = await api.native('pick', i == 0);
+      final list = await api.native('pick', {
+        'images': i == 0,
+        'source': source,
+      });
       if (list == null || !mounted) return;
       final seen = {for (final f in files[i]) f['uri']};
       final added = <MapData>[];
@@ -811,7 +863,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       theme: lightTheme,
       darkTheme: darkTheme,
-      themeMode: ThemeMode.values[prefs['theme'] ?? 0],
+      themeMode: ThemeMode.values[((prefs['theme'] as num?)?.toInt() ?? 0).clamp(0, 2)],
       themeAnimationDuration:
           reduceMotion || MediaQuery.maybeDisableAnimationsOf(context) == true
           ? Duration.zero
@@ -1036,7 +1088,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     onHelp: help,
     label: label,
     items: options,
-    index: ((prefs[key] ?? x[key]) as int) - offset,
+    index: ((((prefs[key] ?? x[key]) as num?)?.toInt() ?? offset) - offset).clamp(0, options.length - 1),
     sheet: sheet,
     details: details,
     onChanged: (v) => change(key, v + offset),
@@ -1521,7 +1573,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                       Choice(
                         label: '主题',
                         items: themeChoices,
-                        index: prefs['theme'] ?? 0,
+                        index: ((prefs['theme'] as num?)?.toInt() ?? 0).clamp(0, 2),
                         onChanged: (v) => apply('theme', v),
                       ),
                     ],
@@ -1615,7 +1667,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             children: [
               Line(
                 '主题和样式',
-                value: themeChoices[prefs['theme'] ?? 0],
+                value: themeChoices[((prefs['theme'] as num?)?.toInt() ?? 0).clamp(0, 2)],
                 tap: openAppearance,
               ),
             ],
@@ -1633,6 +1685,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
               select('推理设备', 'backend', ['自动', 'GPU', 'CPU']),
               if (running) const Hint('性能模式即时生效，推理设备从下一次任务开始生效'),
               toggle('处理时保持亮屏', 'keep'),
+              select('选择图片/视频来源', 'pickSource', ['相册', '文件管理', '每次询问']),
               if (x['lockConfirmed'] == true)
                 Line('后台运行指南', tap: backgroundGuide),
             ],

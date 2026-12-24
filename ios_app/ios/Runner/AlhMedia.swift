@@ -418,12 +418,14 @@ enum AlhNative {
       defaults.object(forKey: "perf_gear") == nil
         ? 2 : defaults.integer(forKey: "perf_gear"), 1, 3)
     let threads = threadsForGear(gear)
+    // Hold the lock across the C calls: main-thread settings taps and
+    // worker-thread job-end must never reset sessions concurrently.
     lock.lock()
+    defer { lock.unlock() }
     let backendChanged = backendApplied != backend
     let threadsChanged = threadsApplied != threads
     backendApplied = backend
     threadsApplied = threads
-    lock.unlock()
     if backendChanged {
       alhios_set_backend(Int32(backend))
       alhios_reset_sessions()

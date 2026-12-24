@@ -58,6 +58,7 @@ const defaults = <String, dynamic>{
   'dehaze': 0,
   'detail': 0,
   'deblur': 0,
+  'pickSource': 0, // iOS: 0=相册 1=文件管理 2=每次询问
 };
 // Restore only settings whose type and range match the controls and native
 // job fields. A single damaged field must not prevent opening the other pages.
@@ -96,6 +97,7 @@ MapData restoreOptions(MapData saved) {
     'dehaze': (0, 100),
     'detail': (0, 100),
     'deblur': (0, 100),
+    'pickSource': (0, 2),
   };
   const fractions = {
     'fps': (1.0, 120.0),

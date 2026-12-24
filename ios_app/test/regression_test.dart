@@ -471,6 +471,7 @@ void main() {
       'dehaze': 4,
       'detail': 5,
       'deblur': 6,
+      'pickSource': 2,
     };
     expect(restoreOptions(values), values);
   });

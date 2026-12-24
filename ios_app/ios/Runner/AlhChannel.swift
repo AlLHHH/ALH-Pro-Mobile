@@ -61,7 +61,12 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
     case "saveSponsor":
       saveSponsor(result)
     case "pick":
-      pick(images: (call.arguments as? Bool) ?? false, result)
+      if let args = call.arguments as? [String: Any] {
+        pick(images: (args["images"] as? Bool) ?? false,
+             source: (args["source"] as? NSNumber)?.intValue ?? 0, result)
+      } else {
+        pick(images: (call.arguments as? Bool) ?? false, source: 0, result)
+      }
     case "permissions":
       requestPermissions(result)
     case "export":
@@ -125,7 +130,7 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
         // equivalent, so physical memory decides).
         "pro": ProcessInfo.processInfo.physicalMemory >= 6_000_000_000,
         "prefs": readSettings(),
-        "extra": defaults.string(forKey: "flutter_options_v1") ?? "{}",
+        "extra": validatedExtra(),
         "status": AlhJobEngine.shared.status(includeHistory: true),
       ])
     case "cacheAnnouncement":
@@ -229,18 +234,18 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
       defaults.object(forKey: key) == nil ? fallback : defaults.bool(forKey: key)
     }
     return [
-      "theme": intValue("theme_mode", 0),
+      "theme": max(0, min(2, intValue("theme_mode", 0))),
       "keep": boolValue("keep_screen_on", true),
       "logs": boolValue("show_log_panel", true),
-      "backend": intValue("inference_backend", 0),
+      "backend": max(0, min(2, intValue("inference_backend", 0))),
       "gear": max(1, min(3, intValue("perf_gear", 2))),
       "photoModel": max(0, min(5, intValue("upscale_model", 0))),
       "videoModel": { let v = intValue("video_model", 1); return v == 4 ? 3 : max(0, min(3, v)) }(),
-      "repair": intValue("blur_repair_mode", 0),
+      "repair": max(0, min(5, intValue("blur_repair_mode", 0))),
       "engine": alhClamp(intValue("interp_engine", 0), 0, 1),
       "tier": max(0, min(2, intValue("alh_tier", 1))),
-      "rife": intValue("interp_model", 0),
-      "quality": intValue("rife_quality_index", 0),
+      "rife": max(0, min(1, intValue("interp_model", 0))),
+      "quality": max(0, min(2, intValue("rife_quality_index", 0))),
     ]
   }
 
@@ -270,7 +275,10 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
           defaults.set(alhClamp(v.intValue, 0, 1), forKey: "interp_engine")
         }
       case "extra":
-        if let data = try? JSONSerialization.data(withJSONObject: value),
+        // Only a JSON object may be stored; anything else would break
+        // Dart readOptions on next launch.
+        if value is [String: Any],
+           let data = try? JSONSerialization.data(withJSONObject: value),
            let text = String(data: data, encoding: .utf8) {
           defaults.set(text, forKey: "flutter_options_v1")
         }
@@ -280,6 +288,14 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
         }
       }
     }
+  }
+
+  private func validatedExtra() -> String {
+    guard let saved = defaults.string(forKey: "flutter_options_v1"),
+          let data = saved.data(using: .utf8),
+          let object = try? JSONSerialization.jsonObject(with: data),
+          object is [String: Any] else { return "{}" }
+    return saved
   }
 
   private func resetSettings() {
@@ -356,9 +372,19 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
 
   // User asked for the Photos library directly (not Files): image page
   // picks images, video pages pick videos, multi-select, copied to temp.
-  private func pick(images: Bool, _ result: @escaping FlutterResult) {
+  private func pick(images: Bool, source: Int, _ result: @escaping FlutterResult) {
     guard pickResult == nil else {
       result(FlutterError(code: "busy", message: "请先完成上一次选择", details: nil))
+      return
+    }
+    if source == 1 {
+      // 文件管理: document picker, multi-select, copy into app sandbox.
+      let types: [UTType] = images ? [.image] : [.movie, .video]
+      let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
+      picker.allowsMultipleSelection = true
+      picker.delegate = self
+      pickResult = result
+      topViewController()?.present(picker, animated: true)
       return
     }
     var config = PHPickerConfiguration(photoLibrary: .shared())
