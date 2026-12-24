@@ -391,7 +391,7 @@ final class AlhJobEngine {
         if outcome.savedToDocuments == 0 {
           text += "\n已保存到手机相册"
         } else {
-          text += "\n其中 \(outcome.savedToDocuments) 个已保存至应用文稿目录"
+          text += "\n其中 \(outcome.savedToDocuments) 个因相册权限/格式原因未能存入相册，已改存应用文稿目录，请在系统设置允许相册权限"
         }
       }
       report(pct: 100, message: "完成")
