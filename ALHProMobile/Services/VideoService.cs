@@ -442,7 +442,7 @@ public static partial class VideoService
 						}
 						if (released)
 						{
-							AppDebug.LogD("[资源释放] 队列已空闲,释放常驻超分/RIFE ncnn 网络(下次作业再按需建网/探测)");
+							AppDebug.LogD("[资源释放] 队列空闲，释放超分与补帧模型");
 							return;
 						}
 					}
@@ -474,7 +474,7 @@ public static partial class VideoService
 		{
 			UpscaleService.ResetSession();
 			RifeService.ResetSession();
-			AppDebug.LogD($"[资源释放] {reason}:立即释放常驻超分/RIFE 网络并清空探测结论(下一作业重新探测)");
+			AppDebug.LogD($"[资源释放] {reason}:释放推理资源并重置当前会话");
 		}
 		catch (Exception ex)
 		{
@@ -614,7 +614,7 @@ public static partial class VideoService
 				AppDebug.Log("探测失败: " + ex.Message);
 				progress?.Report((1, ""));
 			}
-			int upModel = ((opt.UpscaleModel >= 0) ? Math.Clamp(opt.UpscaleModel, 0, 1) : UpscaleService.VideoModelIndex);
+			int upModel = ((opt.UpscaleModel >= 0) ? VideoUpscalePolicy.Model(opt.UpscaleModel) : UpscaleService.VideoModelIndex);
 			var target = opt.Upscale
 				? ResolveUpscale(opt, tuple2.w, tuple2.h, Math.Max(1, (int)Math.Round(srcFps)), upModel) : null;
 			px = (long)(tuple2.w > 0 ? tuple2.w : 1920) * (tuple2.h > 0 ? tuple2.h : 1080);
@@ -622,16 +622,18 @@ public static partial class VideoService
 			double upScale = target?.Scale ?? 1.0;
 			if (opt.Upscale)
 			{
-				AppDebug.LogD($"超分模型(本作业): {UpscaleService.ModelList[upModel].Label}" + ((opt.UpscaleModel >= 0) ? "(作业指定)" : "(未指定,沿用设置)"));
+				AppDebug.LogD($"超分模型(本作业): {UpscaleService.VideoModel(upModel).Label}" + ((opt.UpscaleModel >= 0) ? "(作业指定)" : "(未指定,沿用设置)"));
 			}
 			long num = FreeBytes();
 			int probeBatch = ChooseBatchFrames(px, item3, opt, num, out _);
 			totalEst = MediaFrameIO.ProbeFrameCount(input, srcFps);
-			int sourceBits = opt.Interpolate && VideoExportQuality.IsHigh(opt.ExportQuality)
+			int sourceBits = (opt.Interpolate || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
 				? MediaFrameIO.SourceBitrate(input, srcDur) : 0;
-			int bitrateFloor = VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality);
+			int bitrateFloor = opt.Interpolate
+				? VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality)
+				: VideoExportQuality.UpscaleFloor(sourceBits, px, item3, Math.Max(1, (int)Math.Round(srcFps)), opt.ExportQuality);
 			if (bitrateFloor > 0)
-				AppDebug.LogD($"补帧原片视频码率约 {sourceBits / 1e6:0.##} Mbps，目标码率下限 {bitrateFloor / 1e6:0.##} Mbps，原帧与补帧使用同一编码设置");
+				AppDebug.LogD($"原片视频码率约 {sourceBits / 1e6:0.##} Mbps，目标码率下限 {bitrateFloor / 1e6:0.##} Mbps，实际码率由编码器决定");
 			long need = EstimateTempBytes(input, srcDur, srcFps, opt, px, item3, 0, 0, bitrateFloor);
 			double value = (double)need / 1073741824.0;
 			double value2 = (double)num / 1073741824.0;
@@ -664,7 +666,7 @@ public static partial class VideoService
 			try
 			{
 				var (value3, value4) = (srcW, srcH);
-				AppDebug.LogD($"输入明细: {value3}×{value4} · {srcDur:0.###} 秒 · {srcFps:0.###}fps · 帧数约 {totalEst} · VFR 判定 {(vfrActive ? "按解码时间戳" : "关")} · VFR 处理 {(vfrActive ? "按真实时间轴" : "按平均帧率")} · 旋转 {rotDeg}° · 输出 {outFps}fps");
+				AppDebug.LogD($"输入明细: {value3}×{value4} · {srcDur:0.###} 秒 · {srcFps:0.###}fps · 帧数约 {totalEst} · VFR 判定 {(vfrActive ? "按解码时间戳" : "关")} · VFR 处理 {(vfrActive ? "按真实时间轴" : "按平均帧率")} · 旋转 {rotDeg}° · 目标帧率 {fpsTimeline:0.###} fps · 编码器帧率参数 {outFps} fps");
 			}
 			catch
 			{
@@ -695,14 +697,14 @@ public static partial class VideoService
 			// 逐帧「超分/增强 第N帧」明细改由节流器放行：首/末帧 + 每10帧且≥2秒采样，末尾写合计。
 			FrameLogThrottle frameLog = new FrameLogThrottle();
 			// 引擎/档位按作业快照优先,快照是 -1 才跟随设置 —— 排队中的作业不会被后来改设置连带改掉。
-			int engine = ((opt.InterpEngine >= 0) ? opt.InterpEngine : AppSettings.InterpEngine);
+			int engine = opt.InterpEngine == -1 ? AppSettings.InterpEngine : InterpolationPolicy.Engine(opt.InterpEngine);
 			int tier = Math.Clamp((opt.AlhTier >= 0) ? opt.AlhTier : AppSettings.AlhTier, 0, 2);
-			bool useAlh = opt.Interpolate && engine == 1;
+			bool useAlh = opt.Interpolate && engine == InterpolationPolicy.Alh;
 			if (useAlh && !NativeProbe.HasAlh)
 			{
 				// 只在作业开始提示一次,并整趟回退 RIFE;不再让每一对帧都抛异常再被吞掉。
 				useAlh = false;
-				AppDebug.Log($"⚠ 本机({NativeProbe.Abi})没有可用的 ALH Frame 原生库,本作业自动改用 RIFE;可在补帧页把引擎改回 RIFE 消掉这条提示");
+				AppDebug.Log($"⚠ 当前架构 {NativeProbe.Abi} 无可用的 ALH Frame 原生库，切换至 RIFE");
 			}
 			if (opt.Interpolate)
 			{
@@ -733,7 +735,7 @@ public static partial class VideoService
 			long reuseBudget = 0;
 			if (target != null)
 			{
-				bool x2 = target.UseX2 && UpscaleService.ModelList[upModel].X2Param.Length > 0;
+				bool x2 = target.UseX2 && UpscaleService.VideoModel(upModel).X2Param.Length > 0;
 				long Budget(bool pipeline, bool cache) => inferenceBudget + VideoUpscalePolicy.Peak(px, item3, pipeline, cache, x2)
 					+ (target.SoftwareHevc ? VideoUpscalePolicy.HevcReserve(item3) : 0);
 				if (target.SoftwareHevc) AppDebug.Log($"系统编码器未支持目标尺寸，使用 HEVC 软件编码保留 {target.W}×{target.H}");
@@ -811,7 +813,7 @@ public static partial class VideoService
 				if (recoveredCuts > 0) AppDebug.LogD($"去重保留了 {recoveredCuts} 个原始切点");
 				if (!string.IsNullOrEmpty(detector.Warning)) AppDebug.Log(detector.Warning);
 			}
-			AppDebug.LogD("视频帧目录未创建，帧文件 0 B，JPEG 0 张");
+			AppDebug.LogD("[帧传输] 内存管线，无中间帧文件");
 
 			void Encode(VideoPacket packet, CancellationToken token)
 			{
@@ -888,7 +890,7 @@ public static partial class VideoService
 							}
 							if (!span.Append(lastDelta, next.Keep, dedup?.GridStep ?? 1,
 								interpolate && lastDelta > 4 * nominal)) continue;
-							if (emitted == 0) AppDebug.LogD($"滑窗首对就绪: 作业开始后 {Ms(tTask)} ms，JPEG 0 张");
+							if (emitted == 0) AppDebug.LogD($"[解码] 首帧对就绪，距作业开始 {Ms(tTask)} ms");
 							if (opt.Interpolate && emitted > 0) PerfCounters.InterpDecodeReuse();
 							Pair(left, next);
 							if (!next.Keep) continue;
@@ -974,12 +976,13 @@ public static partial class VideoService
 						MemoryGuard.Require(checked(conversion + (releaseLargeRife ? fallback.Budget / 4 : fallback.Budget)), "ALH 转 RIFE");
 						releaseLargeRife |= RifePolicy.ReleaseAfterJob(fallback.Budget);
 					}
-					if (useAlh) AppDebug.LogD($"ALH Frame 当前尺寸单对最多 {AlhFlowService.MaxPairFrames(a.W, a.H)} 帧，超限或尺寸不符，改走 RIFE 补帧");
+					if (useAlh) AppDebug.LogD($"ALH Frame 当前尺寸单对最多 {AlhFlowService.MaxPairFrames(a.W, a.H)} 帧，超限或尺寸不符，切换至 RIFE 补帧");
 					using var rgbA = a.Planes == null ? null : ToRgb(a);
 					using var rgbB = b.Planes == null ? null : ToRgb(b);
-					// Input buffers stay immutable until this span finishes. Never
-					// reuse a token for another span, even with identical dimensions.
-					var rifePair = slots > 2 ? new RifeInputPair() : null;
+					// SamePixels already checked RGB buffers. Converted YUV pairs
+					// can still be identical after rounding, so check those once.
+					var rifePair = new RifeInputPair(a.RifeIdentity, b.RifeIdentity,
+						rgbA == null && rgbB == null ? false : null);
 					for (int i = 1; i < slots; i++)
 					{
 						token.ThrowIfCancellationRequested();
@@ -1072,7 +1075,8 @@ public static partial class VideoService
 						if (opt.Upscale) msUpscale += elapsed;
 						else msEnhance += elapsed;
 						if (frameLog.ShouldLog(Environment.TickCount64, emitted + 1, totalEstSafe))
-							AppDebug.LogD($"{stage} {emitted + 1}，{elapsed} ms，复用={reuse}，省略 {frameLog.TakeSuppressedSinceLog()} 帧");
+							AppDebug.LogD(JobMetrics.FrameSample(stage, emitted + 1, elapsed, reuse, frameLog.TakeSuppressedSinceLog()) +
+								(reuse ? "" : tileBuffer?.FrameStats()));
 					}
 					else send(new VideoPacket(source.Retain(), duration, last));
 					emitted++;
@@ -1102,17 +1106,17 @@ public static partial class VideoService
 			AppDebug.LogD("音频:" + enc.AudioNote);
 			if (enc.AudioNote.Contains("无声", StringComparison.Ordinal) && !enc.AudioNote.Contains("没有音频轨", StringComparison.Ordinal))
 			{
-				AppDebug.Log("⚠ 输出视频没有声音(源音频没能接进成片)");
+				AppDebug.Log("⚠ 输出视频没有声音(源音轨写入失败)");
 			}
 			if (opt.Interpolate)
 			{
 				LogPhase("补帧", msInterp, emitted);
 				(long same, long ran) tuple7 = RifeService.StatsSnapshot();
 				long num41 = tuple7.ran + tuple7.same;
-				if (RifeService.ReusedInputs > 0)
-					AppDebug.LogD($"RIFE 输入复用 {RifeService.ReusedInputs} 次 · 仅复用同一对画面的缩放、转换与补边");
+				if (!useAlh || tuple7.ran > 0)
+					AppDebug.LogD($"[RIFE] 推理 {tuple7.ran} 次，帧对内复用 {RifeService.ReusedInputs} 次，相邻帧复用 {RifeService.AdvancedInputs} 次");
 				AppDebug.LogD($"RIFE 统计: 共 {num41} 次请求 → 完全相同跳过 {tuple7.same},实际推理 {tuple7.ran}" + ((num41 > 0) ? $"(跳过占比 {(double)tuple7.same * 100.0 / (double)num41:0.#}%)" : "") + (opt.SceneCutEnabled ? $" · 转场切点 {cutPairs} 对不插帧(阈值 {(double)opt.SceneCut / 100.0:0.00})" : " · 转场判定关，静止画面与时间戳停顿保留"));
-				AppDebug.Log($"补帧完成:净增 {outputFrames - totalSrc} 帧，实际生成 {interpMadeAll} 张中间画面" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 格补帧失败,已用源帧顶上(画面会顿一下)" : ""));
+				AppDebug.Log($"补帧完成:净增 {outputFrames - totalSrc} 帧，实际生成 {interpMadeAll} 张中间画面" + ((tuple7.same > 0) ? $"(其中 {tuple7.same} 对帧完全相同,直接沿用前一帧)" : "") + ((interpDegradedAll > 0) ? $";{interpDegradedAll} 张插值帧生成失败,已回退至源帧" : ""));
 			}
 			if (opt.Upscale)
 			{
@@ -1124,7 +1128,7 @@ public static partial class VideoService
 				}
 				if (reuseHits > 0)
 				{
-					AppDebug.LogD($"超分复用: {emitted} 帧里有 {reuseHits} 帧的画面与上一帧完全相同,直接沿用上一次的成果({(double)reuseHits * 100.0 / (double)Math.Max(1, emitted):0.#}% 免跑推理)");
+					AppDebug.LogD($"[超分] 复用相同帧 {reuseHits}/{emitted}，复用率 {(double)reuseHits * 100.0 / Math.Max(1, emitted):0.#}%");
 				}
 			}
 			else if (opt.HasEnhance)
@@ -1136,12 +1140,12 @@ public static partial class VideoService
 			{
 				long num42 = dedup.Seen - dedup.Kept;
 				double value6 = dedup.Kept / Math.Max(0.001, emittedDur);
-				AppDebug.Log($"去除重复帧完成: 一共 {dedup.Seen} 帧 · 共去除 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%)，源 {srcFps:0.###} fps，平均保留 {value6:0.###} fps（含首尾）" : "") + " · 实走 " + dedup.ActualText);
+				AppDebug.Log($"[去重] 输入 {dedup.Seen} 帧 · 去除 {num42} 帧" + ((dedup.Seen > 1) ? $"({(double)num42 * 100.0 / (double)dedup.Seen:0.0}%)，源 {srcFps:0.###} fps，平均保留 {value6:0.###} fps（含首尾）" : "") + " · 使用策略 " + dedup.ActualText);
 			}
 			AppDebug.LogD($"流水线完成: 源帧 {totalSrc} · 输出帧 {outputFrames}" + ((tailHoldFrames > 0) ? $"(内容 {contentFrames} + 尾保持补 {tailHoldFrames})" : ""));
 			if (enc.SkippedFrames > 0)
 			{
-				AppDebug.Log($"⚠ 有 {enc.SkippedFrames} 帧没能喂进编码器:画面少这几帧,时长已按原节奏补齐(不会音画漂移)");
+				AppDebug.Log($"⚠ 编码器跳过 {enc.SkippedFrames} 帧，已按原时间轴补偿时长");
 			}
 			enc.Dispose();
 			enc = null;
@@ -1168,7 +1172,7 @@ public static partial class VideoService
 				AppDebug.LogD("===== 视频处理结束 =====");
 				if (frameLog.Seen > 0)
 				{
-					AppDebug.LogD($"帧明细日志: 共 {frameLog.Seen} 帧 · 实写 {frameLog.Written} 条 · 省略 {frameLog.SuppressedTotal} 条(首/末帧及每10帧且≥2秒采样；批均值/阶段汇总/异常日志不受影响)");
+					AppDebug.LogD($"[帧采样] 总计 {frameLog.Seen} 帧，记录 {frameLog.Written} 条，省略 {frameLog.SuppressedTotal} 条");
 				}
 				long wallMs = Android.OS.SystemClock.ElapsedRealtime() - wallStart;
 				long sleepMs = wallMs - (Android.OS.SystemClock.UptimeMillis() - awakeStart);
@@ -1190,7 +1194,7 @@ public static partial class VideoService
 				{
 					double num47 = msInterp / Math.Max(1, emitted);
 					string engineNow = (useAlh ? (AlhFlowService.ConfigSummary() + " · 作业档位 " + AlhFlowService.TierName(AlhFlowService.ActiveTier)) : RifeService.ConfigSummary());
-					AppDebug.LogD($"补帧档位复核: {engineNow} · 实际 {num47:0.#} ms/帧({emitted} 帧)");
+					AppDebug.LogD($"[补帧] {engineNow}，输出 {emitted} 帧，插值 {interpMadeAll} 帧，平均每张插值帧 {(interpMadeAll > 0 ? msInterp / (double)interpMadeAll : 0):0.##} ms");
 					if (!useAlh)
 					{
 						try
@@ -1231,10 +1235,10 @@ public static partial class VideoService
 		}
 		catch (System.Exception ex10)
 		{
-			jobFailed = true;
-			if (ex10 is OperationCanceledException && ct.IsCancellationRequested)
+			jobFailed = !(ex10 is OperationCanceledException && ct.IsCancellationRequested);
+			if (!jobFailed)
 			{
-				AppDebug.Log("任务被用户停止(已取消,不按错误记录)");
+				AppDebug.Log("任务已取消");
 			}
 			else
 			{
@@ -1282,7 +1286,7 @@ public static partial class VideoService
 
 	private static void LogPhase(string name, long ms, int frames)
 	{
-		AppDebug.LogD((frames > 0) ? $"⏱ {name}: {(double)ms / 1000.0:0.##} 秒({frames} 帧)" : $"⏱ {name}: {(double)ms / 1000.0:0.##} 秒");
+		AppDebug.LogD((frames > 0) ? $"[处理阶段] {name} {(double)ms / 1000.0:0.##} 秒({frames} 帧)" : $"[处理阶段] {name} {(double)ms / 1000.0:0.##} 秒");
 	}
 
 	private static string DedupModeName(VideoOptions o)
@@ -1303,8 +1307,8 @@ public static partial class VideoService
 
 	private static string ModelLabelFor(VideoOptions o)
 	{
-		int num = ((o.UpscaleModel >= 0) ? Math.Clamp(o.UpscaleModel, 0, 1) : UpscaleService.VideoModelIndex);
-		return UpscaleService.ModelList[num].Label;
+		int num = ((o.UpscaleModel >= 0) ? VideoUpscalePolicy.Model(o.UpscaleModel) : UpscaleService.VideoModelIndex);
+		return UpscaleService.VideoModel(num).Label;
 	}
 
 	private static string DescribeOptions(VideoOptions o)
@@ -1325,7 +1329,7 @@ public static partial class VideoService
 				_ => $"开({DedupModeName(o)}/{DedupTier.Name(o.DedupSmart)})",
 			}) : "关");
 			string value2 = text;
-			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o)) : "关");
+			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o) + ")") : "关");
 			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去除重复帧 {value2}";
 			string text2 = (o.HasEnhance ? ($" · 降噪 {((o.Denoise == 0) ? "关" : ((o.Denoise == 1) ? "弱" : ((o.Denoise == 2) ? "中" : "强")))} · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
 			string text3 = "MP4 导出质量 " + VideoExportQuality.Name(o.ExportQuality);
@@ -1335,7 +1339,7 @@ public static partial class VideoService
 				2 => "始终按真实时间轴",
 				_ => "自动",
 			};
-			return text + text2 + " · " + text3 + " · 输出帧率 自动(源×倍数) · VFR " + text4;
+			return text + text2 + " · " + text3 + (o.Interpolate ? " · 输出帧率 源帧率×补帧倍数" : " · 保留源帧率") + " · VFR " + text4;
 		}
 		catch
 		{
@@ -1387,7 +1391,7 @@ public static partial class VideoService
 					}
 					if (num2 <= 0.0)
 					{
-						AppDebug.Log("⚠ 未能读取源视频帧率(三种方式均已尝试),按 30fps 处理 —— 若输出视频播放速度异常,原因通常在此");
+						AppDebug.Log("⚠ 无法读取源帧率，按 30 fps 处理，输出节奏可能与原片不同");
 					}
 					return (dur: num, fps: num2);
 				}

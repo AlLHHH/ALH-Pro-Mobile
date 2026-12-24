@@ -3659,8 +3659,8 @@ public abstract class VideoJobPageBase : ContentPage
 		{
 			VScalePills.SetOptions(new string[3] { "2x", "3x", "4x" });
 			VScalePills.Select(0);
-			VModelPills.SetOptions(new string[2] { "通用", "动漫/视频" });
-			VModelPills.Select(Math.Clamp(AppSettings.VideoModel, 0, 1));
+			VModelPills.SetOptions(new string[] { "通用", "动漫", "细节", "动漫轻量" });
+			VModelPills.Select(AppSettings.VideoModel);
 			VModelPills.SelectionChanged += delegate
 			{
 				AppSettings.VideoModel = VModelPills.SelectedIndex;

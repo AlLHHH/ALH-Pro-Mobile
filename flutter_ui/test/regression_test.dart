@@ -557,6 +557,7 @@ void main() {
           await t.tap(find.text('查看日志'));
           await t.pumpAndSettle();
           expect(find.text('详细运行记录'), findsWidgets);
+          expect(find.text('版本 $fallbackVersion'), findsOneWidget);
         }
       }
     },

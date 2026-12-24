@@ -19,7 +19,7 @@ public static partial class VideoService
 				MediaFrameIO.TryRequestedSize(w,h);
 		}
 		return VideoUpscalePolicy.Plan(width, height, scale, fps, MemoryGuard.AvailableBytes(),
-			Environment.Is64BitProcess, UpscaleService.ModelList[model].X2Param.Length > 0, check,
+			Environment.Is64BitProcess, UpscaleService.VideoModel(model).X2Param.Length > 0, check,
 			check != null ? AllowSlow : null, SoftwareHevc.Available);
 	}
 

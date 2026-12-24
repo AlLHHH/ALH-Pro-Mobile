@@ -327,7 +327,7 @@ public final class FlutterHome extends FlutterActivity {
                             startActivityForResult(pick,PICK);
                         } else {
                             Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
-                                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"ALHPro-日志.txt");
+                                .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE,"ALHPro-日志-" + appVersion() + ".txt");
                             startActivityForResult(save,EXPORT);
                         }
                         return;
@@ -484,6 +484,16 @@ public final class FlutterHome extends FlutterActivity {
         }
     }
 
+    private String appVersion() {
+        try {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (version != null && !version.isEmpty()) {
+                return version.replaceAll("[^0-9A-Za-z._-]", "_");
+            }
+        } catch (Exception ignored) { }
+        return "未知";
+    }
+
     private void shareLog(MethodChannel.Result reply) {
         if (logSharing) {
             reply.error("busy", "正在准备分享", null);
@@ -502,7 +512,7 @@ public final class FlutterHome extends FlutterActivity {
                         }
                     }
                 }
-                String name = "ALHPro-日志-" + new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(new Date()) + ".txt";
+                String name = "ALHPro-日志-" + appVersion() + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(new Date()) + ".txt";
                 final File out = new File(dir, name);
                 if (out.exists()) out.delete();
                 created = out;

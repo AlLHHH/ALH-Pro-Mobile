@@ -2,6 +2,64 @@ namespace ALHProMobile.Services;
 
 internal static class PlaneLayout
 {
+    internal const int I420 = 19, Nv12 = 21, Flexible = 0x7f420888;
+
+    // Flexible is an Image contract. Its backing bytes may be planar or
+    // interleaved and must never be filled by assuming a fixed layout.
+    internal static int[] EncoderFormats(IList<int> reported) =>
+        new[] { Nv12, I420, Flexible }.Where(reported.Contains).ToArray();
+
+    internal static string Describe(int id) => id switch
+    {
+        I420 => "I420 (19)",
+        Nv12 => "NV12 (21)",
+        Flexible => "YUV420 Flexible",
+        _ => $"格式 {id}"
+    };
+
+    internal static void WritePlane(ReadOnlySpan<byte> packed, int w, int h,
+        Span<byte> destination, int rowStride, int pixelStride)
+    {
+        if (w < 1 || h < 1 || pixelStride < 1 || (long)w*h > packed.Length ||
+            rowStride <= (w - 1L)*pixelStride ||
+            (h - 1L)*rowStride + (w - 1L)*pixelStride >= destination.Length)
+            throw new InvalidOperationException("编码器 YUV 平面长度或步幅无效");
+        if (pixelStride == 1 && rowStride == w)
+        {
+            packed[..(w*h)].CopyTo(destination);
+            return;
+        }
+        for (int y = 0; y < h; y++)
+        {
+            var src = packed.Slice(y*w, w);
+            var target = destination[(y*rowStride)..];
+            if (pixelStride == 1) src.CopyTo(target);
+            else for (int x = 0; x < w; x++) target[x*pixelStride] = src[x];
+        }
+    }
+
+    // A ByteBuffer fallback is only defined for linear 8-bit 4:2:0 output.
+    // The caller supplies the BufferInfo window, starting at its own offset.
+    internal static void FromDecoder(ReadOnlySpan<byte> data, int format, int stride, int slice,
+        int left, int top, int w, int h, Span<byte> packed)
+    {
+        if ((format != I420 && format != Nv12) || left < 0 || top < 0 ||
+            w <= 0 || h <= 0 || ((left | top | w | h | stride | slice) & 1) != 0 ||
+            (long)left + w > stride || (long)top + h > slice ||
+            (long)w*h > packed.Length * 2L/3 || (long)stride*slice >= data.Length)
+            throw new InvalidOperationException("解码器缓冲布局不适用于 8 位 YUV420");
+        int area = w*h, luma = stride*slice;
+        int step = format == Nv12 ? 2 : 1;
+        int chromaStride = stride / 2 * step;
+        long u = luma + (long)top/2*chromaStride + left/2*step;
+        long v = u + (step == 2 ? 1 : luma / 4);
+        if (v + (h/2-1L)*chromaStride + (w/2-1L)*step >= data.Length)
+            throw new InvalidOperationException("解码器 YUV 数据不完整");
+        Pack(data[(top*stride+left)..], stride, 1, w, h, packed);
+        Pack(data[(int)u..], chromaStride, step, w/2, h/2, packed[area..]);
+        Pack(data[(int)v..], chromaStride, step, w/2, h/2, packed[(area+area/4)..]);
+    }
+
     internal static void Pack(ReadOnlySpan<byte> src, int stride, int step, int w, int h, Span<byte> dest)
     {
         if (w < 1 || h < 1 || step < 1 || stride < (w - 1L) * step + 1 ||

@@ -384,19 +384,14 @@ public static class AppSettings
 	{
 		get
 		{
-			// 视频页保持默认 1=动漫/视频（除非用户单独在视频页改过 video_model）；不再跟随图片页默认/偏好。
-			if (!Preferences.Default.ContainsKey("video_model"))
-			{
-				return 1;
-			}
-			return Math.Clamp(Preferences.Default.Get("video_model", 1), 0, 1);
+			return VideoUpscalePolicy.Model(Preferences.Default.Get(KeyVideoModel, 0));
 		}
 		set
 		{
-			int num = Math.Clamp(value, 0, 1);
-			if (!Preferences.Default.ContainsKey("video_model") || Preferences.Default.Get("video_model", 1) != num)
+			int model = VideoUpscalePolicy.Model(value);
+			if (!Preferences.Default.ContainsKey(KeyVideoModel) || VideoModel != model)
 			{
-				Preferences.Default.Set("video_model", num);
+				Preferences.Default.Set(KeyVideoModel, model);
 				UpscaleService.ResetSession();
 			}
 		}
@@ -450,11 +445,18 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_engine", 0) == 1 ? 1 : 0;
+			try
+			{
+				return InterpolationPolicy.Engine(Preferences.Default.Get(KeyInterpEngine, InterpolationPolicy.Rife));
+			}
+			catch (Exception ex) when (ex is InvalidCastException or Java.Lang.ClassCastException)
+			{
+				return InterpolationPolicy.Rife;
+			}
 		}
 		set
 		{
-			Preferences.Default.Set("interp_engine", Math.Clamp(value, 0, 1));
+			Preferences.Default.Set(KeyInterpEngine, InterpolationPolicy.Engine(value));
 		}
 	}
 
@@ -650,7 +652,7 @@ public static class AppSettings
 		}
 		try
 		{
-			L("超分模型(视频页): " + ((VideoModel == 0) ? "通用 general-x4v3" : "动漫/视频 animevideov3"));
+			L("超分模型(视频页): " + UpscaleService.VideoModel(VideoModel).Label);
 		}
 		catch
 		{
@@ -724,7 +726,7 @@ public static class AppSettings
 		}
 		try
 		{
-			L("后台保活(开工瞬间,随后每 15 秒心跳): " + JobHost.KeepAliveText);
+			L("后台状态（每 15 秒采样）: " + JobHost.KeepAliveText);
 		}
 		catch
 		{

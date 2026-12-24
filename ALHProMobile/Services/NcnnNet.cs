@@ -22,6 +22,11 @@ public sealed class NcnnNet : IDisposable
 
 	private nint _net;
 
+	// Only a CPU net serving a pooled video layout retains one input Mat.
+	// The net lock and inference thread cover every write and destruction.
+	private nint _tileInput;
+	private (int Width, int Height) _tileShape;
+
 	private readonly object _runLock = new object();
 
 	private readonly nint _opt;
@@ -169,7 +174,7 @@ public sealed class NcnnNet : IDisposable
 			}
 			string text = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_input_name(num, 0)) ?? "";
 			string text2 = Marshal.PtrToStringAnsi(NcnnNative.ncnn_net_get_output_name(num, 0)) ?? "";
-			string value = (flag ? $"Vulkan/GPU,设备{num2}{(gpuMixed ? " fp16存储/fp32计算" : gpuFp16 ? "" : " fp16关")}" : (emulatorBlocked ? "CPU(模拟器禁用Vulkan)" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU")));
+			string value = (flag ? $"Vulkan/GPU，可用设备数 {num2}{(gpuMixed ? " fp16存储/fp32计算" : gpuFp16 ? "" : " fp16关")}" : (emulatorBlocked ? "CPU(模拟器禁用Vulkan)" : (wantVulkan ? $"CPU(要的是 GPU,但 ncnn 报可用 Vulkan 设备 {num2} 个)" : "CPU")));
 			string note = $"ncnn({value}) 线程{threads} 输入[{text}] 输出[{text2}]/{num6}个";
 			return new NcnnNet(num, opt, text, text2, flag, note, timestepPlane);
 		}
@@ -210,10 +215,17 @@ public sealed class NcnnNet : IDisposable
 		nint num2 = IntPtr.Zero;
 		try
 		{
-			num = NcnnNative.ncnn_mat_create_3d(w, h, c, IntPtr.Zero);
+			bool reuseInput = tileBuffer is { PoolActive: true } && !VulkanActive && c == 3 &&
+				w <= 528 && h <= 528 && (_tileInput == 0 || _tileShape == (w, h));
+			num = reuseInput && _tileInput != 0 ? _tileInput : NcnnNative.ncnn_mat_create_3d(w, h, c, IntPtr.Zero);
 			if (num == IntPtr.Zero)
 			{
 				throw new InvalidOperationException("ncnn_mat_create_3d 失败");
+			}
+			if (reuseInput)
+			{
+				_tileShape = (w, h);
+				_tileInput = num;
 			}
 			WriteMat(num, nchw, w, h, c);
 			num2 = NcnnNative.ncnn_extractor_create(net);
@@ -239,7 +251,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				NcnnNative.ncnn_extractor_destroy(num2);
 			}
-			if (num != IntPtr.Zero)
+			if (num != IntPtr.Zero && num != _tileInput)
 			{
 				NcnnNative.ncnn_mat_destroy(num);
 			}
@@ -339,10 +351,10 @@ public sealed class NcnnNet : IDisposable
 			uint num4 = (uint)Marshal.ReadInt32(num + 12);
 			if (num2 == 0)
 			{
-				return "warp 层:本次没在 CPU 上跑过(这趟没走 ncnn 补帧,或者它跑在 GPU 上)";
+				return "RIFE 采样层未记录 CPU 调用";
 			}
 			double num5 = (double)num3 / 1000.0;
-			return $"warp 层(RIFE 采样):{num2} 次 · 并行 {value} 次 · {num5:0.##} ms" + ((interpMs > 0.0) ? $"(占补帧 {num5 * 100.0 / interpMs:0.#}%)" : "") + $" · 像素 {(double)num4 / 1000.0:0.#}G";
+			return $"warp 层(RIFE 采样):{num2} 次 · 并行 {value} 次 · {num5:0.##} ms" + ((interpMs > 0.0) ? $"(占补帧 {num5 * 100.0 / interpMs:0.#}%)" : "") + (num4 > 0 ? $" · 采样约 {num4} MP" : "");
 		}
 		catch (Exception ex)
 		{
@@ -537,7 +549,16 @@ public sealed class NcnnNet : IDisposable
 			{
 				try
 				{
-					InferenceThread.Invoke(() => { NcnnNative.ncnn_net_destroy(_net); return true; });
+					InferenceThread.Invoke(() =>
+					{
+						if (_tileInput != 0)
+						{
+							NcnnNative.ncnn_mat_destroy(_tileInput);
+							_tileInput = 0;
+						}
+						NcnnNative.ncnn_net_destroy(_net);
+						return true;
+					});
 				}
 				catch
 				{

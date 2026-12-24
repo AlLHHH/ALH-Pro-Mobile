@@ -669,6 +669,20 @@ public class JobForegroundService : Service
 		}
 	}
 
+	// Progress and completion must return to the same singleTop launcher.
+	internal static PendingIntent OpenApp(Context ctx)
+	{
+#if FLUTTER_UI
+		using var intent = new Intent(Intent.ActionMain)
+			.SetClassName(ctx, "com.alhhh.alhpro.FlutterHome")
+			.AddCategory(Intent.CategoryLauncher);
+#else
+		using var intent = new Intent(ctx, typeof(MainActivity));
+#endif
+		intent.SetFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop);
+		return PendingIntent.GetActivity(ctx, 0, intent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+	}
+
 	private static Notification MakeNotification(Context ctx, string? stateText, string? detail = null)
 	{
 		string line = stateText ?? ALHProMobile.Services.CompactNotification.Activity(_title) + " 准备中";
@@ -682,12 +696,7 @@ public class JobForegroundService : Service
 		if (!string.IsNullOrEmpty(detail)) builder.SetContentText(detail);
 		try
 		{
-			#if FLUTTER_UI
-			Intent intent = ctx.PackageManager.GetLaunchIntentForPackage(ctx.PackageName).AddFlags(ActivityFlags.SingleTop);
-#else
-			Intent intent = new Intent(ctx, Class.FromType(typeof(MainActivity))).SetFlags(ActivityFlags.NewTask | ActivityFlags.SingleTop);
-#endif
-			builder.SetContentIntent(PendingIntent.GetActivity(ctx, 0, intent, PendingIntentFlags.Immutable));
+			builder.SetContentIntent(OpenApp(ctx));
 			long session = Interlocked.Read(ref _desiredSession);
 			if (session != 0)
 			{

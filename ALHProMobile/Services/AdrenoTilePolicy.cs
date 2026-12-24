@@ -13,8 +13,11 @@ internal sealed class AdrenoTilePolicy
         var id = (soc + " " + hardware).ToUpperInvariant();
         var parts = id.Split(new[] { ' ', '/', '-', '_', ',', '.' }, StringSplitOptions.RemoveEmptyEntries);
         bool found = false;
+        bool namedAdreno = id.Contains("ADRENO", StringComparison.Ordinal);
         foreach (var part in parts)
         {
+            if (namedAdreno && part is "830" or "840" or "ADRENO830" or "ADRENO840")
+                return AdrenoClass.High;
             if (part.Length >= 6 && part.StartsWith("SM", StringComparison.Ordinal) &&
                 int.TryParse(part.AsSpan(2, 4), out int chip) && chip is >= 4000 and < 9000)
                 return chip >= 8300 ? AdrenoClass.High : AdrenoClass.Standard;

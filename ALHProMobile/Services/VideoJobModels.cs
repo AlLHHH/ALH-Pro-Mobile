@@ -112,7 +112,7 @@ public sealed class VideoJobSpec
 	public double DedupSceneThr { get; set; } = 0.01;
 
 	/// <summary>-1 = 沿用设置里的补帧引擎;0 = RIFE;1 = ALH Frame。补帧作业才生效。</summary>
-	public int InterpEngine { get; set; } = -1;
+	public int InterpEngine { get; set; } = InterpolationPolicy.Rife;
 
 	/// <summary>-1 = 沿用设置里的 ALH 档位;0 = Lite;1 = 标准;2 = Pro。只在引擎为 ALH Frame 时生效。</summary>
 	public int AlhTier { get; set; } = -1;
@@ -131,7 +131,7 @@ public sealed class VideoJobSpec
 
 	internal VideoUpscalePlan? UpscalePlan { get; set; }
 
-	/// <summary>-1=沿用设置里的「视频模型」;0/1 对应 UpscaleService.ModelList 前两项。</summary>
+	/// <summary>-1=沿用设置里的「视频模型」;0/1/2/3 分别对应通用、动漫、细节、动漫轻量；旧 4 迁移到 3。</summary>
 	public int UpscaleModel { get; set; } = -1;
 	public int UpscaleTileSize { get; set; }
 	public bool KeepAudio { get; set; } = true;
@@ -201,12 +201,12 @@ public sealed class VideoJobSpec
 		DedupLo = Math.Clamp(DedupLo, 2, 10);
 		DedupFrac = ClampDouble(DedupFrac, 0.1, 0.6, 0.33);
 		DedupSceneThr = ClampDouble(DedupSceneThr, 0.001, 0.5, 0.01);
-		InterpEngine = Math.Clamp(InterpEngine, -1, 1);
+		InterpEngine = InterpolationPolicy.JobEngine(InterpEngine);
 		AlhTier = Math.Clamp(AlhTier, -1, 2);
 		RifeHalfResFlow = Math.Clamp(RifeHalfResFlow, -1, 1);
 		SceneCut = Math.Clamp(SceneCut, 0, 100);
 		UpscaleScale = ClampDouble(UpscaleScale, 1.0, 4.0, 2.0);
-		UpscaleModel = Math.Clamp(UpscaleModel, -1, 1);
+		if (UpscaleModel != -1) UpscaleModel = VideoUpscalePolicy.Model(UpscaleModel);
 		UpscaleTileSize = InferenceMemoryPolicy.VideoTileSize(UpscaleTileSize);
 		Denoise = Math.Clamp(Denoise, 0, 3);
 		Sharpen = Math.Clamp(Sharpen, 0, 100);
@@ -352,7 +352,7 @@ public sealed class VideoJobSpec
 			return $"{InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · {engine} · 输出保持源分辨率与源时间轴";
 		}
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
-		string model = UpscaleService.ModelList[Math.Clamp(modelIndex, 0, UpscaleService.ModelList.Length - 1)].Label;
+		string model = UpscaleService.VideoModel(modelIndex).Label;
 		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
 	}
 

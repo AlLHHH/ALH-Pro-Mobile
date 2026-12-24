@@ -15,7 +15,7 @@ try {
   New-Item -ItemType Directory -Force -Path $lib,"$PSScriptRoot\assets" | Out-Null
   Copy-Item ..\ALHProMobile\Resources\Images\logo.png,..\ALHProMobile\Resources\Images\zanshang.jpg,..\ALHProMobile\Resources\Images\qrcode_qq.png assets
   New-Item -ItemType Directory -Force -Path "assets\legal" | Out-Null
-  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
+  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ArtCNN.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
   Copy-Item -LiteralPath $notices -Destination "assets\legal" -Force
   $manifest=Get-Content ..\ALHProMobile\Platforms\Android\AndroidManifest.xml -Raw -Encoding utf8
   $activity=Get-Content android\launcher.xml -Raw
@@ -73,7 +73,7 @@ try {
     }
     foreach($a in $architectures){
      $platform=$abi[$a]
-     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_glass.frag","assets/models/upx/realesrgan-x4plus.param","assets/models/upx/realesrgan-x4plus.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
+     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_glass.frag","assets/models/upx/lsdir_compact_r3_video_x2.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.bin","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.bin","assets/flutter_assets/assets/legal/ArtCNN.txt","assets/models/upx/realesrgan-x4plus.param","assets/models/upx/realesrgan-x4plus.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
       if(!$zip.GetEntry($entry)){throw "APK missing $entry"}
      }
     }
@@ -81,6 +81,8 @@ try {
   $aapt=(Get-ChildItem -Path "$env:ANDROID_HOME\build-tools\*\aapt.exe"|Sort-Object FullName -Descending|Select-Object -First 1).FullName
   $info=& $aapt dump badging $apk.FullName
   if(!($info -match "launchable-activity: name='com.alhhh.alhpro.FlutterHome'")){throw 'Missing Flutter launcher'}
+  $tree=& $aapt dump xmltree $apk.FullName AndroidManifest.xml
+  if($LASTEXITCODE -or ($tree -match 'com\.alhhh\.alhpro\.ClassicActivity')){throw 'Invalid manifest or classic UI still packaged'}
   Copy-Item -LiteralPath $apk.FullName -Destination "build\ALHPro-Flutter-$Arch.apk"
   Get-FileHash "build\ALHPro-Flutter-$Arch.apk"
 } finally {Pop-Location}

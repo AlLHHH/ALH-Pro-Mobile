@@ -5,6 +5,8 @@
     <AndroidManifest>$(FlutterHost)\AndroidManifest.xml</AndroidManifest>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Ship only Flutter screens. Keep the shared Android and inference services. -->
+    <Compile Remove="MainActivity.cs;App.cs;AppShell.cs;MauiProgram.cs;Controls\**\*.cs;Views\**\*.cs;Resources\Styles\**\*.cs;__XamlGeneratedCode__\**\*.cs;Platforms\Android\AlhShellRenderer.cs;Platforms\Android\LiquidGlassTabBarView.cs" />
     <AndroidJavaLibrary Include="$(FlutterHost)\relinker.jar" />
     <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\FlutterHome.java" />
     <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\ThumbnailLoader.java" />

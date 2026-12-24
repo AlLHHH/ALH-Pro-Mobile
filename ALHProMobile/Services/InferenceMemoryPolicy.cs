@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 
 namespace ALHProMobile.Services;
 
@@ -58,8 +59,8 @@ internal static class InferenceMemoryPolicy
     // Larger native workspaces grow quadratically. Keep them well below the
     // single-tile sizes used on GPUs, and fall back early as the phone fills up.
     internal static int CpuPoolCap(long? available, long peak, bool reducedOutput = false) =>
-        reducedOutput && available >= Math.Max(3328 * MiB, peak + 2304 * MiB) ? 528 :
-        available >= Math.Max(3072 * MiB, peak + 1536 * MiB) ? 416 : 384;
+        reducedOutput && available >= Math.Max(2560 * MiB, peak + 2048 * MiB) ? 528 :
+        available >= Math.Max(2560 * MiB, peak + 1536 * MiB) ? 416 : 384;
 
     // Preserve tile count and full receptive-field borders. Spread the
     // remainder instead of running a large full tile and a narrow sliver.
@@ -89,6 +90,47 @@ internal static class InferenceMemoryPolicy
             >= 450 => 384, >= 300 => 320, >= 200 => 256, >= 110 => 192, _ => 128
         };
         return Math.Min(cap, limit);
+    }
+}
+
+// ncnn sets the worker count when loading the network. Never change global
+// affinity or mutate an active network. Test one alternative per video.
+internal static class UpscaleCpuPolicy
+{
+    internal static int Candidate(int current, int cores, int gear, bool foreground, long pixels)
+    {
+        if (gear < 2 || !foreground || pixels < 960L * 540 || cores < 6 ||
+            current < 1 || current > cores) return current;
+        int ceiling = Math.Min(8, gear >= 3 ? cores : cores - 1);
+        if (current + 2 <= ceiling) return current + 2;
+        // On uniform cores or a large performance cluster, leave headroom
+        // for the decoder and encoder if a smaller team wins consistently.
+        return current >= 6 ? current - 2 : current;
+    }
+
+    internal static int[] Candidates(int current, int cores, int gear, bool foreground, long pixels)
+    {
+        if (gear < 2 || !foreground || pixels < 960L * 540 || cores < 6 ||
+            current < 1 || current > cores) return Array.Empty<int>();
+        var list = new List<int>();
+        var seen = new HashSet<int> { current };
+        int best = current;
+        while (list.Count < 3)
+        {
+            int next = Candidate(best, cores, gear, true, pixels);
+            if (next == best || !seen.Add(next)) break;
+            list.Add(next);
+            best = next;
+        }
+        return list.ToArray();
+    }
+
+    internal static bool PreferCandidate(double first, double second, double altFirst, double altSecond)
+    {
+        if (!double.IsFinite(first + second + altFirst + altSecond) ||
+            first <= 0 || second <= 0 || altFirst <= 0 || altSecond <= 0) return false;
+        return altFirst < first && altSecond < second &&
+               altFirst + altSecond <= .90 * (first + second);
     }
 }
 

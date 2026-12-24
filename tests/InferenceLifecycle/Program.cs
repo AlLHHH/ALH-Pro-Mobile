@@ -74,6 +74,10 @@ static void Check(bool ok, string message)
 {
     const long gib = 1024 * InferenceMemoryPolicy.MiB;
     Check(AdrenoTilePolicy.Identify("QTI SM8650", "qcom") == AdrenoClass.High, "Snapdragon 8 classification");
+    foreach (string name in new[]{"QTI SM8750-AB", "Qualcomm SM8850", "Adreno (TM) 830", "Adreno 840", "Adreno830", "Adreno840"})
+        Check(AdrenoTilePolicy.Identify(name,"") == AdrenoClass.High, "Adreno 830 and 840 class: " + name);
+    Check(AdrenoTilePolicy.Identify("Mediatek MT6993", "mtk") == AdrenoClass.Other,
+          "Do not apply Adreno policy to MT6993");
     Check(AdrenoTilePolicy.Identify("Qualcomm SM7635", "") == AdrenoClass.Standard, "Snapdragon 7 classification");
     Check(AdrenoTilePolicy.Identify("?", "QCOM") == AdrenoClass.Standard, "Pre-Android 12 fallback");
     Check(AdrenoTilePolicy.Identify("mt6897", "mtk") == AdrenoClass.Other &&
@@ -99,6 +103,61 @@ static void Check(bool ok, string message)
     Check(AdrenoTilePolicy.Interrupted(100, 110) && !AdrenoTilePolicy.Interrupted(100, 99) &&
           !AdrenoTilePolicy.Interrupted(0, 15) && !AdrenoTilePolicy.Interrupted(100, 86500), "Stale or invalid GPU stall flag");
     Console.WriteLine("PASS Adreno identification, 216 memory and model combinations, slow-call hysteresis, recovery TTL");
+}
+{
+    const long hdPixels = 1920L * 1080;
+    Check(UpscaleCpuPolicy.Candidate(4,8,2,true,hdPixels) == 6 &&
+          UpscaleCpuPolicy.Candidate(6,8,3,true,hdPixels) == 8 &&
+          UpscaleCpuPolicy.Candidate(6,6,2,true,hdPixels) == 4, "Compare both additional and smaller CPU teams");
+    for (int cores = 1; cores <= 16; cores++)
+    for (int threads = 1; threads <= Math.Min(8,cores); threads++)
+    for (int gear = 1; gear <= 3; gear++)
+    {
+        int choice = UpscaleCpuPolicy.Candidate(threads, cores, gear, true, hdPixels);
+        Check(choice >= 1 && choice <= Math.Min(8,cores) && Math.Abs(choice-threads) <= 2,
+              "Bound probe threads by device and ncnn limits");
+        Check((gear != 1 || choice == threads) &&
+              UpscaleCpuPolicy.Candidate(threads, cores, gear, false, hdPixels) == threads &&
+              UpscaleCpuPolicy.Candidate(threads, cores, gear, true, 320*240) == threads,
+              "No extra probes in background, conservative mode or small clips");
+    }
+    Check(UpscaleCpuPolicy.Candidates(2,8,2,true,hdPixels).SequenceEqual(new[]{4,6}) &&
+          UpscaleCpuPolicy.Candidates(2,8,3,true,hdPixels).SequenceEqual(new[]{4,6,8}) &&
+          UpscaleCpuPolicy.Candidates(6,6,2,true,hdPixels).SequenceEqual(new[]{4}) &&
+          UpscaleCpuPolicy.Candidates(2,8,1,true,hdPixels).Length == 0 &&
+          UpscaleCpuPolicy.Candidates(2,8,2,false,hdPixels).Length == 0 &&
+          UpscaleCpuPolicy.Candidates(2,8,2,true,320*240).Length == 0,
+          "Probe more CPU teams on 8-core phones and keep conservative/background/small clips untouched");
+    Check(UpscaleCpuPolicy.PreferCandidate(150,100,130,90) &&
+          !UpscaleCpuPolicy.PreferCandidate(100,100,92,91) &&
+          !UpscaleCpuPolicy.PreferCandidate(100,100,110,40) &&
+          !UpscaleCpuPolicy.PreferCandidate(100,100,10,double.NaN) &&
+          !UpscaleCpuPolicy.PreferCandidate(100,100,0,0), "Require reproducible speedup, refuse invalid probes");
+    int animeCap = InferenceMemoryPolicy.CpuPoolCap(4528L<<20, 500L<<20);
+    Check(InferenceMemoryPolicy.BalancedExtent(1920,animeCap,24)==360 &&
+          InferenceMemoryPolicy.BalancedExtent(1080,animeCap,24)==392,
+          "Preserve the original 1080p AnimeVideoV3 grid and feather locations");
+    var strips = new VideoTileBuffer();
+    strips.StartFrame();
+    strips.RecordTile(18);
+    strips.RecordTile(20);
+    Check(strips.FrameStats().Contains("推理 2 次") && strips.FrameStats().Contains("38 ms"),
+          "Time only completed work, without synthetic benchmarks");
+    strips.StartFrame();
+    Check(strips.FrameStats().Contains("推理 0 次") && strips.FrameStats().Contains(" 0 ms"),
+          "A reused frame does not inherit previous inference timings");
+    var strip1 = strips.Feather(true,900);
+    var strip2 = strips.Feather(false,120);
+    Check(strip1 != strip2 && strips.Feather(true,400)==strip1 && strips.Feather(false,120)==strip2 &&
+          strips.Feather(false,480).Length>=480,"Independent top/left strips reuse storage and grow on demand");
+    strips.Trim();
+    Check(strip1 != strips.Feather(true,900),"Trim drops strip storage");
+    Check(JobMetrics.HeartbeatGap(1984934,215385,false)?.Contains("设备休眠约") == true &&
+          JobMetrics.HeartbeatGap(747545,747545,false)?.Contains("不足 5 秒") == true &&
+          JobMetrics.HeartbeatGap(1984934,215385,true)==null &&
+          JobMetrics.HeartbeatGap(15000,14999,false)==null &&
+          JobMetrics.HeartbeatGap(15000,16000,false)==null,"Separate device sleep, long callbacks and manual pause");
+    Console.WriteLine("PASS measured CPU teams, tiled anime, scratch buffers, session sleep diagnostics");
 }
 
 Check(AudioPolicy.EndsInsidePacket(975238,998458,1000000)
@@ -201,6 +260,14 @@ Check(CompactNotification.Format("视频补帧", "补帧", 4, 122, 2, false, fal
           !stamp.CanReuse(stamp with { W = 1919 }) && !stamp.CanReuse(stamp with { H = 869 }) &&
           !stamp.CanReuse(stamp with { PaddedH = 928 }) && !stamp.CanReuse(stamp with { PaddedW = 1952 }) &&
           !default(RifeInputStamp).CanReuse(default), "Pair, resize, retry and scratch invalidation");
+    var handoff = new object();
+    var ab = stamp with { Pair = new RifeInputPair(new object(), handoff) };
+    var bc = stamp with { Pair = new RifeInputPair(handoff, new object()) };
+    Check(ab.CanAdvance(bc) && !ab.CanReuse(bc) && !bc.CanAdvance(ab) &&
+          !ab.CanAdvance(bc with { W = 12 }) && !ab.CanAdvance(bc with { H = 12 }) &&
+          !ab.CanAdvance(bc with { PaddedW = 12 }) && !ab.CanAdvance(bc with { PaddedH = 12 }) &&
+          !ab.CanAdvance(stamp) && !stamp.CanAdvance(stamp) && !default(RifeInputStamp).CanAdvance(bc),
+          "Only the same decoded frame and same inference shape can advance");
     var lastStamp = default(RifeInputStamp);
     int inputConversions = 0, phases = 0;
     for (int frame = 0; frame < 1151; frame++)
@@ -346,6 +413,27 @@ Check(ExitReason.Label(13, "MemoryLimiter:AnonSwap").Contains("MemoryLimiter") &
       ExitReason.Label(3, "") == "REASON_LOW_MEMORY" &&
       ExitReason.Label(5, "") == "REASON_CRASH_NATIVE", "Exit history");
 string Service(string file) => File.ReadAllText(Path.Combine(app, "Services", file + ".cs"));
+Check(Service("UpscaleService").Contains("reference.AsSpan().SequenceEqual(test)") &&
+      Service("UpscaleService").Contains(" : -threads") &&
+      Service("UpscaleService").Contains("video && Math.Abs(scale - 2.0) < 1e-6 && DeviceCapabilities.Tier.RamMB >= 6000 ? 321 : GpuQualify.ProbeSide") &&
+      Service("UpscaleService").Contains("GpuQualify.PreferGpu(cpuMs1, cpuMs2, gpuMs1, gpuMs2, GpuSpeedupThreshold)") &&
+      Service("MediaFrameIO").Contains("SetInteger(\"i-frame-interval\", 2)") &&
+      Service("UpscaleService").Contains("BackendCacheHeader = \"ALHUPX4\"") &&
+      Service("UpscaleService").Contains("RetryFailedGpuProbe(cached, DateTime.UtcNow, manualGpu)") &&
+      Service("UpscaleService").Contains("age >= TimeSpan.FromHours(24)") &&
+      Service("UpscaleService").Contains("_cpuThreadCache") &&
+      Service("UpscaleService").Contains("> 1500") &&
+      Service("RifeService").Contains("GpuQualify.PreferGpu(cpuMsA, cpuMsB, gpuMs, gpuMsB, RifeBackendCache.GpuSpeedupThreshold)") &&
+      Service("RifeBackendCache").Contains("Header = \"ALHRIF2\"") &&
+      Service("NcnnNet").Contains("num != _tileInput") &&
+      Service("NcnnNet").Contains("ncnn_mat_destroy(_tileInput)"),"Compare probe outputs, use realistic video probes and isolate CPU net storage");
+Check(GpuQualify.PreferGpu(150, 146, 100, 104, 1.2) &&
+      !GpuQualify.PreferGpu(150, 90, 100, 130, 1.2) &&
+      !GpuQualify.PreferGpu(100, 100, 90, 90, 1.2) &&
+      !GpuQualify.PreferGpu(0, 0, 0, 0, 1.2) &&
+      !GpuQualify.PreferGpu(150, 146, 100, 104, double.NaN) &&
+      !GpuQualify.PreferGpu(150, 146, 100, 104, 0.9),
+      "GPU backend probe requires two consistent faster rounds and valid threshold");
 {
     const long mb = 1L << 20;
     const long peak = 960*mb;
@@ -369,6 +457,9 @@ string Service(string file) => File.ReadAllText(Path.Combine(app, "Services", fi
           InferenceMemoryPolicy.DrainEncoder(null,false,4320L*4320,false),"React to pressure during a run");
     Check(InferenceMemoryPolicy.CpuPoolCap(3971*mb,peak,true)==528 &&
           InferenceMemoryPolicy.CpuPoolCap(2200*mb,peak,true)==384 &&
+          InferenceMemoryPolicy.CpuPoolCap(3210*mb,530*mb,true)==528 &&
+          InferenceMemoryPolicy.CpuPoolCap(2766*mb,530*mb,true)==528 &&
+          InferenceMemoryPolicy.CpuPoolCap(2400*mb,530*mb,true)==384 &&
           InferenceMemoryPolicy.CpuPoolCap(3971*mb,2000*mb,true)==416 &&
           InferenceMemoryPolicy.CpuPoolCap(null,peak,true)<528 &&
           InferenceMemoryPolicy.BalancedExtent(1440,528,32)==524 &&
@@ -431,16 +522,148 @@ string Service(string file) => File.ReadAllText(Path.Combine(app, "Services", fi
           "One-frame lookahead, software repeat, preblend restore and bounded CPU pool");
     Console.WriteLine("PASS 49140 tile layouts, CPU memory guards, exact lookahead, padded borders, byte cap and trim");
 }
+{
+    foreach (int i in new[] { int.MinValue, -3, -1, 0, 1, 2, 99, int.MaxValue })
+    {
+        Check(InterpolationPolicy.Engine(i) == (i == 1 ? 1 : 0) &&
+              InterpolationPolicy.Engine(i, false) == 0, "Only opt in to an available ALH engine");
+        Check(InterpolationPolicy.JobEngine(i) == (i is -1 or 1 ? i : 0), "Only legacy -1 may inherit");
+    }
+    var a = Enumerable.Repeat((byte)16, 1024).ToArray();
+    var b = Enumerable.Repeat((byte)236, 1024).ToArray();
+    var y = new byte[1024];
+    foreach (float phase in new[] { 0.125f, 0.25f, 1 / 3f, 0.5f, 0.75f, 0.9f })
+    {
+        Array.Fill(y, (byte)Math.Round(16 + 220 * phase));
+        Check(InterpolationPolicy.ValidLuma(y, a, b, phase), "Keep legitimate flat fade at actual VFR phase");
+        Check(!InterpolationPolicy.ValidLuma(y, a, b, phase / 2), "Reject flat output at an implausible brightness");
+    }
+    Check(InterpolationPolicy.ValidLuma(a, a, a, 0.5f), "Uniform luma can carry changing chroma");
+    Array.Fill(y, (byte)0);
+    Check(!InterpolationPolicy.ValidLuma(y, a, b, 0.5f), "Reject damaged all-black intermediate");
+    y[3] = 20;
+    Check(InterpolationPolicy.ValidLuma(y, a, b, 0.5f), "Do not skip fine detail between old stride-7 samples");
+    b[3] = 20;
+    Array.Fill(y, (byte)126);
+    Check(!InterpolationPolicy.ValidLuma(y, a, b, 0.5f), "Do not confuse a corrupted frame with a flat fade");
+    Check(Service("VideoJobModels").Contains("InterpEngine { get; set; } = InterpolationPolicy.Rife;") &&
+          Service("VideoJobModels").Contains("InterpolationPolicy.JobEngine(InterpEngine)") &&
+          Service("AppSettings").Contains("Get(KeyInterpEngine, InterpolationPolicy.Rife)"),
+          "Missing engine preferences and new job specs default to RIFE");
+}
+// Simulate contour erasure, unmodified inputs, stride padding and motion.
+foreach (int scale in new[] {2, 3, 4})
+{
+    const int w=15,h=11;
+    int srcStride=w*4+12, dstStride=w*scale*4+16;
+    var src = Enumerable.Repeat((byte)180, h*srcStride).ToArray();
+    var dst = Enumerable.Repeat((byte)180, h*scale*dstStride).ToArray();
+    var clean = dst.ToArray();
+    AnimeReconstruction.Apply(src,srcStride,w,h,dst,dstStride,scale,default);
+    Check(dst.SequenceEqual(clean), "Do not sharpen static flat backgrounds");
+    for (int y=0; y<h; ++y)
+    {
+        src[y*srcStride+4] = 182;
+        for (int c=0;c<3;++c) src[y*srcStride+7*4+c] = 105;
+    }
+    var original = src.ToArray();
+    AnimeReconstruction.Apply(src,srcStride,w,h,dst,dstStride,scale,default);
+    Check(original.SequenceEqual(src), "Never write into a borrowed decoder frame");
+    for (int y=0; y<h*scale; ++y)
+    {
+        var pos = y*dstStride+(7*scale+scale/2)*4;
+        Check(dst[pos] >= 158 && dst[pos] < 168 && dst[pos]==dst[pos+1] &&
+              dst[pos]==dst[pos+2] && dst[pos+3]==180, "Recover missing strokes with bounded neutral correction");
+        Check(dst.AsSpan(y*dstStride,scale*5*4).IndexOfAnyExcept((byte)180) < 0 &&
+              dst.AsSpan((y+1)*dstStride-16,16).IndexOfAnyExcept((byte)180) < 0,
+              "Ignore small fluctuations and leave row padding alone");
+    }
+    var repeat = clean.ToArray();
+    AnimeReconstruction.Apply(src,srcStride,w,h,repeat,dstStride,scale,default);
+    Check(repeat.SequenceEqual(dst), "Animation correction must not depend on prior frames");
+    bool cancelled=false;
+    try { AnimeReconstruction.Apply(src,srcStride,w,h,repeat,dstStride,scale,new CancellationToken(true)); }
+    catch (OperationCanceledException) { cancelled=true; }
+    Check(cancelled && repeat.SequenceEqual(dst), "Cancel before writing the first line");
+}
+Console.WriteLine("PASS anime reconstruction, bounded luma, deterministic 2x/3x/4x, stride and cancellation");
+{
+    // Same brightness, different tint. Correct the cast without painting
+    // over the model's within-pixel detail, the alpha channel or padding.
+    foreach (int scale in new[] {2, 3, 4})
+    {
+        var src = new byte[] {148, 124, 128, 255};
+        int stride = scale * 4 + 1;
+        var dst = Enumerable.Repeat((byte)128, scale * stride).ToArray();
+        dst[0] += 3; dst[4] -= 3;
+        AnimeReconstruction.Apply(src, 4, 1, 1, dst, stride, scale, default);
+        Check(dst[0]-dst[4] == 6 && dst[4] > 125 && dst[1] < 128 && dst[2] == 128 &&
+              dst[3] == 128 && dst[stride-1] == 128, "Bounded chroma recovery preserves details, alpha and padding");
+    }
+    const int size = 19, planeSize = size * size;
+    float[] Ramp(int[] row, bool vertical = false)
+    {
+        var rgb = Enumerable.Repeat(-3f, 3*planeSize + 8).ToArray();
+        for (int c = 0; c < 3; c++)
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+            rgb[c*planeSize + y*size + x] = (row[Math.Clamp((vertical ? y : x) - 6, 0, row.Length - 1)] + 5*c) / 255f;
+        return rgb;
+    }
+    foreach (int[] profile in new[]{ new[]{65}, new[]{25,25,230,230}, new[]{23,23,184,23,23},
+                                     new[]{20,21,24,25,28,30,31} })
+    {
+        float[] rgb = Ramp(profile), copy = rgb.ToArray();
+        AnimeReconstruction.PrepareEdges(rgb, size, size, default);
+        Check(rgb.SequenceEqual(copy), "Do not sharpen hard edges, impulse noise, gradients or flat areas");
+    }
+    int[] ramp = {20,22,42,114,204,226,228};
+    float[] before = Ramp(ramp), horizontal = Ramp(ramp), vertical = Ramp(ramp, true);
+    AnimeReconstruction.PrepareEdges(horizontal, size, size, default);
+    AnimeReconstruction.PrepareEdges(vertical, size, size, default);
+    int start = 9*size + 8;
+    Check(horizontal[start] < before[start] && horizontal[start+2] > before[start+2],
+          "Tighten both shoulders of a soft outline");
+    for (int y = 0; y < size; y++)
+    for (int x = 0; x < size; x++)
+    {
+        int p = y * size + x;
+        float d = horizontal[p] - before[p];
+        Check(Math.Abs(d) <= 14.001f/255 && Math.Abs(horizontal[p] - vertical[x*size+y]) < .00001f &&
+              Math.Abs(horizontal[p+planeSize] - before[p+planeSize] - d) < .00001f &&
+              Math.Abs(horizontal[p+2*planeSize] - before[p+2*planeSize] - d) < .00001f,
+              "Orientation symmetry, neutral correction and bounded gain");
+    }
+    Check(horizontal.AsSpan(planeSize*3).IndexOfAnyExcept(-3f) < 0, "Do not touch unused tile storage");
+    var tile = Ramp(ramp);
+    var canceled = false;
+    try { AnimeReconstruction.PrepareEdges(tile, size, size, new CancellationToken(true)); }
+    catch (OperationCanceledException) { canceled = true; }
+    Check(canceled && tile.SequenceEqual(before), "Edge correction respects cancellation before writing");
+    var tiny = new float[3];
+    AnimeReconstruction.PrepareEdges(tiny, 1, 1, default);
+    bool invalid = false;
+    try { AnimeReconstruction.PrepareEdges(tiny, 1, 2, default); }
+    catch (ArgumentException) { invalid = true; }
+    Check(invalid, "Validate planar buffer length on tiny tiles");
+    var upscaleSource = Service("UpscaleService");
+    Check(upscaleSource.Contains("correctAnime = !flag && imageTarget == null") &&
+          upscaleSource.Contains("correctAnime && runner.Model.Key == \"artcnn-c4f32-ds\"") &&
+          upscaleSource.Contains("AnimeReconstruction.PrepareEdges(array.AsSpan(0, num)") &&
+          upscaleSource.Contains("correctAnime && runner.Model.Key == \"animevideov3\""),
+          "ArtCNN DS and AnimeVideoV3 have separate corrections, skip alpha and pre-restored inputs");
+}
+Console.WriteLine("PASS anime chroma and ArtCNN DS directional edge recovery");
 // Freeze the same ABI and decision ownership across all packaged targets.
 foreach (var (abi, expectedHash) in new[] {
-    ("arm64-v8a", "3125115D778C8EA057083B914E9BFF137B24B3DFC2495F7B91740C59C047054C"),
-    ("armeabi-v7a", "B3BEEF7BB5D2D0AB1D38EE3636647F14E414A162797247EFDFEE149B842E69F0"),
-    ("x86_64", "FD324A02E0D6C7A950D15BE4B03FD93FB2035F4E511403A70A2EA55D82CE28DA")
+    ("arm64-v8a", "019BE373D65FF50125ADD0FE6FE8533B46F0A5D3C400F2C36F2CEE07C9C5267F"),
+    ("armeabi-v7a", "2184BB14976A26A321ADA7E44386E1183DCD7952F13E72D17F2FD61C5C16F913"),
+    ("x86_64", "D68EE1C6C98B7214BC708610F85A869177907D4B3194496956321E8F523063B4")
 })
 {
     var lib = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhift.so"));
     Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5.1 library " + abi);
-    Check(lib.AsSpan().IndexOf("alhift-5.1+gcca8b3c2+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
+    Check(lib.AsSpan().IndexOf("alhift-5.1+gc826cc87+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
 }
 string flow = Service("AlhFlowService");
 Check(flow.Contains("AlhV2FlagDedupOff = 1 << 1") &&
@@ -472,9 +695,17 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
         Check(!hardware.SoftwareHevc && !hardware.NeedsApproval, "Prefer working system encoder");
     }
     Check(VideoUpscalePolicy.FitsSoftwareHevc(7680,4320,60) && VideoUpscalePolicy.FitsSoftwareHevc(386,226,24)
+          && VideoUpscalePolicy.FitsSoftwareHevc(3840,2160,120) && VideoUpscalePolicy.FitsSoftwareHevc(3840,2160,180)
           && !VideoUpscalePolicy.FitsSoftwareHevc(721,720,30) && !VideoUpscalePolicy.FitsSoftwareHevc(8192,8192,24)
           && !VideoUpscalePolicy.FitsSoftwareHevc(8192,4320,180), "HEVC even dimensions, levels and sample rate");
-    Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && upscale && SoftwareHevc.Available") &&
+    string home = File.ReadAllText(Path.Combine("flutter_ui","android","FlutterHome.java"));
+    string debug = Service("AppDebug");
+    Check(home.Contains("getPackageInfo(getPackageName(), 0).versionName") &&
+          home.Contains("\"ALHPro-日志-\" + appVersion()") &&
+          debug.Contains("===== ALH Pro {version} 日志 ====="),
+          "Shared and exported logs identify the app version in name and content");
+    Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && SoftwareHevc.Available") &&
+          Service("MediaFrameIO").Contains("_software.Write(array, tailPlan[t]") &&
           Service("MediaFrameIO").Contains("StartMuxer(format, rotationDegrees, audioSource, ct)") &&
           Service("MediaFrameIO").Contains("_software.Write(toYuv(), _timebase.PeekNextPtsUs()") &&
           Service("MediaFrameIO").Contains("_software?.Dispose()"), "HEVC fallback must reuse timebase, audio, orientation and cleanup");
@@ -576,6 +807,14 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
             }
     }
     var buffer = new VideoTileBuffer();
+    var plain = new float[] { 0,0,0,0, 0.5f,0.5f,0.5f,0.5f, 1,1,1,1, float.NaN };
+    Check(buffer.TrySolid(plain,4,16,out var expanded) && expanded[15]==0 && expanded[16]==.5f &&
+          expanded[47]==1 && buffer.TrySolid(new float[12],4,64,out _), "Solid planes and black tiles");
+    plain[11]=.99999f;
+    Check(!buffer.TrySolid(plain,4,16,out _) && !buffer.TrySolid(new float[]{float.NaN,0,0},1,4,out _),
+          "Small differences and invalid planes must not bypass inference");
+    Check(Service("UpscaleService").Split("preferNative4x: plan?.ApplyPreScale == true").Length == 3,
+          "Clean auto-repair jobs select direct 2x, repair keeps 4x");
     float[] full = buffer.Acquire(1024);
     full[0] = 0.4f;
     full[1023] = float.NaN;
@@ -590,7 +829,7 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
           Service("MediaFrameIO").Contains("ReleaseEncoder();") &&
           Service("MediaFrameIO").Contains("_skipFirst = skipFirst;") &&
           Service("MediaFrameIO").Contains("Math.Max(_fps, (int)Math.Round(_timebase.TimelineFps))"), "Ordered YUV reuse, independent PTS and codec retries");
-    var terms = File.ReadAllText(Path.Combine(app, "Views/DisclaimerPage.cs"));
+    var terms = Service("Agreement");
     var settings = File.ReadAllText(Path.Combine(app, "Views/SettingsPage.cs"));
     var consent = Service("AppSettings");
     Check(consent.Contains("DisclaimerRev = 6") && consent.Contains("text != DisclaimerStamp()") &&
@@ -601,13 +840,13 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
           !terms.Contains("一切后果") && !terms.Contains("完整公开修改后的源代码"),
           "Consent revision, non-waivable rights, local processing, sharing scope and GPL notices");
     Check(terms.Contains("导出不代表获得素材授权") && !terms.Contains("商用都可以") &&
-          settings.Contains("DisclaimerPage.AgreementText") && !settings.Contains("继续分享") && settings.Contains("AppDebug.ExportLog(destination)") &&
+          settings.Contains("Agreement.AgreementText") && !settings.Contains("继续分享") && settings.Contains("AppDebug.ExportLog(destination)") &&
           !video.Contains("DisclaimerPage.ExportMessage") && !photo.Contains("DisclaimerPage.ExportMessage"),
           "Consistent agreement, export and log privacy notices");
     Console.WriteLine("PASS 5000 adaptive video geometries, 2160-square @60, memory, AVC, approval and disclosure");
 }
 string rife = Service("RifeService"), pipeline = Service("VideoService"), native = Service("NcnnNet");
-Check(pipeline.Contains("slots > 2 ? new RifeInputPair() : null") &&
+Check(pipeline.Contains("new RifeInputPair(a.RifeIdentity, b.RifeIdentity") && rife.Contains("_prepared.CanAdvance(stamp)") && rife.Contains("(_padA, _padB) = (_padB, _padA)") &&
       pipeline.Contains("span.Phase(i), token, rifePair") && rife.Contains("RifePolicy.ProbeKey(RifeThreads(), BenchmarkSide(spec))") &&
       rife.Contains("return _output = RunPair(net, _padA!, _padB!") &&
       pipeline.Contains("wallMs - (Android.OS.SystemClock.UptimeMillis() - awakeStart)"), "RIFE video integration and suspend accounting");
@@ -656,7 +895,10 @@ var endpoint = File.ReadAllText(Path.Combine(app, "Platforms", "Android", "Flutt
     using var src = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(old));
     using var dest = new MemoryStream();
     LogPrivacy.Export(src, dest);
-    Check(dest.CanWrite && System.Text.Encoding.UTF8.GetString(dest.ToArray()) == expected,
+    string formatted = expected.Replace("] · 明细 ", "] [诊断] ").Replace(" · ", "  ");
+    Check(LogPrivacy.FormatExport("[12:00:00.100] ⚠ 警告 GPU 交出来的画面是坏的") ==
+          "[12:00:00.100] [警告] GPU 输出数值异常", "Professional log format also applies to historical probes");
+    Check(dest.CanWrite && System.Text.Encoding.UTF8.GetString(dest.ToArray()) == formatted,
         "streamed log export must omit legacy private data, continuation, oversized and truncated records");
     Check(LogPrivacy.FilterText(usable[0] + "\n" + privateValues[0]) == usable[0], "detail filtering");
     string diagnostic = Service("AppDebug");
@@ -691,11 +933,43 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
           upscaler.Contains("TileInputCap = 192") && upscaler.Contains("runner.Model.LargeWorkspace") &&
           endpoint.Split("UpscaleService.MaxPhotoModelIndex").Length == 4 &&
           Service("AppSettings").Contains("UpscaleService.MaxPhotoModelIndex") &&
-          Service("VideoJobModels").Contains("Math.Clamp(UpscaleModel, -1, 1)"),
+          Service("VideoJobModels").Contains("VideoUpscalePolicy.Model(UpscaleModel)"),
           "Append Plus after existing IDs and keep video choices isolated");
     Check(!upscaler.Contains("sourceMix", StringComparison.OrdinalIgnoreCase) &&
           !Service("VideoService").Contains("SourceMix"), "No overlay of the source after model inference");
     Console.WriteLine("PASS photo x4plus assets and settings, video model isolation and pure output");
+    var detail = File.ReadAllLines(Path.Combine(upx, "lsdir_compact_r3_x4.ncnn.param"));
+    var detail2 = File.ReadAllLines(Path.Combine(upx, "lsdir_compact_r3_video_x2.ncnn.param"));
+    Check(detail2[1].Trim() == "43 44" && detail2.Length == detail.Length + 2 &&
+          detail2.Skip(2).Take(detail.Length - 2).SequenceEqual(detail.Skip(2).Select(l => l.Replace("/Add_output_0 output ", "/Add_output_0 video_x4 "))) &&
+          detail2[^2].Contains("video_x4 reduced 0=3 1=0.5 2=0.5") && detail2[^1].Contains("reduced output 0=0.0 1=1.0") &&
+          upscaler.Contains("lsdir_compact_r3_video_x2.ncnn.param") &&
+          Service("AppSettings").Contains("Get(KeyVideoModel, 0)") &&
+          endpoint.Contains("VideoUpscalePolicy.MaxVideoModel"), "Video Detail runs the full network then reduces inside ncnn");
+    foreach (int id in new[] { -5, -1, 0, 1, 2, 3, 4, 5, int.MaxValue })
+        Check(VideoUpscalePolicy.Model(id) == (id is 1 or 2 ? id : (id is 3 or 4 ? 3 : 0)),
+              "Reject unknown video model IDs and migrate legacy ArtCNN IDs");
+    Check(VideoUpscalePolicy.ModelIndex(3) == 5 && VideoUpscalePolicy.ModelIndex(4) == 5 &&
+          VideoUpscalePolicy.ModelIndex(5) == 0 && VideoUpscalePolicy.ModelIndex(2) == 2 &&
+          upscaler.Contains("video ? VideoModel(") &&
+          upscaler.Contains("Label = \"动漫轻量 ArtCNN C4F32_DS\"") &&
+          !File.Exists(Path.Combine(upx, "artcnn_c4f32_x2.ncnn.param")) &&
+          !File.Exists(Path.Combine(upx, "artcnn_c4f32_x4.ncnn.param")),
+          "Video 3 is ArtCNN light. Photo 3 and 4 stay isolated and old ArtCNN light is removed");
+    foreach (int scale in new[] {2, 4}) {
+        string path = Path.Combine(upx, $"artcnn_c4f32_ds_x{scale}.ncnn");
+        var graph = File.ReadAllLines(path + ".param");
+        Check(graph.Count(line => line.StartsWith("PixelShuffle ")) == scale / 2 &&
+              graph.Length == int.Parse(graph[1].Split(' ')[0]) + 2 &&
+              graph[^1].Contains("combined output") && new FileInfo(path + ".bin").Length > 180000,
+              "ArtCNN DS graph, output, weights and number of doublings");
+    }
+    Check(VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 2) == 36000000 &&
+          VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 3) == 45000000 &&
+          VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 1) == 0 &&
+          VideoExportQuality.UpscaleFloor(int.MaxValue, 1024, 4096, 24, 2) == 6000000 &&
+          VideoExportQuality.UpscaleFloor(0, 100, 400, 30, 3) == 0 &&
+          pipeline.Contains("VideoExportQuality.UpscaleFloor(sourceBits, px, item3"), "Bound source-aware high-quality video bitrate");
     var full = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3.ncnn.param"));
     var scaled = File.ReadAllLines(Path.Combine(upx, "realesr_general_x4v3_video_x2.ncnn.param"));
     Check(scaled[0] == full[0] && scaled[1].Trim() == "75 76" &&
@@ -743,6 +1017,16 @@ var typeFlags = XDocument.Load(Path.Combine(app, "Platforms/Android/Resources/va
 Check(typeFlags.Descendants("integer").Single(e => (string)e.Attribute("name") == "job_fg_types").Value == "0x40002000",
     "Manifest must declare both specialUse and mediaProcessing");
 var foreground = File.ReadAllText(Path.Combine(app, "JobForegroundService.cs"));
+{
+    var resultReceiver = File.ReadAllText(Path.Combine(app, "StopJobReceiver.cs"));
+    var hostTargets = File.ReadAllText(Path.Combine(app, "..", "flutter_ui", "host.targets"));
+    Check(foreground.Contains("SetContentIntent(OpenApp(ctx))") &&
+          foreground.Contains("com.alhhh.alhpro.FlutterHome") &&
+          foreground.Contains("ActivityFlags.ClearTop | ActivityFlags.SingleTop") &&
+          resultReceiver.Contains("SetContentIntent(JobForegroundService.OpenApp(ctx))") &&
+          !resultReceiver.Contains("MainActivity") && hostTargets.Contains("Remove=\"MainActivity.cs;App.cs;AppShell.cs;"),
+          "Both notification paths open the Flutter launcher and the classic UI is excluded");
+}
 Check(foreground.Contains("IsAndroidVersionAtLeast(35)") && foreground.Contains("(ForegroundService)0x2000") &&
     foreground.Contains("JobHost.StopOnTimeout(session)") && Service("JobHost").Contains("_session == _timedOutSession"),
     "Media processing timeout guard");
@@ -849,7 +1133,7 @@ var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
         int n=Enumerable.Range(0,2400).Count(i=>cursor.ShouldKeep(i,i==0,i==2399));
         Check(Math.Abs(n-100*rate)<=1,$"Manual fractional content rate {rate} delivered {n}");
     }
-    Check(File.ReadAllText(Path.Combine(app,"Views","DisclaimerPage.cs")).Contains("767832870") && endpoint.Contains("qqGroup = Views.DisclaimerPage.OfficialGroup"),"Use the free edition group");
+    Check(Service("Agreement").Contains("767832870") && endpoint.Contains("qqGroup = Agreement.OfficialGroup"),"Use the free edition group");
     Console.WriteLine("PASS 24 fps cadence phase, fixed and manual rates, 4x4 fill, VFR pauses, track end and community");
 }
 var modes = Enumerable.Range(0,3).Select(i => cfg with { SmartMode=i })
@@ -892,6 +1176,44 @@ Check(nv12.SequenceEqual(new byte[]{0,1,2,3,4,5,6,7,8,10,9,11}), "NV12 layout");
 PlaneLayout.ForEncoder(i420,nv12,8,false);
 Check(i420.SequenceEqual(nv12), "I420 passthrough");
 Console.WriteLine("PASS exact I420, stride, bounds and NV12");
+{
+    int[] allFormats = { PlaneLayout.Flexible, 21, 19, 21, 0x7f000789 };
+    Check(PlaneLayout.EncoderFormats(allFormats).SequenceEqual(new[] { 21, 19, PlaneLayout.Flexible }) &&
+          PlaneLayout.EncoderFormats(new[] { PlaneLayout.Flexible }).Single() == PlaneLayout.Flexible &&
+          PlaneLayout.EncoderFormats(new[] { 54, 0x7f000789 }).Length == 0, "Flexible YUV is not a packed NV12 buffer");
+    foreach (int fmt in new[] { 19, 21 })
+    foreach (int pad in new[] { 0, 2, 16 })
+    foreach (int crop in new[] { 0, 2, 4 })
+    {
+        const int ww = 12, hh = 8, area = ww*hh;
+        int stride = ww + pad + crop, rows = hh + pad + crop;
+        int uvStart = rows * stride, step = fmt == 21 ? 2 : 1;
+        int u = uvStart + crop/2 * (stride/2*step) + crop/2*step;
+        int v = u + (fmt == 21 ? 1 : uvStart/4);
+        var memory = Enumerable.Repeat((byte)255, uvStart*3/2).ToArray();
+        var samples = Enumerable.Range(0, area*3/2).Select(j=>(byte)j).ToArray();
+        var packed = new byte[samples.Length];
+        PlaneLayout.WritePlane(samples, ww, hh, memory.AsSpan(crop*stride+crop), stride, 1);
+        PlaneLayout.WritePlane(samples.AsSpan(area), ww/2, hh/2, memory.AsSpan(u), stride/2*step, step);
+        PlaneLayout.WritePlane(samples.AsSpan(area+area/4), ww/2, hh/2, memory.AsSpan(v), stride/2*step, step);
+        Check(memory.Count(j=>j!=255)==samples.Length && memory[u]==area && memory[v]==area+area/4,
+            "Plane writes respect crop, padding and the other chroma channel");
+        PlaneLayout.FromDecoder(memory, fmt, stride, rows, crop, crop, ww, hh, packed);
+        Check(samples.SequenceEqual(packed), $"Colour {fmt}: stride {stride}, crop {crop}");
+    }
+    foreach (var bad in new[] { (19,4,2,1), (21,4,2,1), (54,4,2,0), (PlaneLayout.Flexible,4,2,0), (19,6,2,0), (19,4,6,0) })
+    {
+        try { PlaneLayout.FromDecoder(i420,bad.Item1,bad.Item2,bad.Item3,bad.Item4,0,4,2,nv12); throw new Exception("Invalid decoder plane accepted"); }
+        catch (InvalidOperationException) { }
+    }
+    try { PlaneLayout.WritePlane(i420,4,2,new byte[14],8,2); throw new Exception("Short input plane accepted"); }
+    catch (InvalidOperationException) { }
+    Check(Service("MediaFrameIO").Contains("QueuePixels(num4, firstBytes") &&
+          Service("MediaFrameIO").Contains("QueuePixels(num, array, -1, tailPlan[t])") &&
+          Service("MediaFrameIO").Contains("PlaneLayout.FromDecoder("), "First, normal and tail frames support variable layouts");
+    Console.WriteLine("PASS linear I420/NV12 decode, padded and flexible image encode, crop and truncation");
+}
+
 
 foreach (var parallel in new[]{true,false})
 foreach (var fault in new[]{"none","decode","transform","encode","cancel"})
@@ -1034,6 +1356,18 @@ Check(JobMetrics.DescribeWait("处理", false, true, 3) == "处理" &&
 JobMetrics.Reset("test");
 JobMetrics.Infer("CPU", 32, 32, ()=>1);
 Check(JobMetrics.Snapshot(true).Contains("inferred=1"), "inference count");
+JobMetrics.Reset("测试");
+JobMetrics.Infer("RIFE CPU", 2, 2, () => 1);
+try { JobMetrics.Infer<int>("超分 Vulkan", 4, 4, () => throw new InvalidOperationException("test")); }
+catch (InvalidOperationException) { }
+Check(JobMetrics.InferenceSummary().Contains("CPU 1 次，GPU 1 次，异常 1 次") &&
+      LogPrivacy.IsSafe(JobMetrics.InferenceSummary()), "Failed calls and successful probes count without private data");
+JobMetrics.Reset("测试");
+var sampledFrame = JobMetrics.FrameSample("超分", 11, 124, false, 9);
+Check(sampledFrame.Contains("第 11 帧") && sampledFrame.Contains("省略 9 条逐帧日志") &&
+      LogPrivacy.IsSafe(sampledFrame) && !JobMetrics.FrameSample("超分", 1, 38, true, 0).Contains("省略"),
+      "Log sampling reports omitted records rather than dropped frames");
+Check(JobMetrics.InferenceSummary().Contains("CPU 0 次，GPU 0 次，异常 0 次"), "No cross-batch timings");
 Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit matching, frozen flow budget");
 {
     long hd = 1920L * 1080;

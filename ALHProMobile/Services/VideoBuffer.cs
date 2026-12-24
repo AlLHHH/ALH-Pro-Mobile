@@ -58,6 +58,10 @@ internal sealed class VideoPool : IDisposable
 internal sealed class VideoBuffer : IDisposable
 {
     private int references = 1;
+    // This identity follows the immutable decoded picture, never its pooled storage.
+    // Only the render stage accesses it, and the ncnn cache never owns the picture.
+    private object? rifeIdentity;
+    internal object RifeIdentity => rifeIdentity ??= new object();
     private readonly VideoPool? pool;
     internal readonly SKBitmap? Bitmap;
     internal readonly byte[]? Planes;

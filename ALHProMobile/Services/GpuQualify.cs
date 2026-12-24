@@ -28,6 +28,15 @@ public static class GpuQualify
 		return array;
 	}
 
+	internal static bool PreferGpu(double cpuFirst, double cpuSecond, double gpuFirst, double gpuSecond, double threshold)
+	{
+		if (!double.IsFinite(threshold) || threshold < 1.0) return false;
+		if (!double.IsFinite(cpuFirst + cpuSecond + gpuFirst + gpuSecond)) return false;
+		if (cpuFirst <= 0.0 || cpuSecond <= 0.0 || gpuFirst <= 0.0 || gpuSecond <= 0.0) return false;
+		if (gpuFirst >= cpuFirst || gpuSecond >= cpuSecond) return false;
+		return (cpuFirst + cpuSecond) / (gpuFirst + gpuSecond) >= threshold;
+	}
+
 	public static bool Compare(float[]? a, float[]? b, bool halfPrecision, out string detail)
 	{
 		if (a == null || b == null)

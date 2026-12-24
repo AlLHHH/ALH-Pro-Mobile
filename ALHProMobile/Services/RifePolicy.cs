@@ -9,12 +9,24 @@ internal enum RifeBackend { Half, Full, Cpu }
 // No image references are retained by the scratch-buffer cache.
 internal sealed class RifeInputPair
 {
+    internal readonly object? Left, Right;
     internal bool? Identical;
+
+    internal RifeInputPair(object? left = null, object? right = null, bool? identical = null)
+    {
+        Left = left;
+        Right = right;
+        Identical = identical;
+    }
 }
 
 internal readonly record struct RifeInputStamp(RifeInputPair? Pair, int W, int H, int PaddedW, int PaddedH)
 {
     internal bool CanReuse(RifeInputStamp requested) => Pair != null && this == requested;
+
+    internal bool CanAdvance(RifeInputStamp next) =>
+        Pair?.Right != null && ReferenceEquals(Pair.Right, next.Pair?.Left) &&
+        W == next.W && H == next.H && PaddedW == next.PaddedW && PaddedH == next.PaddedH;
 }
 
 internal static class RifePolicy

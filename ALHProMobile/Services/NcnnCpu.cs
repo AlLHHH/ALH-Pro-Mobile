@@ -58,7 +58,7 @@ internal static class NcnnCpu
 			try
 			{
 				_big = NcnnNative.ncnn_get_physical_big_cpu_count();
-				AppDebug.LogD("[ncnn] " + $"核数 总{NcnnNative.ncnn_get_cpu_count()} 大核{NcnnNative.ncnn_get_big_cpu_count()}" + $"(物理{_big}) · 亲和交给系统(绑核已删,见 NcnnCpu 说明)");
+				AppDebug.LogD("[ncnn] " + $"核数 总{NcnnNative.ncnn_get_cpu_count()} 大核{NcnnNative.ncnn_get_big_cpu_count()}" + $"(物理{_big}) · 线程调度由系统管理");
 			}
 			catch (Exception ex)
 			{

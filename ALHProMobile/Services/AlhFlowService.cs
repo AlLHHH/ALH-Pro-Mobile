@@ -222,7 +222,7 @@ public static class AlhFlowService
 		{
 			if (Interlocked.Exchange(ref _beginRunWarned, 1) == 0)
 			{
-				AppDebug.Log($"⚠ ALH Frame 初始化失败(档位 {TierName(num)}): {ex.GetType().Name}: {FirstLine(ex.Message)},本趟按源帧/RIFE 兜底");
+				AppDebug.Log($"⚠ ALH Frame 初始化失败(档位 {TierName(num)}): {ex.GetType().Name}: {FirstLine(ex.Message)},回退至原帧或 RIFE");
 			}
 		}
 	}
@@ -298,13 +298,13 @@ public static class AlhFlowService
 		{
 			throw new InvalidOperationException("光流补帧被重入:同一时刻只允许一条补帧流水线");
 		}
-		byte[] array;
+		byte[] array, f, f2;
 		int num4;
 		try
 		{
-			byte[] f = rawA ?? MediaFrameIO.SkiaToPlanar420(left, _yuvA);
+			f = rawA ?? MediaFrameIO.SkiaToPlanar420(left, _yuvA);
 			if (rawA == null) _yuvA = ((f.Length <= YuvScratchMax) ? f : null);
-			byte[] f2 = rawB ?? MediaFrameIO.SkiaToPlanar420(right, _yuvB);
+			f2 = rawB ?? MediaFrameIO.SkiaToPlanar420(right, _yuvB);
 			if (rawB == null) _yuvB = ((f2.Length <= YuvScratchMax) ? f2 : null);
 			byte[] outBuf = _outBuf;
 			array = ((outBuf != null && outBuf.Length >= num * num3) ? outBuf : (_outBuf = new byte[num * num3]));
@@ -346,14 +346,14 @@ public static class AlhFlowService
 		{
 			AppDebug.Log($"光流补帧只出了 {num4}/{num2} 帧({width}×{height},档位 {TierName(_activeTier)}),余下按源帧补齐");
 		}
-		int num6 = 0;
+		int lumaSize = width * height;
 		for (int i = 0; i < num4; i++)
 		{
-			string text = InspectYuvFrame(array, i * num, width, height);
-			if (text != null)
+			float phase = phases == null ? (float)(i + 1) / nk : phases[i];
+			if (!InterpolationPolicy.ValidLuma(array.AsSpan(i * num, lumaSize),
+				f.AsSpan(0, lumaSize), f2.AsSpan(0, lumaSize), phase))
 			{
-				num6++;
-				AppDebug.Log($"⚠ ALH Frame 第 {i + 1}/{num4} 张不合格({text}),丢弃并由源帧补齐");
+				AppDebug.Log($"⚠ ALH Frame 第 {i + 1}/{num4} 张亮度异常，按原时间戳补齐");
 			}
 			else if (onPlanar?.Invoke(i + 1, array, i * num) == true)
 			{
@@ -685,7 +685,7 @@ public static class AlhFlowService
 	private static void ReportDowngrade(int tier, int w, int h, string why)
 	{
 		int num = Interlocked.Increment(ref _tierDowngrades);
-		AppDebug.Log($"⚠ ALH Frame {TierName(tier)} 这一对失败({why}),自动降挡到 {TierName(tier - 1)} 重试({w}×{h},本趟第 {num} 次降挡)");
+		AppDebug.Log($"⚠ ALH Frame {TierName(tier)} 帧对处理失败（{why}），切换至 {TierName(tier - 1)} 重试（{w}×{h}，累计降档 {num} 次）");
 	}
 
 	private static string FirstLine(string? s)
@@ -698,31 +698,4 @@ public static class AlhFlowService
 		return ((num < 0) ? s : s.Substring(0, num)).Trim();
 	}
 
-	private static string? InspectYuvFrame(byte[] buf, int off, int w, int h)
-	{
-		int num = w * h;
-		if (off < 0 || off + num > buf.Length)
-		{
-			return "缓冲越界";
-		}
-		int num2 = buf[off];
-		bool flag = true;
-		for (int i = 0; i < num; i += 7)
-		{
-			if (buf[off + i] != num2)
-			{
-				flag = false;
-				break;
-			}
-		}
-		if (!flag)
-		{
-			return null;
-		}
-		if (num2 != 0)
-		{
-			return $"整幅同值({num2})";
-		}
-		return "整幅全黑";
-	}
 }

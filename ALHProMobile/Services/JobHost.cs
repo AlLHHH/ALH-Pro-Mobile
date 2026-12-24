@@ -342,19 +342,29 @@ public static class JobHost
 				return;
 			}
 			long owner = _session;
+			long previousElapsed = SystemClock.ElapsedRealtime();
+			long previousUptime = SystemClock.UptimeMillis();
+			long previousPause = JobPause.TotalPausedMs;
 			_beat = new Timer(delegate
 			{
 				try
 				{
+					string? delay;
 					lock (_gate)
 					{
 						if (owner != _session || _depth == 0) return;
+						long now = SystemClock.ElapsedRealtime(), awake = SystemClock.UptimeMillis();
+						long pause = JobPause.TotalPausedMs;
+						delay = JobMetrics.HeartbeatGap(now - previousElapsed, awake - previousUptime,
+							JobPause.Paused || pause != previousPause);
+						(previousElapsed, previousUptime, previousPause) = (now, awake, pause);
 						if (!JobForegroundService.InForegroundState) RearmService();
 						else ScheduleLocked(owner);
 						if (JobForegroundService.InForegroundState && !JobPause.Paused && !JobForegroundService.WakeLockHeld)
 							JobForegroundService.ResumeWakeLock();
 
 					}
+					if (delay != null) AppDebug.LogD(delay);
 					long num = Reports;
 					long value = num - _beatSeen;
 					_beatSeen = num;

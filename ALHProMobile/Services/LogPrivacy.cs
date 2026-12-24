@@ -65,6 +65,17 @@ internal static partial class LogPrivacy
         return result.ToString().TrimEnd();
     }
 
+    // Existing installations retain multiple versions of the log. Keep the
+    // raw session markers for TaskLogTail, format only already screened exports.
+    internal static string FormatExport(string line) => line
+        .Replace("] · 明细 ", "] [诊断] ").Replace("] · 信息 ", "] [信息] ")
+        .Replace("] ⚠ 警告 ", "] [警告] ").Replace("] ❌ 错误 ", "] [错误] ")
+        .Replace(" · ", "  ").Replace("MiB", "MB")
+        .Replace("交出来的画面是坏的", "输出数值异常")
+        .Replace("的结果与 CPU 对不上", "与 CPU 参考结果偏差超限")
+        .Replace("亲和交给系统(绑核已删,见 NcnnCpu 说明)", "系统调度")
+        .Replace("没能喂进编码器", "未提交至编码器");
+
     // Bound memory even if an old log contains a very long native exception.
     // Keep the destination owned by ContentResolver and never fall back to a raw copy.
     internal static void Export(Stream source, Stream destination)
@@ -85,7 +96,7 @@ internal static partial class LogPrivacy
                     if (!overflow)
                     {
                         string line = row.ToString().TrimEnd('\r');
-                        if (IsStoredRecord(line)) writer.WriteLine(line);
+                        if (IsStoredRecord(line)) writer.WriteLine(FormatExport(line));
                     }
                     row.Clear();
                     overflow = false;

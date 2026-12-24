@@ -54,12 +54,14 @@ internal static class JobMetrics
 
     private static Call? active;
     private static long decoded, inferred, encoded, audio, saved, frame, block;
+    private static long cpuCalls, gpuCalls, failedCalls, inferMs, maxInferMs;
     private static string stage = "";
     private static string job = "";
     internal static void Reset(string title)
     {
         EndVideo();
         decoded = inferred = encoded = audio = saved = frame = block = 0;
+        cpuCalls = gpuCalls = failedCalls = inferMs = maxInferMs = 0;
         job = title;
         stage = "准备中";
         active = null;
@@ -75,6 +77,19 @@ internal static class JobMetrics
     internal static void Audio() => Interlocked.Increment(ref audio);
     internal static void Saved(int bytes) => Interlocked.Add(ref saved, bytes);
 
+    // Android elapsedRealtime includes deep sleep; uptimeMillis does not.
+    // A late callback by itself cannot identify a particular OEM restriction.
+    internal static string? HeartbeatGap(long elapsedMs, long awakeMs, bool paused)
+    {
+        if (paused || awakeMs < 0 || elapsedMs < awakeMs) return null;
+        long sleep = elapsedMs - awakeMs;
+        if (sleep >= 5000)
+            return $"[调度] 心跳间隔 {elapsedMs / 1000.0:0.#} 秒，设备休眠约 {sleep / 1000.0:0.#} 秒。长任务可在设置中检查后台高耗电权限。";
+        return elapsedMs >= 45000
+            ? $"[调度] 心跳间隔 {elapsedMs / 1000.0:0.#} 秒，设备休眠不足 5 秒，请结合前后台状态与推理计数排查。"
+            : null;
+    }
+
     internal static T Infer<T>(string backend, int width, int height, Func<T> run)
     {
         var call = new Call($"{backend} {width}×{height} 帧/图{Interlocked.Read(ref frame)} 块/调用{Interlocked.Increment(ref block)}", Environment.TickCount64);
@@ -85,7 +100,22 @@ internal static class JobMetrics
             Interlocked.Increment(ref inferred);
             return value;
         }
-        finally { Interlocked.CompareExchange(ref active, null, call); }
+        catch
+        {
+            Interlocked.Increment(ref failedCalls);
+            throw;
+        }
+        finally
+        {
+            long ms = Math.Max(0, Environment.TickCount64 - call.Start);
+            if (backend.Contains("Vulkan", StringComparison.Ordinal)) Interlocked.Increment(ref gpuCalls);
+            else Interlocked.Increment(ref cpuCalls);
+            Interlocked.Add(ref inferMs, ms);
+            long old;
+            while (ms > (old = Interlocked.Read(ref maxInferMs)) &&
+                   Interlocked.CompareExchange(ref maxInferMs, ms, old) != old) { }
+            Interlocked.CompareExchange(ref active, null, call);
+        }
     }
     internal static string ProgressText(string message, bool stopping)
     {
@@ -108,6 +138,18 @@ internal static class JobMetrics
         string state = call == null ? Volatile.Read(ref stage)
             : $"{(age >= 15 ? "正在等待推理返回" : "推理中")} {call.Name} {age}s";
         if (!detail) return state + $" 解{Interlocked.Read(ref decoded)} 编{Interlocked.Read(ref encoded)} 写{Interlocked.Read(ref saved) >> 20}MiB";
-        return $"{job} {state} nativeStart={call?.Start} decoded={Interlocked.Read(ref decoded)} inferred={Interlocked.Read(ref inferred)} encoded={Interlocked.Read(ref encoded)} audio={Interlocked.Read(ref audio)} savedBytes={Interlocked.Read(ref saved)}";
+        return $"{state} decoded={Interlocked.Read(ref decoded)} inferred={Interlocked.Read(ref inferred)} encoded={Interlocked.Read(ref encoded)} audio={Interlocked.Read(ref audio)} savedBytes={Interlocked.Read(ref saved)}";
+    }
+
+    // Counts include validation and timing probes. They do not represent video frames.
+    internal static string FrameSample(string stage, long index, long ms, bool reused, int omittedLogs) =>
+        $"[{stage}] 第 {index} 帧，耗时 {ms} ms，复用结果 {(reused ? "是" : "否")}" +
+        (omittedLogs > 0 ? $"，期间省略 {omittedLogs} 条逐帧日志" : "");
+
+    internal static string InferenceSummary()
+    {
+        long cpu = Interlocked.Read(ref cpuCalls), gpu = Interlocked.Read(ref gpuCalls);
+        long total = Interlocked.Read(ref inferMs), count = cpu + gpu;
+        return $"[推理统计] 含校验与测速，CPU {cpu} 次，GPU {gpu} 次，异常 {Interlocked.Read(ref failedCalls)} 次，累计 {total} ms，平均 {(count == 0 ? 0 : (double)total / count):0.0} ms，最长 {Interlocked.Read(ref maxInferMs)} ms";
     }
 }

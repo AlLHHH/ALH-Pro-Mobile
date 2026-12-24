@@ -8,14 +8,14 @@ using System.Text;
 namespace ALHProMobile.Services;
 
 /// <summary>
-/// RIFE 后端选优缓存（ALHRIF1，rife_backend_cache.txt）。
-/// 纯文本/文件逻辑集中在这里，便于离线单测；格式与超分 ALHUPX1 保持一致：
-///   第 1 行 "ALHRIF1"，之后每行 Base64(key)\tUseGpu\tGpuFp16\tcpuMs\tgpuMs\tBase64(note)\tsavedAt\tend
+/// RIFE 后端选优缓存（ALHRIF2，rife_backend_cache.txt）。
+/// 纯文本/文件逻辑集中在这里，便于离线单测；格式与超分 ALHUPX 系列保持一致：
+///   第 1 行 "ALHRIF2"，之后每行 Base64(key)\tUseGpu\tGpuFp16\tcpuMs\tgpuMs\tBase64(note)\tsavedAt\tend
 /// 最多保留 11 条，命中即跳过重型探针；实帧异常时按 key 删除条目（作废），避免死循环回踩坏后端。
 /// </summary>
 internal static class RifeBackendCache
 {
-	internal const string Header = "ALHRIF1";
+	internal const string Header = "ALHRIF2";
 
 	internal const string FileName = "rife_backend_cache.txt";
 

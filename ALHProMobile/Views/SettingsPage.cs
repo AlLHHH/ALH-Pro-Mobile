@@ -1845,22 +1845,22 @@ public class SettingsPage : ContentPage
 		linksRow.Children.Add(LicenseBtn);
 		aboutBody.Children.Add(linksRow);
 
-		Button community = ActionBtn("官方Q群　" + DisclaimerPage.OfficialGroup);
+		Button community = ActionBtn("官方Q群　" + Agreement.OfficialGroup);
 		community.Margin = new Thickness(0, 8, 0, 0);
 		community.Clicked += async (_, _) =>
 		{
 			try
 			{
-				await Clipboard.Default.SetTextAsync(DisclaimerPage.OfficialGroup);
-				await DisplayAlert("群号已复制", "请在 QQ 中搜索群号 " + DisclaimerPage.OfficialGroup + "。", "知道了");
+				await Clipboard.Default.SetTextAsync(Agreement.OfficialGroup);
+				await DisplayAlert("群号已复制", "请在 QQ 中搜索群号 " + Agreement.OfficialGroup + "。", "知道了");
 			}
-			catch { await DisplayAlert("官方Q群", DisclaimerPage.OfficialGroup, "关闭"); }
+			catch { await DisplayAlert("官方Q群", Agreement.OfficialGroup, "关闭"); }
 		};
 		aboutBody.Children.Add(community);
 
 		Button agreement = ActionBtn("使用协议与免责声明");
 		agreement.Margin = new Thickness(0, 8, 0, 0);
-		agreement.Clicked += (_, _) => ShowInfo("使用协议与免责声明", DisclaimerPage.AgreementText);
+		agreement.Clicked += (_, _) => ShowInfo("使用协议与免责声明", Agreement.AgreementText);
 		aboutBody.Children.Add(agreement);
 
 		scroll.Content = content;

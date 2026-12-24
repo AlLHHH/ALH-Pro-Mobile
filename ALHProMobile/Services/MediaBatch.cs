@@ -17,6 +17,7 @@ internal static class MediaBatch
         {
             var ct = source.Token;
             string message = title + "已停止";
+            long started = Environment.TickCount64, saveMs = 0;
             try
             {
                 await JobHost.RequireForegroundAsync(ct).ConfigureAwait(false);
@@ -27,7 +28,11 @@ internal static class MediaBatch
                 int done = result.Files.Count;
                 message = $"完成 {done} 个，失败 {result.Failed} 个，停止 {result.Stopped} 个";
                 if (done > 0)
-                    message += "\n" + await GallerySaver.SaveBatchAsync(result.Files, video, ct).ConfigureAwait(false);
+                {
+                    long saveStart = Environment.TickCount64;
+                    try { message += "\n" + await GallerySaver.SaveBatchAsync(result.Files, video, ct).ConfigureAwait(false); }
+                    finally { saveMs = Environment.TickCount64 - saveStart; }
+                }
                 JobHost.Report(100, "完成");
                 return new BatchResult(message, done, result.Failed, result.Stopped);
             }
@@ -45,7 +50,12 @@ internal static class MediaBatch
             finally
             {
                 AppDebug.MarkTask(false);
-                AppDebug.Log("[批次] " + message + " " + JobMetrics.Snapshot(true));
+                // The gallery result can include a second line with a location. Never
+                // include it in diagnostics, or the privacy filter discards the summary.
+                string status = message.Split('\n')[0];
+                AppDebug.Log($"[批次] {title}  {status}  总耗时 {Environment.TickCount64 - started} ms，相册写入 {saveMs} ms");
+                AppDebug.LogD(JobMetrics.InferenceSummary());
+                AppDebug.LogD("[计数] " + JobMetrics.Snapshot(true));
                 StopJobReceiver.NotifyResult(message.Split('\n')[0]);
             }
         });

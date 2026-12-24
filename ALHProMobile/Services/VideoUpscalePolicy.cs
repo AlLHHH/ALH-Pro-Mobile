@@ -20,6 +20,12 @@ internal sealed record VideoUpscalePlan(int SourceW, int SourceH, double Scale, 
 internal static class VideoUpscalePolicy
 {
 	internal const int MaxInputSide = 4096;
+	// Stored video IDs 0..2 are shared with photos. Photo IDs 3 and 4
+	// are CUGAN and x4plus and must never be selected by a video job.
+	// Legacy video IDs 3/4 (old light/sharp ArtCNN) both migrate to the single light model.
+	internal const int MaxVideoModel = 3;
+	internal static int ModelIndex(int value) => Model(value) switch { 3 => 5, var id => id };
+	internal static int Model(int value) => value switch { >= 0 and <= 2 => value, 3 or 4 => 3, _ => 0 };
 	private const long MiB = 1L << 20;
 
 	// Peak allowances include native tile/model workspace, decode surfaces,
@@ -171,6 +177,17 @@ internal static class VideoExportQuality
 		return (int)Math.Min(int.MaxValue, Math.Round(sourceBits * (1 + increment * (Math.Max(1, factor) - 1))));
 	}
 
+	// Preserve headroom for high-detail, high-bitrate sources. Scale by the
+	// linear increase, bounded by the output pixel rate to avoid runaway sizes.
+	internal static int UpscaleFloor(int sourceBits, long sourcePixels, long outputPixels, int fps, int quality)
+	{
+		if (sourceBits <= 0 || !IsHigh(quality) || sourcePixels <= 0 || outputPixels < sourcePixels) return 0;
+		double ratio = Math.Sqrt((double)outputPixels / sourcePixels);
+		double sourceTarget = sourceBits * ratio * (quality == Ultra ? 1.25 : 1);
+		double limit = TargetBitrate(outputPixels, fps, quality) * 2d;
+		return (int)Math.Min(int.MaxValue, Math.Min(limit, Math.Round(sourceTarget)));
+	}
+
 	internal static int TargetBitrate(long px, int fps, int quality)
 	{
 		int q = Clamp(quality);
@@ -186,6 +203,20 @@ internal sealed class VideoTileBuffer
 {
 	private float[] storage = Array.Empty<float>();
 	private float[] input = Array.Empty<float>();
+	private byte[] top = Array.Empty<byte>(), left = Array.Empty<byte>();
+	internal int CpuThreads { get; set; }
+	private double inferenceMs;
+	private int calls;
+	internal void StartFrame() { inferenceMs = 0; calls = 0; }
+	internal void RecordTile(double elapsedMs) { inferenceMs += elapsedMs; calls++; }
+	internal string FrameStats() =>
+		$"，分块推理 {calls} 次，含数据传输 {inferenceMs:0} ms，托管工作区 {((long)input.Length * 4 + (long)storage.Length * 4 + top.Length + left.Length) / 1048576.0:0.#} MiB";
+	internal byte[] Feather(bool horizontal, int length)
+	{
+		ref byte[] strip = ref (horizontal ? ref top : ref left);
+		if (strip.Length < length) strip = new byte[length];
+		return strip;
+	}
 	internal readonly TileWindow Window = new();
 	internal bool Compact { get; set; }
 	internal readonly VideoTileReuse Reuse = new();
@@ -193,6 +224,7 @@ internal sealed class VideoTileBuffer
 	internal void Trim()
 	{
 		input = storage = Array.Empty<float>();
+		top = left = Array.Empty<byte>();
 		Reuse.Clear();
 	}
 	internal float[] AcquireInput(int length)
@@ -201,6 +233,23 @@ internal sealed class VideoTileBuffer
 		if (input.Length < length) input = new float[length];
 		return input;
 	}
+	// Only exact flat RGB planes qualify. A single differing pixel, even on
+	// a padded edge, must run the model. Never inspect the unused array tail.
+	internal bool TrySolid(ReadOnlySpan<float> rgb, int pixels, int outputPixels, out float[] result)
+	{
+		result = Array.Empty<float>();
+		if (pixels <= 0 || outputPixels <= 0 || pixels > rgb.Length / 3) return false;
+		for (int c = 0; c < 3; c++)
+		{
+			var plane = rgb.Slice(c * pixels, pixels);
+			if (!(plane[0] >= 0f && plane[0] <= 1f) || plane.IndexOfAnyExcept(plane[0]) >= 0) return false;
+		}
+		result = Acquire(checked(outputPixels * 3));
+		for (int c = 0; c < 3; c++)
+			result.AsSpan(c * outputPixels, outputPixels).Fill(rgb[c * pixels]);
+		return true;
+	}
+
 	internal float[] Acquire(int length)
 	{
 		if (length <= 0) throw new ArgumentOutOfRangeException(nameof(length));

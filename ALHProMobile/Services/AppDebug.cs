@@ -739,7 +739,7 @@ public static class AppDebug
 		L($"版本: {value} · 包名 {value3} · pid {value4}");
 		try
 		{
-			L("电池优化: " + (JobHost.IsBatteryExempt() ? "已豁免(仍受系统资源与厂商策略限制)" : "未豁免(灭屏后可能被省电策略掐掉)"));
+			L("电池优化: " + (JobHost.IsBatteryExempt() ? "已豁免(仍受系统资源与厂商策略限制)" : "未豁免，息屏后后台任务可能受限"));
 		}
 		catch
 		{
@@ -992,6 +992,15 @@ public static class AppDebug
 	{
 		Flush();
 		using var source = File.Open(LogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+		try
+		{
+			string version = AppInfo.Current.VersionString;
+			byte[] header = Encoding.UTF8.GetBytes($"===== ALH Pro {version} 日志 =====\n");
+			destination.Write(header, 0, header.Length);
+		}
+		catch
+		{
+		}
 		LogPrivacy.Export(source, destination);
 	}
 

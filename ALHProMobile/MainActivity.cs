@@ -17,11 +17,7 @@ using Microsoft.Maui;
 
 namespace ALHProMobile;
 
-#if FLUTTER_UI
-[Activity(Theme = "@style/ALH.MainActivity", Icon = "@mipmap/appicon", RoundIcon = "@mipmap/appicon_round", Name = "com.alhhh.alhpro.ClassicActivity", Exported = false, LaunchMode = LaunchMode.SingleTop, ScreenOrientation = ScreenOrientation.Portrait, ConfigurationChanges = (ConfigChanges.Density | ConfigChanges.Orientation | ConfigChanges.ScreenLayout | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.UiMode))]
-#else
 [Activity(Theme = "@style/ALH.MainActivity", Icon = "@mipmap/appicon", RoundIcon = "@mipmap/appicon_round", MainLauncher = true, LaunchMode = LaunchMode.SingleTop, ScreenOrientation = ScreenOrientation.Portrait, ConfigurationChanges = (ConfigChanges.Density | ConfigChanges.Orientation | ConfigChanges.ScreenLayout | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.UiMode))]
-#endif
 public class MainActivity : MauiAppCompatActivity
 {
 	private LaunchRevealOverlay? _launchOverlay;

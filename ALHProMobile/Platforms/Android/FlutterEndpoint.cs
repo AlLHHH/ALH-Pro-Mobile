@@ -82,8 +82,8 @@ public sealed class FlutterEndpoint : ContentProvider
                     announcement = Preferences.Default.Get(AnnouncementKey, ""),
                     showChanges = Preferences.Default.Get(NotesKey,"") != Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     agreement = AppSettings.NeedsDisclaimer(),
-                    qqGroup = Views.DisclaimerPage.OfficialGroup,
-                    terms = Views.DisclaimerPage.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
+                    qqGroup = Agreement.OfficialGroup,
+                    terms = Agreement.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
                     alh = NativeProbe.HasAlh, pro = DeviceCapabilities.CanRunAlhPro,
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status(includeHistory: true)
                 };
@@ -195,18 +195,25 @@ public sealed class FlutterEndpoint : ContentProvider
             ["theme"]=(int)AppSettings.ThemeMode, ["keep"]=AppSettings.KeepScreenOn, ["logs"]=AppSettings.ShowLogPanel,
             ["backend"]=(int)AppSettings.InferenceBackend, ["gear"]=AppSettings.PerfGear,
             ["photoModel"]=AppSettings.UpscaleModel, ["videoModel"]=AppSettings.VideoModel, ["repair"]=AppSettings.BlurRepairModeValue,
-            ["engine"]=NativeProbe.HasAlh ? AppSettings.InterpEngine : 0, ["tier"]=AppSettings.AlhTier,
+            ["engine"]=InterpolationPolicy.Engine(AppSettings.InterpEngine, NativeProbe.HasAlh), ["tier"]=AppSettings.AlhTier,
             ["rife"]=AppSettings.InterpModel, ["quality"]=AppSettings.RifeQualityIndex
         };
         foreach (var pair in PendingSettings())
-            if (DeferredLimit(pair.Key) is int max) prefs[pair.Key]=Math.Clamp(pair.Value,0,max);
+            if (DeferredLimit(pair.Key) is int max) prefs[pair.Key]=SettingIndex(pair.Key,pair.Value,max);
         return prefs;
     }
+
+    private static int SettingIndex(string key, int value, int limit) => key switch {
+        "engine" => InterpolationPolicy.Engine(value, NativeProbe.HasAlh),
+        "videoModel" => VideoUpscalePolicy.Model(value),
+        _ => Math.Clamp(value,0,limit)
+    };
 
     private static int? DeferredLimit(string key) => key switch {
         "backend" or "tier" or "quality" => 2,
         "photoModel" => UpscaleService.MaxPhotoModelIndex, "repair" => 5,
-        "videoModel" or "engine" or "rife" => 1,
+        "videoModel" => VideoUpscalePolicy.MaxVideoModel,
+        "engine" or "rife" => 1,
         _ => null
     };
 
@@ -218,7 +225,7 @@ public sealed class FlutterEndpoint : ContentProvider
             if (defer && DeferredLimit(field.Name) is int limit)
             {
                 pending ??= PendingSettings();
-                pending[field.Name]=Math.Clamp(field.Value.GetInt32(),0,limit);
+                pending[field.Name]=SettingIndex(field.Name,field.Value.GetInt32(),limit);
                 continue;
             }
             int Value(int limit) => Math.Clamp(field.Value.GetInt32(),0,limit);
@@ -234,9 +241,9 @@ public sealed class FlutterEndpoint : ContentProvider
                     JobThrottle.SetGear(gear);
                     break;
                 case "photoModel": AppSettings.UpscaleModel=Value(UpscaleService.MaxPhotoModelIndex); break;
-                case "videoModel": AppSettings.VideoModel=Value(1); break;
+                case "videoModel": AppSettings.VideoModel=field.Value.GetInt32(); break;
                 case "repair": AppSettings.BlurRepairModeValue=Value(5); break;
-                case "engine": AppSettings.InterpEngine=NativeProbe.HasAlh?Value(1):0; break;
+                case "engine": AppSettings.InterpEngine=InterpolationPolicy.Engine(field.Value.GetInt32(), NativeProbe.HasAlh); break;
                 case "tier": AppSettings.AlhTier=Value(2); break;
                 case "rife": AppSettings.InterpModel=Value(1); break;
                 case "quality": AppSettings.RifeQualityIndex=Value(2); break;
@@ -276,13 +283,14 @@ public sealed class FlutterEndpoint : ContentProvider
         try
         {
             AppDebug.LogSessionHeader(title);
-            AppDebug.Log($"{title}  开始处理");
+            AppDebug.Log($"[批次] {title}，共 {p.GetProperty("files").GetArrayLength()} 项");
             var result = await MediaBatch.Start(title,kind!=0,source,async ct =>
             {
                 var paths = new List<string>();
                 foreach(var input in p.GetProperty("files").EnumerateArray())
                 {
                     ct.ThrowIfCancellationRequested();
+                    long readStart = System.Environment.TickCount64;
                     var uri = AndroidUri.Parse(input.GetString());
                     if(uri?.Scheme!="content") throw new IOException("请重新选择素材");
                     JobHost.Report(0,"正在读取素材 " + (paths.Count+1));
@@ -305,6 +313,7 @@ public sealed class FlutterEndpoint : ContentProvider
                         if (bytes == 0) throw new IOException("所选素材为空，请重新选择");
                     }
                     paths.Add(path);
+                    AppDebug.LogD($"[导入] 第 {paths.Count} 项，{AppDebug.SizeText(new FileInfo(path).Length)}，耗时 {System.Environment.TickCount64 - readStart} ms");
                 }
                 var spec = JsonSerializer.Deserialize<VideoJobSpec>(p.GetProperty("spec").GetRawText()).Normalize();
                 if(kind==0)
@@ -321,11 +330,14 @@ public sealed class FlutterEndpoint : ContentProvider
                         scratch.Add(output);
                         try
                         {
-                            await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
+                            JobMetrics.Frame(i + 1);
+                            long imageStart = System.Environment.TickCount64;
+                            var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
                                 spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
                                 modelIndex:Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex),
                                 blurRepairMode:BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32()));
                             files.Add(output);
+                            AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
                         }
                         catch(Exception ex) when(ex is not System.OperationCanceledException)
                         {

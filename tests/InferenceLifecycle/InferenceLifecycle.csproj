@@ -14,6 +14,8 @@
     <Compile Include="../../ALHProMobile/Services/InferenceThread.cs" Link="InferenceThread.cs" />
     <Compile Include="../../ALHProMobile/Services/SceneDetector.cs" Link="SceneDetector.cs" />
     <Compile Include="../../ALHProMobile/Services/CompactNotification.cs" Link="CompactNotification.cs" />
+    <Compile Include="../../ALHProMobile/Services/AnimeReconstruction.cs" Link="AnimeReconstruction.cs" />
+    <Compile Include="../../ALHProMobile/Services/InterpolationPolicy.cs" Link="InterpolationPolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/RifePolicy.cs" Link="RifePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/InferenceMemoryPolicy.cs" Link="InferenceMemoryPolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/ThrottlePolicy.cs" Link="ThrottlePolicy.cs" />

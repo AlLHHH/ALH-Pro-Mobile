@@ -206,10 +206,10 @@ SOFTWARE.
 
 ## 6. ALH-Frame（`libalhift.so`，纯 CPU 光流补帧原生内核）
 
-- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核（标签 `alhift-5.1+gcca8b3c2+abi2`）
+- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核，含移动端亮度、渐变与运动搜索修正（标签 `alhift-5.1+gc826cc87+abi2`）
 - **随包文件**：
   - `ALHProMobile/Platforms/Android/libs/{arm64-v8a,armeabi-v7a,x86_64}/libalhift.so`
-  - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md}`
+  - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md,mobile-quality.patch}`
 - **开源许可**：Apache License 2.0
 - **版权归属**：ALH-Frame 作者（AlLHHH）
 
@@ -247,3 +247,8 @@ SOFTWARE.
 ---
 
 如对第三方组件的版权归属、许可文本或源码获取方式有疑问，请通过官方Q群 767832870 联系维护者。
+
+## ArtCNN C4F32_DS
+
+[ArtCNN](https://github.com/Artoriuz/ArtCNN), Copyright (c) 2024 João Chrisóstomo.
+Distributed under the [MIT license](LICENSES/ArtCNN.txt). The C4F32_DS luma network is converted to ncnn with full-range BT.709 RGB conversion, bicubic chroma scaling and a second neutral C4F32 luma pass for 4×. See `tools/convert_artcnn.py` for the source digest and conversion.

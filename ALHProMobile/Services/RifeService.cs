@@ -44,7 +44,8 @@ public static class RifeService
 	private static bool _cfgAutoFlow;
 	private static int _cfgThreads;
 	private static int _cfgProbeSide;
-	private static long _inputHits;
+	private static long _inputHits, _advancedInputs;
+	internal static long AdvancedInputs => Interlocked.Read(ref _advancedInputs);
 	private static RifeInputStamp _prepared;
 	internal static long ReusedInputs => Interlocked.Read(ref _inputHits);
 
@@ -223,7 +224,7 @@ public static class RifeService
 			{
 			}
 		}
-		AppDebug.LogD($"释放退役 RIFE 网 {array.Length} 张");
+		AppDebug.LogD($"[资源] 释放 RIFE 网络 {array.Length} 个");
 	}
 
 	public static async Task InterpAsync(SKBitmap img0, SKBitmap img1, float time, string outputPng, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken))
@@ -259,8 +260,8 @@ public static class RifeService
 			NcnnNet ncnnNet = CreateNet(spec, param, bin, wantVulkan: false, gpuFp16: true);
 			_ncnnCpu = ncnnNet;
 			_backend = RifeBackend.Cpu;
-			AppDebug.Log("补帧运行在:CPU(本趟由 GPU 降级)");
-			AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",走 CPU 降级): " + ncnnNet.Note);
+			AppDebug.Log("[补帧] GPU 回退至 CPU");
+			AppDebug.LogD("补帧模型(ncnn " + spec.Label + ", CPU 回退): " + ncnnNet.Note);
 			return _ncnnCpu;
 		}
 	}
@@ -318,8 +319,8 @@ public static class RifeService
 				NcnnNet cpuNet = CreateNet(spec, param, bin, wantVulkan: false, gpuFp16: true);
 				_backend = RifeBackend.Cpu;
 				_backendChoiceText = "CPU(手动选择)";
-				AppDebug.Log("补帧运行在:CPU(手动选择)");
-				AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",走 CPU): " + cpuNet.Note);
+				AppDebug.Log("[补帧后端] CPU(手动选择)");
+				AppDebug.LogD("补帧模型(ncnn " + spec.Label + ", CPU): " + cpuNet.Note);
 				return _ncnn = cpuNet;
 			}
 
@@ -329,7 +330,7 @@ public static class RifeService
 			{
 				if (mode == InferenceBackendMode.Gpu)
 				{
-					AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但本机没有可用 Vulkan 设备，已安全回退 CPU（不会闪退）");
+					AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但本机没有可用 Vulkan 设备，已切换至 CPU");
 				}
 				else
 				{
@@ -338,7 +339,7 @@ public static class RifeService
 				NcnnNet cpuNet = CreateNet(spec, param, bin, wantVulkan: false, gpuFp16: true);
 				_backend = RifeBackend.Cpu;
 				_backendChoiceText = "CPU(无Vulkan回退)";
-				AppDebug.Log("补帧运行在:CPU(无 Vulkan 设备)");
+				AppDebug.Log("[补帧后端] CPU(无 Vulkan 设备)");
 				AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",无 Vulkan): " + cpuNet.Note);
 				return _ncnn = cpuNet;
 			}
@@ -360,7 +361,7 @@ public static class RifeService
 				if (cached != null && !emulatorBlocked &&
 					RifeBackendCache.RetryFailedProbe(cached, DateTime.UtcNow, mode == InferenceBackendMode.Gpu))
 				{
-					AppDebug.LogD("补帧: 重新检查上次未通过校验的 GPU，保留画面校验");
+					AppDebug.LogD("补帧: 重新检查上次未通过校验的 GPU，执行数值校验");
 					cached = null;
 				}
 				if (cached != null)
@@ -372,9 +373,9 @@ public static class RifeService
 						_cacheHit = true;
 						_backend = RifeBackend.Cpu;
 						_backendChoiceText = cached.Note ?? "";
-						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · CPU · {FormatProbePair(cached.CpuMs, cached.GpuMs)}（跳过重型探针）");
+						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · CPU · {FormatProbePair(cached.CpuMs, cached.GpuMs)}");
 						NcnnNet hitCpu = CreateNet(spec, param, bin, wantVulkan: false, gpuFp16: true);
-						AppDebug.Log("补帧运行在:CPU(后端缓存命中)");
+						AppDebug.Log("[补帧后端] CPU(后端缓存命中)");
 						AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",CPU/缓存命中): " + hitCpu.Note);
 						return _ncnn = hitCpu;
 					}
@@ -385,8 +386,8 @@ public static class RifeService
 						_backend = cached.GpuFp16 ? RifeBackend.Half : RifeBackend.Full;
 						string gpuPrecision = cached.GpuFp16 ? "半精度" : "全精度";
 						_backendChoiceText = cached.Note ?? "";
-						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · GPU({gpuPrecision}) · {FormatProbePair(cached.CpuMs, cached.GpuMs)}（跳过重型探针）");
-						AppDebug.Log("补帧运行在:GPU(" + gpuPrecision + ",后端缓存命中)");
+						AppDebug.Log($"补帧后端缓存命中: {spec.Label} · GPU({gpuPrecision}) · {FormatProbePair(cached.CpuMs, cached.GpuMs)}");
+						AppDebug.Log("[补帧后端] GPU(" + gpuPrecision + ",后端缓存命中)");
 						AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",GPU/缓存命中): " + hitGpu.Note);
 						return _ncnn = hitGpu;
 					}
@@ -422,13 +423,13 @@ public static class RifeService
 					AppDebug.Log("⚠ 补帧:当前为 Android 模拟器，跳过 GPU 探针并安全回退 CPU（模拟器 Vulkan 在 ncnn 下不稳定，会挂起/崩溃模拟器）");
 					if (mode == InferenceBackendMode.Gpu)
 					{
-						AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但模拟器 Vulkan 不稳定，已安全回退 CPU（不会闪退）");
+						AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但模拟器 Vulkan 不稳定，已切换至 CPU");
 					}
 					string emuNote = cpuNet2.Note + " · GPU不可用回退CPU(模拟器禁用Vulkan)";
 					SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, emuNote, cpuMs, 0.0, mode == InferenceBackendMode.Gpu ? "GPU(手动)模拟器回退CPU" : "模拟器禁用Vulkan回退CPU");
 					_backend = RifeBackend.Cpu;
 					_backendChoiceText = $"CPU(模拟器禁用Vulkan回退) · 实测 CPU {cpuMs:0.#}ms";
-					AppDebug.Log("补帧运行在:CPU(模拟器禁用Vulkan回退)");
+					AppDebug.Log("[补帧后端] CPU(模拟器禁用Vulkan回退)");
 					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",CPU 模拟器回退): " + cpuNet2.Note);
 					NcnnNet emuResult = cpuNet2;
 					cpuNet2 = null;
@@ -436,6 +437,8 @@ public static class RifeService
 				}
 				bool useFp16 = true;
 				double gpuMs = 0.0;
+				bool gpuFaster = false;
+				double probeCpuAvg = cpuMs;
 				string lastGpuReason = "";
 				bool[] precisions = fullOnly ? new bool[1] { false } : new bool[2] { true, false };
 				foreach (bool flag in precisions)
@@ -447,16 +450,20 @@ public static class RifeService
 						cand = CreateNet(spec, param, bin, wantVulkan: true, gpuFp16: flag);
 						if (!QualifyGpu(cand, cpuNet2, input, cpuRef, side, flag, out string qdetail))
 						{
-							lastGpuReason = precLabel + " 对拍未通过: " + qdetail;
+							lastGpuReason = precLabel + " 校验未通过: " + qdetail;
 							AppDebug.LogD($"RIFE {spec.Key} {side}×{side} · {lastGpuReason}");
-							AppDebug.Log($"⚠ 补帧:GPU({precLabel}) 数值对拍未通过，{(flag ? "改试全精度" : "已安全回退 CPU")}");
+							AppDebug.Log($"⚠ 补帧:GPU({precLabel}) 数值校验未通过，{(flag ? "继续校验 FP32" : "已安全回退 CPU")}");
 							cand.Dispose();
 							cand = null;
 							continue;
 						}
-						// Some drivers pass the first dispatch and fail under repeated load.
-						// Keep timing inside the candidate's retry and disposal scope.
-						gpuMs = MeasureProbeMs(cand, input, side, 2);
+						double cpuMsA = MeasureProbeMs(cpuNet2, input, side, 1);
+						gpuMs = MeasureProbeMs(cand, input, side, 1);
+						double gpuMsB = MeasureProbeMs(cand, input, side, 1);
+						double cpuMsB = MeasureProbeMs(cpuNet2, input, side, 1);
+						gpuFaster = GpuQualify.PreferGpu(cpuMsA, cpuMsB, gpuMs, gpuMsB, RifeBackendCache.GpuSpeedupThreshold);
+						probeCpuAvg = (cpuMsA + cpuMsB) / 2.0;
+						gpuMs = (gpuMs + gpuMsB) / 2.0;
 						gpuNet = cand;
 						cand = null;
 						useFp16 = flag;
@@ -465,10 +472,10 @@ public static class RifeService
 					catch (Exception exProc) when (exProc is not OutOfMemoryException and not OperationCanceledException)
 					{
 						lastGpuReason = precLabel + " 建网/运行失败: " + exProc.GetType().Name + ": " + exProc.Message.Split('\n')[0];
-						AppDebug.LogD($"补帧 GPU({precLabel}) 没过({lastGpuReason})");
+						AppDebug.LogD($"补帧 GPU({precLabel}) 校验失败({lastGpuReason})");
 						if (flag)
 						{
-							AppDebug.Log("⚠ 补帧:GPU 半精度没过，改试全精度");
+							AppDebug.Log("⚠ 补帧:GPU 半精度校验失败，继续校验 FP32");
 						}
 						try
 						{
@@ -487,20 +494,23 @@ public static class RifeService
 					AppDebug.Log("⚠ 补帧:GPU 探针不可用(" + reason + ")，已安全回退 CPU 推理");
 					if (mode == InferenceBackendMode.Gpu)
 					{
-						AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但本机无可用 Vulkan 或数值对拍未通过，已安全回退 CPU（不会闪退）");
+						AppDebug.Log("⚠ 补帧:推理后端手动选择了 GPU(Vulkan)，但本机无可用 Vulkan 或数值校验未通过，已切换至 CPU");
 					}
 					string fallbackNote = cpuNet2.Note + " · GPU不可用回退CPU · " + reason;
 					SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, fallbackNote, cpuMs, 0.0, mode == InferenceBackendMode.Gpu ? "GPU(手动)不可用回退CPU" : "GPU探针失败回退CPU");
 					_backend = RifeBackend.Cpu;
 					_backendChoiceText = $"CPU(GPU不可用回退) · 实测 CPU {cpuMs:0.#}ms";
-					AppDebug.Log("补帧运行在:CPU(GPU 不可用回退)");
+					AppDebug.Log("[补帧后端] CPU(GPU 不可用回退)");
 					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",CPU 回退): " + cpuNet2.Note);
 					NcnnNet resultCpu = cpuNet2;
 					cpuNet2 = null;
 					return _ncnn = resultCpu;
 				}
 
+				cpuMs = probeCpuAvg;
+				_probeCpuMs = cpuMs;
 				_probeGpuMs = gpuMs;
+				AppDebug.LogD($"补帧后端双轮测速: CPU {cpuMs:0.#} ms，GPU {gpuMs:0.#} ms（{side}×{side}，两轮一致={gpuFaster}）");
 				bool pickGpu;
 				if (mode == InferenceBackendMode.Gpu)
 				{
@@ -508,7 +518,7 @@ public static class RifeService
 				}
 				else
 				{
-					pickGpu = RifeBackendCache.ShouldPreferGpuBySpeed(cpuMs, gpuMs);
+					pickGpu = gpuFaster;
 				}
 				string ratio = (gpuMs > 0.0) ? (cpuMs / gpuMs).ToString("0.00", CultureInfo.InvariantCulture) : "?";
 				if (mode == InferenceBackendMode.Gpu)
@@ -526,20 +536,20 @@ public static class RifeService
 					SaveBackendCacheEntry(cacheKey, useGpu: true, gpuFp16: useFp16, gpuNote, cpuMs, gpuMs, mode == InferenceBackendMode.Gpu ? "GPU(手动)" : "GPU(实测更快)");
 					_backend = useFp16 ? RifeBackend.Half : RifeBackend.Full;
 					_backendChoiceText = $"GPU({precisionText}) · 实测 GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms";
-					AppDebug.Log("补帧运行在:GPU(" + precisionText + ")");
-					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",走 GPU(" + precisionText + ")): " + gpuNet.Note);
+					AppDebug.Log("[补帧后端] GPU(" + precisionText + ")");
+					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ", GPU(" + precisionText + ")): " + gpuNet.Note);
 					NcnnNet resultGpu = gpuNet;
 					gpuNet = null;
 					return _ncnn = resultGpu;
 				}
 				else
 				{
-					string cpuNote = cpuNet2.Note + $" · 实测 CPU {cpuMs:0.#}ms 快于 GPU {gpuMs:0.#}ms";
-					SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuNote, cpuMs, gpuMs, "CPU(实测更快)");
+					string cpuNote = cpuNet2.Note + $" · GPU 加速比未达阈值（CPU {cpuMs:0.#} ms，GPU {gpuMs:0.#} ms）";
+					SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuNote, cpuMs, gpuMs, "GPU 加速比未达阈值");
 					_backend = RifeBackend.Cpu;
-					_backendChoiceText = $"CPU(实测更快) · 实测 GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms";
-					AppDebug.Log("补帧运行在:CPU(实测更快)");
-					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ",CPU 实测更快): " + cpuNet2.Note);
+					_backendChoiceText = $"CPU（GPU 加速比未达阈值） · 实测 GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms";
+					AppDebug.Log("[补帧后端] CPU（GPU 加速比未达阈值）");
+					AppDebug.LogD("补帧模型(ncnn " + spec.Label + ", CPU): " + cpuNet2.Note);
 					NcnnNet resultCpu2 = cpuNet2;
 					cpuNet2 = null;
 					return _ncnn = resultCpu2;
@@ -591,7 +601,7 @@ public static class RifeService
 		}
 		catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
 		{
-			detail = $"{side}×{side} 探针跑不起来({ex.GetType().Name}: {ex.Message.Split('\n')[0]})";
+			detail = $"{side}×{side} 校验执行失败({ex.GetType().Name}: {ex.Message.Split('\n')[0]})";
 			AppDebug.LogD("补帧:" + detail);
 			return false;
 		}
@@ -628,7 +638,9 @@ public static class RifeService
 		var (tw, th) = RifePolicy.TimestepSize(w, h, halfResFlow);
 		int count = checked(tw * th);
 		if (plane == null || plane.Length != count) plane = new float[count];
-		Array.Fill(plane, time);
+		// The plane is a read-only input to ncnn and always uniform. For 2×
+		// CFR jobs its value stays 0.5 throughout the stream.
+		if (plane[0] != time) Array.Fill(plane, time);
 		return net.RunMulti(new[] { "in0", "in1", "in2" }, new[] { left, right, plane },
 			new[] { w, w, tw }, new[] { h, h, th }, new[] { 3, 3, 1 }, out ow, out oh, out oc, reuse);
 	}
@@ -759,7 +771,7 @@ public static class RifeService
 			string savedAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
 			if (RifeBackendCache.SaveFile(BackendCachePath(), key, useGpu, gpuFp16, note ?? "", cpuMs, gpuMs, savedAt))
 			{
-				AppDebug.LogD($"补帧后端缓存已写入: {(useGpu ? "GPU" : "CPU")}({reason})");
+				AppDebug.LogD($"[补帧后端缓存] 选择 {(useGpu ? "GPU" : "CPU")}，依据 {reason}");
 			}
 		}
 		catch (Exception ex)
@@ -837,7 +849,7 @@ public static class RifeService
 			}
 			else
 			{
-				built = " · 尚未建网";
+				built = " · 模型待加载";
 			}
 			string halfRes = spec.HalfResFlow ? "开" : "关";
 			if (_cfgAutoFlow) halfRes += "(标准档自动)";
@@ -912,6 +924,7 @@ public static class RifeService
 		Interlocked.Exchange(ref _statSame, 0L);
 		Interlocked.Exchange(ref _statRan, 0L);
 		Interlocked.Exchange(ref _inputHits, 0L);
+		Interlocked.Exchange(ref _advancedInputs, 0L);
 		Interlocked.Exchange(ref _cfgLogged, 0);
 	}
 
@@ -1017,7 +1030,7 @@ public static class RifeService
 				if (text == null)
 				{
 					_padAlign = 64;
-					AppDebug.Log($"补帧:本趟改按 64 对齐({w}×{h} 在 32 对齐下出无效数值,64 对齐正常)");
+					AppDebug.Log($"补帧:切换至 64 像素对齐({w}×{h} 在 32 对齐下出无效数值,64 对齐正常)");
 				}
 			}
 			if (text != null)
@@ -1057,13 +1070,21 @@ public static class RifeService
 				}
 				else
 				{
+					bool advance = _prepared.CanAdvance(stamp) && _padB != null;
 					_prepared = default;
-					if (w != width || h != height)
+					if (advance)
 					{
-						sKBitmap ??= ScaleTo(img0, w, h);
-						sKBitmap2 ??= ScaleTo(img1, w, h);
+						// A→B, B→C: retain B's exact input tensor, including padding.
+						(_padA, _padB) = (_padB, _padA);
+						Interlocked.Increment(ref _advancedInputs);
 					}
-					ToPadded(sKBitmap ?? img0, w, h, num, num2, ref _padA);
+					bool resize = w != width || h != height;
+					if (!advance)
+					{
+						if (resize) sKBitmap ??= ScaleTo(img0, w, h);
+						ToPadded(sKBitmap ?? img0, w, h, num, num2, ref _padA);
+					}
+					if (resize) sKBitmap2 ??= ScaleTo(img1, w, h);
 					ct.ThrowIfCancellationRequested();
 					ToPadded(sKBitmap2 ?? img1, w, h, num, num2, ref _padB);
 					_prepared = stamp;
@@ -1254,7 +1275,7 @@ public static class RifeService
 		LogConfigOnce(img0.Width, img0.Height);
 		if (_ncnnBroken)
 		{
-			throw new InvalidOperationException("补帧不可用:ncnn 这条路此前已判失败(见上方日志)。重启应用或切换「推理后端」可重试。");
+			throw new InvalidOperationException("ncnn 补帧初始化失败。重启应用或切换「推理后端」可重试。");
 		}
 		if (img0.Width != img1.Width || img0.Height != img1.Height)
 			throw new InvalidOperationException("补帧对尺寸不一致");

@@ -1,0 +1,56 @@
+--- a/alh_flow_dis.h
++++ b/alh_flow_dis.h
+@@ -634,4 +634,20 @@
+                             }
+                         }
++                        // ALH Pro Mobile: retry poorly matched coarse patches at
++                        // larger displacements. Require a clear improvement so
++                        // repeated textures do not displace a good local match.
++                        if (best.cost > 8.f && l >= 2) {
++                            const int reach = R + 3;
++                            const float accept = std::min(5.f, best.cost * 0.45f);
++                            for (int dy = -reach; dy <= reach; ++dy) {
++                                for (int dx = -reach; dx <= reach; ++dx) {
++                                    if (std::abs(dx) <= R && std::abs(dy) <= R) continue;
++                                    float c = dis_patch_cost_int(a, b, px, py, dx, dy);
++                                    c += 0.08f * (float)(std::abs(dx) + std::abs(dy));
++                                    if (c < accept && c < best.cost)
++                                        best = {Vec2{(float)dx, (float)dy}, c};
++                                }
++                            }
++                        }
+                         patches[(size_t)j * cols + i] = best;
+                     } else {
+--- a/alh_flow_v4.h
++++ b/alh_flow_v4.h
+@@ -455,8 +455,12 @@
+                 const float occGate = smoothstep_v5(0.32f, 0.85f, occDiff);
+ 
+-                const float wTraj0 = fast_exp_neg(e0 * (1.f / 14.f)) * (vis0 + 0.15f);
+-                const float wTraj1 = fast_exp_neg(e1 * (1.f / 14.f)) * (vis1 + 0.15f);
++                // ALH Pro Mobile: normalize relative costs before exponentiation.
++                // At high contrast both absolute weights could underflow and push
++                // the interpolated luma towards black, even for two bright inputs.
++                const float bestError = std::min(e0, e1);
++                const float wTraj0 = fast_exp_neg((e0 - bestError) * (1.f / 14.f)) * (vis0 + 0.15f);
++                const float wTraj1 = fast_exp_neg((e1 - bestError) * (1.f / 14.f)) * (vis1 + 0.15f);
+                 const float symColor = (wTraj0 * (t1 * pA0 + t0 * pB0) + wTraj1 * (t1 * pA1 + t0 * pB1)) /
+-                                       (wTraj0 + wTraj1 + 1e-6f);
++                                       (wTraj0 + wTraj1);
+ 
+                 // 平方可见度连续单侧主导：单侧遮挡区干净取未遮挡清晰原画，零 50% 双影鬼影！
+--- a/alhift.cpp
++++ b/alhift.cpp
+@@ -535,5 +535,11 @@
+ 
+     const bool staticGuard = E->t.static_guard && near && !changes.local;
+-    if (staticGuard || changes.uniformFade) {
++    // ALH Pro Mobile: the host owns cuts. A large flat luminance change
++    // has no motion cues and must follow the requested phase, also at 3x/4x.
++    const size_t pixels = (size_t)W * H;
++    const bool flatFade = !near && !E->t.scene_cut &&
++        std::all_of(y0, y0 + pixels, [y0](uint8_t v) { return v == *y0; }) &&
++        std::all_of(y1, y1 + pixels, [y1](uint8_t v) { return v == *y1; });
++    if (staticGuard || changes.uniformFade || flatFade) {
+         for (int i = 0; i < n_out; ++i) {
+             const float t = times ? clampf(times[i], 0.001f, 0.999f)

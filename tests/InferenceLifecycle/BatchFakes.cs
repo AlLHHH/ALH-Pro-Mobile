@@ -46,5 +46,6 @@ internal static class AppDebug
     internal static bool Active;
     internal static void MarkTask(bool running) => Active = running;
     internal static void Log(string text) { }
+    internal static void LogD(string text) { }
     internal static void LogException(string stage, Exception error) { }
 }
