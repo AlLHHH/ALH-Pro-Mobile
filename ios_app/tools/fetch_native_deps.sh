@@ -72,3 +72,18 @@ if [ "${1:-}" = "--linux" ]; then
   echo "linux ncnn in native_tests/.ncnn-linux/"
 fi
 echo "done: $(du -sh ios/Frameworks | cut -f1) in ios/Frameworks"
+
+# Upstream 1.1.1 models not yet in the fork's main: fetch pinned from
+# upstream commit 2acf414 (ArtCNN 动漫轻量 + lsdir video x2 param).
+UPX="https://raw.githubusercontent.com/AlLHHH/ALH-Pro-Mobile/2acf4148b02cb26de8969d5d48155418736f3405/ALHProMobile/Assets/models/upx"
+mkdir -p models/upx
+fetch_model() { # file sha256
+  if [ ! -f "models/upx/$1" ]; then curl -fL -o "models/upx/$1" "$UPX/$1"; fi
+  echo "$2  models/upx/$1" | sha256sum -c - >/dev/null || { echo "SHA-256 mismatch for $1" >&2; exit 1; }
+}
+fetch_model artcnn_c4f32_ds_x2.ncnn.bin 79cdb2d5764b4e8c648d6cbf28b5e8d9dedd2b0bea613f21f81b659106109651
+fetch_model artcnn_c4f32_ds_x2.ncnn.param 43eb26e630b823f5e7169a5462443be72d62e15e3eb2542896c3cdfba0e41cdf
+fetch_model artcnn_c4f32_ds_x4.ncnn.bin c6f082a85a53c2947d9ec6a9e487e8bead47db0533bf67abdfcf3db84ec674da
+fetch_model artcnn_c4f32_ds_x4.ncnn.param fda93f8a23a57ccdb10c60a24e20791c2f831097a0f7ef021d3d7fe0ff6a31cd
+fetch_model lsdir_compact_r3_video_x2.ncnn.param 969e675a62d2625a0ad9752ec8198402f527308e053af16b5dfc455cf7b159e4
+echo "upstream 1.1.1 models ready"

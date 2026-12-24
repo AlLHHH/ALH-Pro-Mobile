@@ -48,7 +48,7 @@ struct ModelSpec {
 
 // UpscaleService.ModelList (photo 0..4). Video kind uses index 0/1 of the
 // same list (general / anime), matching VideoModelIndex upstream.
-const ModelSpec kPhotoModels[5] = {
+const ModelSpec kPhotoModels[6] = {
     {"upx/realesr_general_x4v3.ncnn.param", "upx/realesr_general_x4v3.ncnn.bin",
      nullptr, nullptr, false, 0, 0, 32},
     {"upx/realesr_animevideov3_x4.ncnn.param", "upx/realesr_animevideov3_x4.ncnn.bin",
@@ -61,6 +61,10 @@ const ModelSpec kPhotoModels[5] = {
      nullptr, nullptr, true, 19, 384, 32},
     {"upx/realesrgan-x4plus.param", "upx/realesrgan-x4plus.bin",
      nullptr, nullptr, false, 0, 192, 32},
+    // 1.1.1 动漫轻量 ArtCNN C4F32_DS: native x4 + x2 graphs.
+    {"upx/artcnn_c4f32_ds_x4.ncnn.param", "upx/artcnn_c4f32_ds_x4.ncnn.bin",
+     "upx/artcnn_c4f32_ds_x2.ncnn.param", "upx/artcnn_c4f32_ds_x2.ncnn.bin",
+     false, 0, 0, 16},
 };
 // Video-only general 2x graph (4x trunk + in-graph bicubic halving).
 const char* kGeneralVideoX2Param = "upx/realesr_general_x4v3_video_x2.ncnn.param";
@@ -929,7 +933,7 @@ void alhios_reset_sessions(void) {
 }
 
 int alhios_photo_model_native_scale(int model) {
-    if (model < 0 || model > 4) return 0;
+    if (model < 0 || model > 5) return 0;
     return 4; // every ModelList entry is native 4x (x2 graphs are variants)
 }
 
@@ -940,9 +944,9 @@ int alhios_upscale_rgba(int kind, int model, int scale, int tile_cap,
     if (!in_rgba || !out_rgba || w <= 0 || h <= 0) return ALHIOS_ERR_ARG;
     if (scale < 2 || scale > 4) return ALHIOS_ERR_ARG;
     if (kind == 0) {
-        if (model < 0 || model > 4) return ALHIOS_ERR_ARG;
+        if (model < 0 || model > 5) return ALHIOS_ERR_ARG;
     } else if (kind == 1) {
-        if (model < 0 || model > 1) return ALHIOS_ERR_ARG;
+        if (model < 0 || model > 5 || model == 3 || model == 4) return ALHIOS_ERR_ARG;
     } else {
         return ALHIOS_ERR_ARG;
     }
@@ -969,6 +973,10 @@ int alhios_upscale_rgba(int kind, int model, int scale, int tile_cap,
     if (scale == 2 && spec.x2_param) {
         job.param_rel = spec.x2_param;
         job.bin_rel = spec.x2_bin;
+        job.native = 2;
+    } else if (scale == 2 && kind == 1 && model == 2) {
+        job.param_rel = "upx/lsdir_compact_r3_video_x2.ncnn.param";
+        job.bin_rel = spec.bin;
         job.native = 2;
     } else if (scale == 2 && kind == 1 && model == 0) {
         job.param_rel = kGeneralVideoX2Param;

@@ -44,6 +44,65 @@ class FakeEngine extends Engine {
 
 void main() {
   test(
+    'RIFE is the default unless ALH is explicitly available and selected',
+    () {
+      for (final old in [null, 0, -1, 2, 99, '1', 1.0, true]) {
+        final p = FakeEngine().prefs..['engine'] = old;
+        expect(snapshot(1, p, defaults, [])['spec']['InterpEngine'], 0);
+      }
+      final p = FakeEngine().prefs..remove('engine');
+      expect(snapshot(1, p, defaults, [])['spec']['InterpEngine'], 0);
+      expect(interpolationEngine(1, hasAlh: false), 0);
+      p['engine'] = 1;
+      final spec = snapshot(1, p, defaults, [])['spec'];
+      p['engine'] = 0;
+      expect(spec['InterpEngine'], 1);
+      expect(snapshot(1, p, defaults, [])['spec']['InterpEngine'], 0);
+    },
+  );
+  test(
+    'video defaults to general and only accepts its four compact networks',
+    () {
+      for (final id in [null, -1, 0, 1, 2, 3, 4, 5, '2', false]) {
+        final p = FakeEngine().prefs..['videoModel'] = id;
+        expect(
+          snapshot(2, p, defaults, [])['spec']['UpscaleModel'],
+          id is int && id >= 0 && id <= 4 ? (id == 4 ? 3 : id) : 0,
+        );
+      }
+    },
+  );
+  testWidgets(
+    'missing engine opens RIFE, model changes stay on their own page',
+    (t) async {
+      final api = FakeEngine();
+      api.prefs.remove('engine');
+      api.prefs.remove('videoModel');
+      await t.pumpWidget(Studio(engine: api));
+      await t.pumpAndSettle();
+      await t.tap(find.text('视频补帧').last);
+      await t.pumpAndSettle();
+      expect(find.text('均衡'), findsOneWidget);
+      await t.tap(find.text('ALH Frame'));
+      await t.pumpAndSettle();
+      expect(find.text('Lite'), findsOneWidget);
+      await t.tap(find.text('RIFE'));
+      await t.pumpAndSettle();
+      expect(api.last['engine'], 0);
+      await t.tap(find.text('视频超分').last);
+      await t.pumpAndSettle();
+      expect(find.byTooltip('超分模型说明'), findsOneWidget);
+      for (final option in {'细节': 2, '动漫轻量': 3}.entries) {
+        await t.tap(find.text('超分模型'));
+        await t.pumpAndSettle();
+        await t.tap(find.widgetWithText(ListTile, option.key));
+        await t.pumpAndSettle();
+        expect(api.last['videoModel'], option.value);
+      }
+      expect(api.prefs['photoModel'], 0);
+    },
+  );
+  test(
     'video tile and audio defaults survive legacy and broken preferences',
     () {
       for (final value in [

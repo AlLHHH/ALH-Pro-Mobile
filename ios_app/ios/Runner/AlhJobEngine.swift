@@ -732,7 +732,7 @@ final class AlhJobEngine {
       while let (frame, pts) = try reader.nextFrame() {
         try control.waitIfPaused()
         var upscaled = try AlhNative.upscale(
-          kind: 1, model: spec.upscaleModel, scale: spec.upscaleScale,
+          kind: 1, model: spec.upscaleModel == 3 ? 5 : spec.upscaleModel, scale: spec.upscaleScale,
           tileCap: spec.upscaleTileSize, frame: frame, control: control)
         if upscaled.width != plan.fitW || upscaled.height != plan.fitH {
           upscaled = try AlhNative.resize(frame: upscaled, toWidth: plan.fitW,

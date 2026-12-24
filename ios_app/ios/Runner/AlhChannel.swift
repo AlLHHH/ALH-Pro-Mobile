@@ -1,6 +1,7 @@
 import AVFoundation
 import Flutter
 import Photos
+import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
 import UserNotifications
@@ -13,7 +14,7 @@ import UserNotifications
 // The processing job itself lives in AlhJobEngine.swift (state machine,
 // approval, notifications) on top of AlhMedia.swift (AVFoundation IO and
 // the shared native C ABI). This file only translates the channel contract.
-final class AlhChannel: NSObject, UIDocumentPickerDelegate {
+final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
   static let shared = AlhChannel()
 
   private let defaults = UserDefaults.standard
@@ -102,9 +103,8 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
     case "init":
       reply([
         "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0",
-        "announcement": defaults.string(forKey: "flutter_release_announcement") ?? "",
-        "showChanges": defaults.string(forKey: "flutter_release_notes_seen") !=
-          (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.1.0"),
+        "announcement": "", // iOS updates are independent of upstream Android releases
+"showChanges": false,
         "agreement": defaults.string(forKey: "disclaimer_accepted") != "6",
         "qqGroup": "767832870",
         "terms": [
@@ -158,7 +158,10 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
     case "logs":
       reply(AlhLog.shared.recent(100))
     case "cache":
-      reply(cacheSizeText())
+      DispatchQueue.global(qos: .utility).async { [weak self] in
+        let text = self?.cacheSizeText() ?? "0 KB"
+        DispatchQueue.main.async { reply(text) }
+      }
     case "clean":
       if AlhJobEngine.shared.isBusy {
         fail("请先结束当前任务")
@@ -180,10 +183,10 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
       reply(AlhJobEngine.shared.setPaused(paused))
     case "settings":
       writeSettings(payload)
-      // Backend/gear setters reset native sessions, so mid-job changes are
-      // persisted now and applied by the engine when the job ends
-      // (FlutterEndpoint pending-settings semantics).
-      if !AlhJobEngine.shared.isBusy {
+      // Only backend/gear touch native sessions. Selector changes
+      // (scale/export/extra...) must not poke C++ on every tap.
+      if !AlhJobEngine.shared.isBusy,
+         payload["backend"] != nil || payload["gear"] != nil {
         AlhNative.applySettingsFromDefaults()
       }
       reply(true)
@@ -231,8 +234,8 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
       "logs": boolValue("show_log_panel", true),
       "backend": intValue("inference_backend", 0),
       "gear": max(1, min(3, intValue("perf_gear", 2))),
-      "photoModel": intValue("upscale_model", 0),
-      "videoModel": intValue("video_model", 1),
+      "photoModel": max(0, min(5, intValue("upscale_model", 0))),
+      "videoModel": { let v = intValue("video_model", 1); return v == 4 ? 3 : max(0, min(3, v)) }(),
       "repair": intValue("blur_repair_mode", 0),
       "engine": alhClamp(intValue("interp_engine", 0), 0, 1),
       "tier": max(0, min(2, intValue("alh_tier", 1))),
@@ -245,8 +248,8 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
     let intKeys: [String: (String, Int)] = [
       "theme": ("theme_mode", 2),
       "backend": ("inference_backend", 2),
-      "photoModel": ("upscale_model", 4),
-      "videoModel": ("video_model", 1),
+      "photoModel": ("upscale_model", 5),
+      "videoModel": ("video_model", 3),
       "repair": ("blur_repair_mode", 5),
       "tier": ("alh_tier", 2),
       "rife": ("interp_model", 1),
@@ -327,7 +330,7 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
   }
 
   private func isReleaseURL(_ url: String) -> Bool {
-    let releases = "https://github.com/AlLHHH/ALH-Pro-Mobile/releases"
+    let releases = "https://github.com/yydxin/ALH-Pro-Mobile/releases"
     if url == releases { return true }
     let pattern = "^\(NSRegularExpression.escapedPattern(for: releases))/tag/[vV]?[0-9]{1,9}(\\.[0-9]{1,9}){2}$"
     return url.range(of: pattern, options: .regularExpression) != nil
@@ -351,17 +354,57 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate {
       .rootViewController
   }
 
+  // User asked for the Photos library directly (not Files): image page
+  // picks images, video pages pick videos, multi-select, copied to temp.
   private func pick(images: Bool, _ result: @escaping FlutterResult) {
     guard pickResult == nil else {
       result(FlutterError(code: "busy", message: "请先完成上一次选择", details: nil))
       return
     }
-    let types: [UTType] = images ? [.image] : [.movie, .video]
-    let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
-    picker.allowsMultipleSelection = true
+    var config = PHPickerConfiguration(photoLibrary: .shared())
+    config.selectionLimit = 0
+    config.filter = images ? .images : .videos
+    config.preferredAssetRepresentationMode = .current
+    let picker = PHPickerViewController(configuration: config)
     picker.delegate = self
     pickResult = result
     topViewController()?.present(picker, animated: true)
+  }
+
+  func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+    picker.dismiss(animated: true)
+    guard let pickResult else { return }
+    self.pickResult = nil
+    if results.isEmpty { pickResult(nil); return }
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var items: [Int: [String: Any]] = [:]
+    for (index, item) in results.enumerated() {
+      let provider = item.itemProvider
+      let typeID = provider.registeredTypeIdentifiers.first {
+        UTType($0)?.conforms(to: .image) == true || UTType($0)?.conforms(to: .movie) == true
+      } ?? provider.registeredTypeIdentifiers.first
+      guard let typeID else { continue }
+      group.enter()
+      provider.loadFileRepresentation(forTypeIdentifier: typeID) { url, _ in
+        defer { group.leave() }
+        guard let url else { return }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("alh-picked", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let name = provider.suggestedName ?? url.lastPathComponent
+        let ext = (name as NSString).pathExtension.isEmpty ? url.pathExtension : (name as NSString).pathExtension
+        let base = ((name as NSString).deletingPathExtension.isEmpty ? "media" : (name as NSString).deletingPathExtension)
+        let dest = dir.appendingPathComponent("\(UUID().uuidString)-\(base).\(ext)")
+        do {
+          try FileManager.default.copyItem(at: url, to: dest)
+          let size = (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? NSNumber)?.int64Value ?? 0
+          lock.lock(); items[index] = ["uri": dest.absoluteString, "name": dest.lastPathComponent, "size": size]; lock.unlock()
+        } catch { }
+      }
+    }
+    group.notify(queue: .main) {
+      pickResult(items.keys.sorted().compactMap { items[$0] })
+    }
   }
 
   func documentPicker(_ controller: UIDocumentPickerViewController,

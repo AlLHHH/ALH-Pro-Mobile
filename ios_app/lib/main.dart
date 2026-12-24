@@ -14,7 +14,7 @@ import 'page_slide.dart';
 import 'support_panel.dart';
 import 'settings_help.dart';
 
-const fallbackVersion = '1.1.0';
+const fallbackVersion = '1.1.1';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -23,6 +23,7 @@ void main() {
       'ALH Pro 手机版': 'LICENSE',
       '第三方组件与模型': 'THIRD_PARTY_NOTICES.md',
       '4xLSDIRCompactR3': 'CC-BY-4.0.txt',
+      'ArtCNN C4F32_DS': 'ArtCNN.txt',
       'ReLinker': 'ReLinker.txt',
       'Flutter SDK': 'Flutter.txt',
       'Kvazaar': 'Kvazaar-LICENSE.txt',
@@ -133,11 +134,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   Future<void> init() async {
     try {
-      // iOS port: bound the wait so a channel that never replies surfaces
-      // as a visible retry error instead of a blank launch page forever.
-      final value = await api
-          .call('init')
-          .timeout(const Duration(seconds: 10));
+      final value = await api.call('init').timeout(const Duration(seconds: 10)); // iOS: visible retry instead of blank
       if (!mounted) return;
       setState(() {
         failure = null;
@@ -150,6 +147,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           cached: saved != null,
         );
         prefs = info['prefs'];
+        prefs['videoModel'] = videoModel(prefs['videoModel']);
+        prefs['engine'] = interpolationEngine(
+          prefs['engine'],
+          hasAlh: info['alh'] == true,
+        );
         acceptStatus(MapData.from(info['status']));
         x = readOptions(info['extra']);
         if (running && job['page'] is int)
@@ -853,8 +855,6 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                               ),
                             )
                           : prefs.isEmpty
-                          // iOS port: visible loading state instead of a
-                          // blank page while init is in flight.
                           ? const Center(child: Text('正在启动…'))
                           : agreement
                           ? terms(true)
@@ -1143,7 +1143,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   select(
                     '超分模型',
                     'photoModel',
-                    const ['通用', '动漫', '细节', '高清', '超高清'],
+                    const ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量'],
                     sheet: true,
                     details: const [
                       'realesr-general-x4v3',
@@ -1151,6 +1151,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                       '4xLSDIRCompactR3',
                       'Real-CUGAN up4x-denoise3x',
                       'Real-ESRGAN x4plus',
+                      'ArtCNN C4F32_DS',
                     ],
                   ),
                   Choice(
@@ -1174,7 +1175,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     ),
                   ),
                 ] else if (interp) ...[
-                  if (info['alh'])
+                  if (info['alh'] == true)
                     select('补帧算法', 'engine', ['RIFE', 'ALH Frame']),
                   Swap(
                     contentKey: prefs['engine'],
@@ -1214,7 +1215,19 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     child: slider('转场阈值', 'sceneCut', 0, 100, 100),
                   ),
                 ] else ...[
-                  select('超分模型', 'videoModel', ['通用', '动漫']),
+                  select(
+                    '超分模型',
+                    'videoModel',
+                    const ['通用', '动漫', '细节', '动漫轻量'],
+                    sheet: true,
+                    details: const [
+                      'realesr-general-x4v3',
+                      'realesr-animevideov3',
+                      '4xLSDIRCompactR3',
+                      'ArtCNN C4F32_DS',
+                    ],
+                    help: () => showHelp(nav.currentContext!, videoModelHelp),
+                  ),
                   select('分块大小', 'videoTile', [
                     for (final size in videoTiles)
                       size == 0 ? '自动' : '$size × $size px',
@@ -1448,7 +1461,14 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         '运行日志',
         ListView(
           padding: const EdgeInsets.all(16),
-          children: [SelectableText(text.isEmpty ? '暂无日志' : text)],
+          children: [
+            Text(
+              '版本 ${info['version'] ?? fallbackVersion}',
+              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            const SizedBox(height: 8),
+            SelectableText(text.isEmpty ? '暂无日志' : text),
+          ],
         ),
       );
     }
@@ -1711,6 +1731,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                           if (mounted)
                             setState(() {
                               prefs = v;
+                              prefs['engine'] = 0;
                               x = {
                                 ...defaults,
                                 'muteUpdates': x['muteUpdates'],

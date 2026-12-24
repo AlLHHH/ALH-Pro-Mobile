@@ -190,6 +190,7 @@ void main() {
       expect(installedNotes('1.0.1'), isNot(contains('超高清')));
       expect(installedNotes('1.0.2'), contains('超高清'));
       expect(installedNotes('1.0.2'), contains('ALH Frame 升级到 5.1'));
+      expect(installedNotes('1.1.1'), contains('原生 2× 模型'));
       expect(installedNotes('2.0.0'), isNot(contains('超高清')));
     },
   );
@@ -216,6 +217,17 @@ void main() {
       expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
     },
   );
+  testWidgets('1.1.1 shows its local notes once', (t) async {
+    final d = UpdateDevice()
+      ..version = '1.1.1'
+      ..showChanges = true
+      ..release = stable('v1.1.0');
+    await launch(t, d);
+    expect(find.text('更新详情  1.1.1'), findsOneWidget);
+    expect(find.textContaining('原生 2× 模型', findRichText: true), findsWidgets);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
 
   test('Atom fallback selects exact redirect tag in out of order feeds', () {
     String entry(String tag, String text) =>

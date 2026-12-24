@@ -2,7 +2,9 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-const _repo = 'AlLHHH/ALH-Pro-Mobile';
+// iOS port: update checks point at the fork, never upstream Android
+// releases, so upstream releases do not prompt iOS users.
+const _repo = 'yydxin/ALH-Pro-Mobile';
 const releasesUrl = 'https://github.com/$_repo/releases';
 const mirrorHost = 'gh-proxy.com';
 final _stableTag = RegExp(r'^[vV]?(\d{1,9})\.(\d{1,9})\.(\d{1,9})$');

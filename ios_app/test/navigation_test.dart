@@ -116,7 +116,7 @@ void main() {
           of: find.byType(BottomSheet),
           matching: find.byType(ListTile),
         ),
-        findsNWidgets(5),
+        findsNWidgets(6),
       );
       expect(
         t.widget<ListTile>(find.widgetWithText(ListTile, '通用')).selected,
@@ -128,6 +128,7 @@ void main() {
         '细节': '4xLSDIRCompactR3',
         '高清': 'Real-CUGAN up4x-denoise3x',
         '超高清': 'Real-ESRGAN x4plus',
+        '动漫轻量': 'ArtCNN C4F32_DS',
       }.entries) {
         final row = find.widgetWithText(ListTile, entry.key);
         final detail = find.descendant(
@@ -135,6 +136,8 @@ void main() {
           matching: find.text(entry.value),
         );
         expect(t.widget<Text>(detail).style!.fontSize, lessThan(16));
+        final name = find.descendant(of: row, matching: find.text(entry.key));
+        expect(t.getSize(name).height, lessThan(32), reason: entry.key);
       }
       await tap(t, 'Real-ESRGAN x4plus');
       expect(find.byType(BottomSheet), findsNothing);
@@ -165,15 +168,22 @@ void main() {
     (t) async {
       final api = await start(t, height: 460);
       await tap(t, '超分模型');
-      for (final label in ['细节', '动漫', '通用', '超高清']) {
+      for (final label in ['动漫轻量', '细节', '动漫', '通用', '超高清']) {
         final option = find.widgetWithText(ListTile, label);
+        final list = find
+            .descendant(
+              of: find.byType(BottomSheet),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        await t.scrollUntilVisible(option, 95, scrollable: list);
         await t.ensureVisible(option);
         await t.pumpAndSettle();
         await t.tap(option);
         await t.pumpAndSettle();
         expect(
           api.prefs['photoModel'],
-          ['通用', '动漫', '细节', '高清', '超高清'].indexOf(label),
+          ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量'].indexOf(label),
         );
         expect(api.prefs['videoModel'], 1);
         if (label != '超高清') await tap(t, '超分模型');

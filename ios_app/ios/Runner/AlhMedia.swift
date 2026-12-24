@@ -255,7 +255,7 @@ struct AlhSpec {
     page = intOf(payload, "page", -1)
     files = (payload["files"] as? [Any] ?? []).compactMap { $0 as? String }
     jpeg = boolOf(payload, "jpeg", false)
-    photoModel = alhClamp(intOf(payload, "photoModel", 0), 0, 4)
+    photoModel = alhClamp(intOf(payload, "photoModel", 0), 0, 5)
     repair = alhClamp(intOf(payload, "repair", 0), 0, 5)
 
     let spec = payload["spec"] as? [String: Any] ?? [:]
@@ -287,7 +287,7 @@ struct AlhSpec {
     detail = alhClamp(intOf(spec, "Detail", 0), 0, 100)
     deblur = alhClamp(intOf(spec, "Deblur", 0), 0, 100)
 
-    upscaleModel = alhClamp(intOf(spec, "UpscaleModel", 0), 0, 1)
+    upscaleModel = { let v = intOf(spec, "UpscaleModel", 0); return v == 4 ? 3 : alhClamp(v, 0, 3) }()
     upscaleTileSize = alhClamp(intOf(spec, "UpscaleTileSize", 0), 0, 1024)
     keepAudio = boolOf(spec, "KeepAudio", true)
 

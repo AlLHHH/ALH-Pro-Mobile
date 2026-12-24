@@ -322,8 +322,34 @@ class Panel extends StatelessWidget {
   }
 }
 
+Widget _choiceLabel(BuildContext context, String label, VoidCallback? onHelp) {
+  final s = Theme.of(context).colorScheme;
+  final labelText = Text(label, style: const TextStyle(fontSize: 15));
+  final text = onHelp == null
+      ? labelText
+      : Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(child: labelText),
+            IconButton(
+              tooltip: '${label}说明',
+              onPressed: onHelp,
+              constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
+              padding: EdgeInsets.zero,
+              icon: Icon(
+                Icons.help_outline_rounded,
+                size: 19,
+                color: s.onSurfaceVariant,
+              ),
+            ),
+          ],
+        );
+  return text;
+}
+
 class Line extends StatelessWidget {
-  const Line(this.label, {super.key, this.value, this.tap});
+  const Line(this.label, {super.key, this.value, this.tap, this.onHelp});
+  final VoidCallback? onHelp;
   final String label;
   final String? value;
   final VoidCallback? tap;
@@ -335,7 +361,7 @@ class Line extends StatelessWidget {
       constraints: const BoxConstraints(minHeight: 50),
       child: Row(
         children: [
-          Expanded(child: Text(label, style: const TextStyle(fontSize: 15))),
+          Expanded(child: _choiceLabel(context, label, onHelp)),
           if (value != null)
             Flexible(
               child: Align(
@@ -445,6 +471,7 @@ class Choice extends StatelessWidget {
       return Line(
         label,
         value: items[index],
+        onHelp: onHelp,
         tap: () async {
           final picked = await showPanelSheet<int>(
             context: context,
@@ -476,7 +503,7 @@ class Choice extends StatelessWidget {
                                 SizedBox(
                                   width:
                                       MediaQuery.textScalerOf(c).scale(16) *
-                                      3.1,
+                                      4.25,
                                   child: Text(
                                     items[i],
                                     style: const TextStyle(fontSize: 16),
@@ -519,29 +546,7 @@ class Choice extends StatelessWidget {
             onChanged: onChanged,
             bounce: BounceMotion.of(ctx),
           );
-          final labelText = Text(label, style: const TextStyle(fontSize: 15));
-          final text = onHelp == null
-              ? labelText
-              : Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Flexible(child: labelText),
-                    IconButton(
-                      tooltip: '${label}说明',
-                      onPressed: onHelp,
-                      constraints: const BoxConstraints(
-                        minWidth: 42,
-                        minHeight: 42,
-                      ),
-                      padding: EdgeInsets.zero,
-                      icon: Icon(
-                        Icons.help_outline_rounded,
-                        size: 19,
-                        color: s.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                );
+          final text = _choiceLabel(context, label, onHelp);
           return stack
               ? Column(
                   crossAxisAlignment: CrossAxisAlignment.start,

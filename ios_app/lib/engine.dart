@@ -120,6 +120,13 @@ MapData restoreOptions(MapData saved) {
   return options;
 }
 
+// The native preference, not the extras map, owns the algorithm choice.
+int interpolationEngine(Object? value, {bool hasAlh = true}) =>
+    hasAlh && value is int && value == 1 ? 1 : 0;
+
+int videoModel(Object? value) =>
+    value is int && value >= 0 && value <= 4 ? (value == 4 ? 3 : value) : 0;
+
 MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
   final scale = 2 + (x['scale$page'] as int);
   final half = prefs['rife'] == 0 && prefs['quality'] == 2;
@@ -150,13 +157,13 @@ MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
         'HighQuality': (x['export$page'] as int) >= 2,
       },
       if (page == 2) ...{
-        'UpscaleModel': prefs['videoModel'],
+        'UpscaleModel': videoModel(prefs['videoModel']),
         'UpscaleTileSize': videoTiles[x['videoTile'] as int],
         'KeepAudio': x['keepAudio'],
       },
       if (page == 1) ...{
         'InterpFactor': scale,
-        'InterpEngine': prefs['engine'],
+        'InterpEngine': interpolationEngine(prefs['engine']),
         'AlhTier': prefs['tier'],
         'RifeModel': prefs['rife'],
         'RifeQuality': prefs['quality'] == 1 ? 1 : 0,
