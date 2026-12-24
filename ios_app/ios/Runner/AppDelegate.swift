@@ -12,7 +12,10 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
-    guard let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "AlhChannel") else { return }
-    AlhChannel.register(messenger: registrar.messenger())
+    // Register on the application registrar's messenger directly: it is
+    // non-optional, unlike registrar(forPlugin:) which can return nil and
+    // would silently leave the alh/mobile channel unregistered (Dart init
+    // then never completes and the UI stays on the blank launch page).
+    AlhChannel.register(messenger: engineBridge.applicationRegistrar.messenger())
   }
 }

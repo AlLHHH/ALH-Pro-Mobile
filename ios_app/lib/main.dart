@@ -133,7 +133,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   Future<void> init() async {
     try {
-      final value = await api.call('init');
+      // iOS port: bound the wait so a channel that never replies surfaces
+      // as a visible retry error instead of a blank launch page forever.
+      final value = await api
+          .call('init')
+          .timeout(const Duration(seconds: 10));
       if (!mounted) return;
       setState(() {
         failure = null;
@@ -849,7 +853,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                               ),
                             )
                           : prefs.isEmpty
-                          ? const SizedBox.expand()
+                          // iOS port: visible loading state instead of a
+                          // blank page while init is in flight.
+                          ? const Center(child: Text('正在启动…'))
                           : agreement
                           ? terms(true)
                           : Builder(builder: home),
