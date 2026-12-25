@@ -89,7 +89,16 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
     }()
 
     func reply(_ value: Any) {
-      if let data = try? JSONSerialization.data(withJSONObject: value),
+      // Several methods reply with a bare string/bool (cache size, accept,
+      // settings...). Without .fragmentsAllowed, JSONSerialization raises
+      // an uncatchable NSException on a top-level fragment and kills the app.
+      guard JSONSerialization.isValidJSONObject(value)
+              || value is String || value is Bool || value is NSNumber else {
+        result(FlutterError(code: "ios", message: "响应编码失败", details: nil))
+        return
+      }
+      if let data = try? JSONSerialization.data(withJSONObject: value,
+                                                 options: [.fragmentsAllowed]),
          let text = String(data: data, encoding: .utf8) {
         result(text)
       } else {
@@ -150,7 +159,7 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
            let object = try? JSONSerialization.jsonObject(with: data),
            let dict = object as? [String: Any] { options = dict }
         options["muteUpdates"] = mute
-        if let data = try? JSONSerialization.data(withJSONObject: options),
+        if let data = try? JSONSerialization.data(withJSONObject: options, options: [.fragmentsAllowed]),
            let text = String(data: data, encoding: .utf8) {
           defaults.set(text, forKey: "flutter_options_v1")
         }
@@ -278,7 +287,7 @@ final class AlhChannel: NSObject, UIDocumentPickerDelegate, PHPickerViewControll
         // Only a JSON object may be stored; anything else would break
         // Dart readOptions on next launch.
         if value is [String: Any],
-           let data = try? JSONSerialization.data(withJSONObject: value),
+           let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]),
            let text = String(data: data, encoding: .utf8) {
           defaults.set(text, forKey: "flutter_options_v1")
         }
