@@ -961,7 +961,7 @@ public static class RifeService
 		}
 	}
 
-	private static SKBitmap? RunCoreNcnn(NcnnNet net, SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, int quality, CancellationToken ct, RifeInputPair? pair)
+	private static SKBitmap? RunCoreNcnn(NcnnNet net, SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, int quality, CancellationToken ct, RifeInputPair? pair, bool deferUpscale = false)
 	{
 		if (time <= 0.0001f)
 		{
@@ -1041,7 +1041,7 @@ public static class RifeService
 			SKBitmap frame = FrameFromPadded(array, ow3, oh3, w, h);
 			try
 			{
-				if (w != width || h != height)
+				if (!deferUpscale && (w != width || h != height))
 				{
 					var scaled = ScaleTo(frame, width, height);
 					frame.Dispose();
@@ -1103,15 +1103,15 @@ public static class RifeService
 	}
 
 	public static SKBitmap? InterpBitmap(SKBitmap img0, SKBitmap img1, float time, CancellationToken ct = default)
-		=> InterpBitmap(img0, img1, time, ct, null);
+		=> InterpBitmap(img0, img1, time, ct, null, false);
 
-	internal static SKBitmap InterpBitmap(SKBitmap img0, SKBitmap img1, float time, CancellationToken ct, RifeInputPair? pair)
+	internal static SKBitmap InterpBitmap(SKBitmap img0, SKBitmap img1, float time, CancellationToken ct, RifeInputPair? pair, bool deferUpscale = false)
 	{
 		EnterInfer();
 		try
 		{
 			ct.ThrowIfCancellationRequested();
-			return InterpCoreBits(img0, img1, time, null, jpeg: true, ct, pair)!;
+			return InterpCoreBits(img0, img1, time, null, jpeg: true, ct, pair, deferUpscale)!;
 		}
 		finally
 		{
@@ -1155,6 +1155,21 @@ public static class RifeService
 			}
 			long plane = (long)hp * (long)wp;
 			int bands = Math.Min(PixelWorkers(), hp);
+			if (PixFastNative.Available)
+			{
+				fixed (float* dpFixed = array)
+				{
+					nint dstPtr = (nint)dpFixed;
+					int rgbaFlag = flag ? 1 : 0;
+					Parallel.For(0, bands, delegate(int band)
+					{
+						int y0 = (int)((long)hp * (long)band / bands);
+						int y1 = (int)((long)hp * (long)(band + 1) / bands);
+						PixFastNative.alh_bgra_to_nchw_rows(pixels, rowBytes, w, h, rgbaFlag, wp, hp, dstPtr, y0, y1);
+					});
+				}
+				return array;
+			}
 			GCHandle gCHandle = GCHandle.Alloc(array, GCHandleType.Pinned);
 			try
 			{
@@ -1211,6 +1226,23 @@ public static class RifeService
 		int n = Math.Min(w, ow);
 		nint pixels = sKBitmap.GetPixels();
 		int bands = Math.Min(PixelWorkers(), h);
+		if (PixFastNative.Available)
+		{
+			fixed (float* sFixed = outp)
+			{
+				nint srcPtr = (nint)sFixed;
+				int tailW = Math.Max(0, w - n);
+				int dstStride = sKBitmap.RowBytes;
+				Parallel.For(0, bands, delegate(int band)
+				{
+					int y0 = (int)((long)h * (long)band / bands);
+					int y1 = (int)((long)h * (long)(band + 1) / bands);
+					PixFastNative.alh_nchw_to_bgra_rows(srcPtr, ow, oh, pixels, dstStride, 0, 0, 0, 0, n, h, tailW, y0, y1);
+				});
+			}
+			GC.KeepAlive(sKBitmap);
+			return sKBitmap;
+		}
 		GCHandle gCHandle = GCHandle.Alloc(outp, GCHandleType.Pinned);
 		try
 		{
@@ -1248,7 +1280,7 @@ public static class RifeService
 		}
 	}
 
-	private static SKBitmap? InterpCoreBits(SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, CancellationToken ct = default, RifeInputPair? pair = null)
+	private static SKBitmap? InterpCoreBits(SKBitmap img0, SKBitmap img1, float time, string? outputPath, bool jpeg, CancellationToken ct = default, RifeInputPair? pair = null, bool deferUpscale = false)
 	{
 		NativeProbe.RequireNcnn();
 		int qualityWanted = QualityWanted;
@@ -1285,11 +1317,12 @@ public static class RifeService
 		if (_statRan == 0) MemoryGuard.Require(plan.Budget, "RIFE");
 		else if (_statRan % 8 == 0) MemoryGuard.Require(plan.Budget / 4, "RIFE 运行余量");
 		NcnnNet net = _forceCpu ? GetCpuNcnn() : GetNcnn();
+		JobMetrics.SetDevice(net.VulkanActive ? "GPU" : "CPU");
 		while (true)
 		{
 			try
 			{
-				var result = RunCoreNcnn(net, img0, img1, time, outputPath, jpeg, qualityWanted, ct, pair);
+				var result = RunCoreNcnn(net, img0, img1, time, outputPath, jpeg, qualityWanted, ct, pair, deferUpscale);
 				Interlocked.Increment(ref _statRan);
 				return result;
 			}
@@ -1310,11 +1343,13 @@ public static class RifeService
 				if (next == RifeBackend.Full)
 				{
 					net = GetNcnn(fullOnly: true);
+					JobMetrics.SetDevice(net.VulkanActive ? "GPU" : "CPU");
 				}
 				else
 				{
 					_forceCpu = true;
 					net = GetCpuNcnn();
+					JobMetrics.SetDevice(net.VulkanActive ? "GPU" : "CPU");
 					SaveBackendCacheEntry(_activeCacheKey, useGpu: false, gpuFp16: true, net.Note + " · 实帧推理失败回退 CPU", _probeCpuMs, 0.0, "实帧异常回退CPU");
 					_backendChoiceText = "CPU(实帧异常回退)";
 					_cacheHit = false;
@@ -1339,7 +1374,30 @@ public static class RifeService
 
 	private static SKBitmap ScaleTo(SKBitmap src, int w, int h)
 	{
-		SKImageInfo sKImageInfo = new SKImageInfo(Math.Max(1, w), Math.Max(1, h), src.ColorType, src.AlphaType);
+		int tw = Math.Max(1, w);
+		int th = Math.Max(1, h);
+		if (PixFastNative.Available && src.ColorType == SKColorType.Bgra8888 && src.AlphaType == SKAlphaType.Opaque)
+		{
+			SKBitmap dst = new SKBitmap(new SKImageInfo(tw, th, SKColorType.Bgra8888, SKAlphaType.Opaque));
+			nint srcPtr = src.GetPixels();
+			nint dstPtr = dst.GetPixels();
+			int srcW = src.Width;
+			int srcH = src.Height;
+			int srcStride = src.RowBytes;
+			int dstStride = dst.RowBytes;
+			int workers = Math.Clamp(PixelWorkers(), 2, 6);
+			int bands = Math.Min(workers, th);
+			Parallel.For(0, bands, delegate(int band)
+			{
+				int y0 = (int)((long)th * (long)band / bands);
+				int y1 = (int)((long)th * (long)(band + 1) / bands);
+				PixFastNative.alh_resize_bgra_rows(srcPtr, srcW, srcH, srcStride, dstPtr, tw, th, dstStride, y0, y1);
+			});
+			GC.KeepAlive(src);
+			GC.KeepAlive(dst);
+			return dst;
+		}
+		SKImageInfo sKImageInfo = new SKImageInfo(tw, th, src.ColorType, src.AlphaType);
 		return src.Resize(sKImageInfo, SKFilterQuality.Medium) ?? throw new InvalidOperationException($"帧缩放失败: {src.Width}×{src.Height} → {w}×{h}");
 	}
 

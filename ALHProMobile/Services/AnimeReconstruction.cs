@@ -115,12 +115,16 @@ internal static class AnimeReconstruction
                     for (int x = 0; x < width; x++)
                     {
                         int sum = 0, blue = 0, green = 0, red = 0;
+                        int minLuma = 255, maxLuma = 0;
                         for (int j = 0; j < scale; j++)
                         {
                             int pos = (sy * scale + j) * outputStride + x * scale * 4;
                             for (int k = 0; k < scale; k++, pos += 4)
                             {
-                                sum += Luma(output, pos);
+                                int yVal = Luma(output, pos);
+                                sum += yVal;
+                                if (yVal < minLuma) minLuma = yVal;
+                                if (yVal > maxLuma) maxLuma = yVal;
                                 blue += output[pos];
                                 green += output[pos + 1];
                                 red += output[pos + 2];
@@ -128,9 +132,15 @@ internal static class AnimeReconstruction
                         }
                         int area = scale * scale;
                         int difference = Luma(input, x * 4) - (sum + area / 2) / area;
-                        // Ignore small compression noise. Limit correction to
-                        // 22 luma levels, leaving the model's contours intact.
-                        int luma = Math.Clamp(difference - Math.Clamp(difference, -3, 3), -28, 28);
+                        // 若模型已在块内重建清晰轮廓，不再用亮度回拉柔化细线；
+                        // 仅在低对比/被抹平区域保留平滑衰减的亮度恢复，同时保留色度防偏色。
+                        int contrast = maxLuma - minLuma;
+                        int luma = 0;
+                        if (contrast < 18)
+                        {
+                            int raw = Math.Clamp(difference - Math.Clamp(difference, -6, 6), -22, 22);
+                            luma = raw * (18 - contrast) / 18;
+                        }
                         int p = x * 4;
                         errors[x] = new Correction(
                             luma + Chroma(input[p] - (blue + area / 2) / area - difference),

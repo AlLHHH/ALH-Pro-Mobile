@@ -26,6 +26,7 @@ public sealed class FlutterEndpoint : ContentProvider
     private static TaskCompletionSource<bool> approval;
     private static long approvalId;
     private static string question = "", last = "";
+    private static IReadOnlyList<GallerySaver.SavedMedia> lastOutputs = Array.Empty<GallerySaver.SavedMedia>();
     private static int page = -1;
     private const string AnnouncementKey = "flutter_release_announcement";
     private const string NotesKey = "flutter_release_notes_seen";
@@ -182,6 +183,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     var source = active = new CancellationTokenSource();
                     page = kind;
                     last = "";
+                    lastOutputs = Array.Empty<GallerySaver.SavedMedia>();
                     _ = Task.Run(() => RunAsync(kind,snapshot,source));
                     return Status();
                 default: throw new NotSupportedException(method);
@@ -257,13 +259,17 @@ public sealed class FlutterEndpoint : ContentProvider
     {
         lock(Gate)
         {
-            var metrics = active == null ? default : JobHost.CurrentExport;
+			var metrics = active == null ? default : JobHost.CurrentExport;
             return new {
                 busy = active!=null, page, paused = JobPause.Paused,
                 outputRate = metrics.Output ?? "", speed = metrics.Speed ?? "",
+                device = active != null ? JobMetrics.CurrentDevice : "",
+                eta = active != null && !active.IsCancellationRequested && !JobPause.Paused ? JobMetrics.EstimateEta(System.Environment.TickCount64, JobPause.TotalPausedMs) : "",
+                hint = active != null ? JobMetrics.CurrentHint : "",
                 pending = active is { IsCancellationRequested:false } && approval?.Task.IsCompleted==false ? TaskLogTail.Display(question) : "",
                 approvalId,
                 pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.Msg, active.IsCancellationRequested)),
+                outputs = active == null && lastOutputs.Count > 0 ? lastOutputs.Select(o => new { uri = o.Uri, mime = o.Mime }).ToArray() : Array.Empty<object>(),
                 history = AppSettings.ShowLogPanel && (includeHistory || active == null) ? AppDebug.RecentTasks() : null,
                 log = active != null && page >= 0 && AppSettings.ShowLogPanel ? TaskLogTail.Display(AppDebug.Recent(5, logStart)) : ""
             };
@@ -279,6 +285,7 @@ public sealed class FlutterEndpoint : ContentProvider
     {
         string title = new[]{"图片放大","视频补帧","视频超分"}[kind];
         string message = "已停止";
+        IReadOnlyList<GallerySaver.SavedMedia> savedOutputs = Array.Empty<GallerySaver.SavedMedia>();
         var scratch = new List<string>();
         try
         {
@@ -320,30 +327,42 @@ public sealed class FlutterEndpoint : ContentProvider
                 {
                     bool jpeg = p.GetProperty("jpeg").GetBoolean();
                     var files = new List<string>();
-                    for(int i=0;i<paths.Count;i++)
+                    JobMetrics.BeginBatch(paths.Count, System.Environment.TickCount64, JobPause.TotalPausedMs);
+                    try
                     {
-                        ct.ThrowIfCancellationRequested();
-                        JobPause.Wait(ct);
-                        int index=i;
-                        var sink = new ProgressSink((pct,msg)=>JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}"));
-                        string output=Path.Combine(FileSystem.CacheDirectory,"upx_"+Guid.NewGuid().ToString("N")+(jpeg?".jpg":".png"));
-                        scratch.Add(output);
-                        try
+                        for(int i=0;i<paths.Count;i++)
                         {
-                            JobMetrics.Frame(i + 1);
-                            long imageStart = System.Environment.TickCount64;
-                            var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
-                                spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
-                                modelIndex:Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex),
-                                blurRepairMode:BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32()));
-                            files.Add(output);
-                            AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                            ct.ThrowIfCancellationRequested();
+                            JobPause.Wait(ct);
+                            int index=i;
+                            var sink = new ProgressSink((pct,msg)=>JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}"));
+                            string output=Path.Combine(FileSystem.CacheDirectory,"upx_"+Guid.NewGuid().ToString("N")+(jpeg?".jpg":".png"));
+                            scratch.Add(output);
+                            try
+                            {
+                                JobMetrics.Frame(i + 1);
+                                long imageStart = System.Environment.TickCount64;
+                                var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
+                                    spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
+                                    modelIndex:Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex),
+                                    blurRepairMode:BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32()));
+                                files.Add(output);
+                                AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                            }
+                            catch(Exception ex) when(ex is not System.OperationCanceledException)
+                            {
+                                AppDebug.LogException("图片放大",ex);
+                                if(paths.Count==1) throw;
+                            }
+                            finally
+                            {
+                                JobMetrics.StepBatch(i + 1);
+                            }
                         }
-                        catch(Exception ex) when(ex is not System.OperationCanceledException)
-                        {
-                            AppDebug.LogException("图片放大",ex);
-                            if(paths.Count==1) throw;
-                        }
+                    }
+                    finally
+                    {
+                        JobMetrics.EndBatch();
                     }
                     return (files,paths.Count-files.Count,0);
                 }
@@ -359,11 +378,14 @@ public sealed class FlutterEndpoint : ContentProvider
                     job.OutputPath = "";
                     if(kind==2)
                     {
+                        job.UpscaleScale = Math.Min(job.UpscaleScale, VideoUpscalePolicy.MaxScale(job.UpscaleModel));
                         var size = MediaFrameIO.ProbeSize(path);
                         var meta = await VideoService.ProbeMediaAsync(path);
-                        job.UpscalePlan = VideoService.PrepareUpscale(size.w,size.h,job.UpscaleScale,job.UpscaleModel,
-                            meta.fps>0 ? Math.Max(1,(int)Math.Round(meta.fps)):30);
+                        int jobFps = meta.fps>0 ? Math.Max(1,(int)Math.Round(meta.fps)):30;
+                        job.UpscalePlan = VideoService.PrepareUpscale(size.w,size.h,job.UpscaleScale,job.UpscaleModel, jobFps);
                         if(job.UpscalePlan.NeedsApproval) notes.Add($"第 {jobs.Count+1} 项  "+job.UpscalePlan.Adjustment);
+                        if(VideoUpscalePolicy.HeavyJobWarning(job.UpscalePlan, meta.dur, jobFps, job.UpscaleModel) is string heavy)
+                            notes.Add($"第 {jobs.Count+1} 项  "+heavy);
                     }
                     if(job.Validate() is {Length:>0} error) throw new InvalidOperationException(error);
                     jobs.Add(job);
@@ -396,6 +418,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 return (outputs,results.Count(x=>x.State==VideoJobState.Failed),results.Count(x=>x.State==VideoJobState.Canceled));
             });
             message = result.Message;
+            savedOutputs = result.Outputs ?? Array.Empty<GallerySaver.SavedMedia>();
         }
         catch(Exception ex)
         {
@@ -410,6 +433,7 @@ public sealed class FlutterEndpoint : ContentProvider
             {
                 JobPause.Reset();
                 last=message;
+                lastOutputs=savedOutputs;
                 active=null;
                 try { ApplyPending(); }
                 catch (Exception error) { AppDebug.LogException("应用下次任务设置",error); }

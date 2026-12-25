@@ -58,9 +58,9 @@ internal static class InferenceMemoryPolicy
 
     // Larger native workspaces grow quadratically. Keep them well below the
     // single-tile sizes used on GPUs, and fall back early as the phone fills up.
-    internal static int CpuPoolCap(long? available, long peak, bool reducedOutput = false) =>
-        reducedOutput && available >= Math.Max(2560 * MiB, peak + 2048 * MiB) ? 528 :
-        available >= Math.Max(2560 * MiB, peak + 1536 * MiB) ? 416 : 384;
+    internal static int CpuPoolCap(long? available, long peak, bool reducedOutput = false, bool active = false) =>
+        reducedOutput && (active ? available >= 1536 * MiB : available >= Math.Max(2560 * MiB, peak + 1536 * MiB)) ? 528 :
+        (active ? available >= 1280 * MiB : available >= Math.Max(2048 * MiB, peak + 1024 * MiB)) ? 416 : 384;
 
     // Preserve tile count and full receptive-field borders. Spread the
     // remainder instead of running a large full tile and a narrow sliver.
@@ -73,6 +73,10 @@ internal static class InferenceMemoryPolicy
         int extent = 2 * border + (length - 2 * border + count - 1) / count;
         return Math.Min(cap, (extent + 1) & ~1);
     }
+
+    internal static bool AllowGpuDoubleBuffer(long? available, bool trim, long extraTileBytes) =>
+        !Constrained(available, trim) && extraTileBytes > 0 && extraTileBytes <= 32 * MiB &&
+        available.GetValueOrDefault() >= 960 * MiB + extraTileBytes * 2;
 
     // Reserve at most one output canvas. The encoder owns its own RGB/YUV frame.
     internal static int ReuseLimit(long canvas, long? available, bool trim) =>

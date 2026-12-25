@@ -5,7 +5,7 @@ using System.Threading.Tasks;
 
 namespace ALHProMobile.Services;
 
-internal sealed record BatchResult(string Message, int Done, int Failed, int Stopped);
+internal sealed record BatchResult(string Message, int Done, int Failed, int Stopped, IReadOnlyList<GallerySaver.SavedMedia>? Outputs = null);
 
 internal static class MediaBatch
 {
@@ -18,6 +18,7 @@ internal static class MediaBatch
             var ct = source.Token;
             string message = title + "已停止";
             long started = Environment.TickCount64, saveMs = 0;
+            IReadOnlyList<GallerySaver.SavedMedia>? outputs = null;
             try
             {
                 await JobHost.RequireForegroundAsync(ct).ConfigureAwait(false);
@@ -30,11 +31,15 @@ internal static class MediaBatch
                 if (done > 0)
                 {
                     long saveStart = Environment.TickCount64;
-                    try { message += "\n" + await GallerySaver.SaveBatchAsync(result.Files, video, ct).ConfigureAwait(false); }
+                    try
+                    {
+                        message += "\n" + await GallerySaver.SaveBatchAsync(result.Files, video, ct).ConfigureAwait(false);
+                        outputs = GallerySaver.TakeLastSaved();
+                    }
                     finally { saveMs = Environment.TickCount64 - saveStart; }
                 }
                 JobHost.Report(100, "完成");
-                return new BatchResult(message, done, result.Failed, result.Stopped);
+                return new BatchResult(message, done, result.Failed, result.Stopped, outputs);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

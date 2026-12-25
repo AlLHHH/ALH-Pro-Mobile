@@ -191,6 +191,8 @@ void main() {
       expect(installedNotes('1.0.2'), contains('超高清'));
       expect(installedNotes('1.0.2'), contains('ALH Frame 升级到 5.1'));
       expect(installedNotes('1.1.1'), contains('原生 2× 模型'));
+      expect(installedNotes('1.1.2'), contains('NomosUni SPAN'));
+      expect(installedNotes('1.1.2'), contains('隐藏问号提示'));
       expect(installedNotes('2.0.0'), isNot(contains('超高清')));
     },
   );
@@ -217,6 +219,17 @@ void main() {
       expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
     },
   );
+  testWidgets('1.1.2 shows its local notes once', (t) async {
+    final d = UpdateDevice()
+      ..version = '1.1.2'
+      ..showChanges = true
+      ..release = stable('v1.1.1');
+    await launch(t, d);
+    expect(find.text('更新详情  1.1.2'), findsOneWidget);
+    expect(find.textContaining('NomosUni SPAN', findRichText: true), findsWidgets);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
   testWidgets('1.1.1 shows its local notes once', (t) async {
     final d = UpdateDevice()
       ..version = '1.1.1'
@@ -694,18 +707,76 @@ void main() {
   testWidgets('long background stay defers checks and resumes once', (t) async {
     final d = UpdateDevice()..release = null;
     await launch(t, d);
+    expect(d.requests, 1);
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
     await t.pump(const Duration(hours: 9));
     expect(d.requests, 1);
+    d.release = stable('v1.2.0');
     t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
     await t.pumpAndSettle();
     expect(d.requests, 2);
+    expect(find.text('发现新版本 1.2.0'), findsOneWidget);
+    await tap(t, '稍后再说');
     await t.pump(const Duration(hours: 2));
+    await t.pumpAndSettle();
     expect(d.requests, 3);
     expect(find.byType(UpdateDialog), findsNothing);
   });
 
-  testWidgets('startup and periodic checks during exports only update badge', (
+  testWidgets('startup check failure retries with backoff and pops up on success', (
+    t,
+  ) async {
+    final d = UpdateDevice()..release = null;
+    t.view.physicalSize = const Size(360, 780);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pumpWidget(
+      Studio(
+        engine: d,
+        fetchRelease: d.fetch,
+        retryDelays: const [Duration(seconds: 5), Duration(seconds: 10)],
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(d.requests, 1);
+    expect(find.byType(UpdateDialog), findsNothing);
+    await t.pump(const Duration(seconds: 5));
+    await t.pumpAndSettle();
+    expect(d.requests, 2);
+    expect(find.byType(UpdateDialog), findsNothing);
+    d.release = stable('v1.3.0');
+    await t.pump(const Duration(seconds: 10));
+    await t.pumpAndSettle();
+    expect(d.requests, 3);
+    expect(find.text('发现新版本 1.3.0'), findsOneWidget);
+  });
+
+  testWidgets('startup update queues across subpage and inactive state then pops on return', (
+    t,
+  ) async {
+    final d = UpdateDevice()..pending = Completer<AppRelease?>();
+    await launch(t, d);
+    await tap(t, '设置');
+    await tap(t, '更新详情');
+    expect(find.byType(UpdateDetails), findsOneWidget);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    d.pending!.complete(stable('v1.4.0'));
+    await t.pumpAndSettle();
+    expect(find.byType(UpdateDialog), findsNothing);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(find.byType(UpdateDialog), findsNothing);
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.text('发现新版本 1.4.0'), findsOneWidget);
+    await tap(t, '稍后再说');
+    await t.binding.handlePopRoute();
+    await t.pumpAndSettle();
+    expect(find.byType(UpdateDialog), findsNothing);
+  });
+
+  testWidgets('startup and periodic checks wait until export finishes then prompt', (
     t,
   ) async {
     final d = UpdateDevice()..processing = true;
@@ -717,14 +788,79 @@ void main() {
     d.pending = Completer<AppRelease?>();
     await t.pump(const Duration(hours: 2));
     expect(d.requests, 2);
-    d.processing = false;
-    await t.pump(const Duration(seconds: 1));
     d.pending!.complete(stable('v1.2.0'));
     await t.pumpAndSettle();
     expect(find.byType(UpdateDialog), findsNothing);
+    d.processing = false;
+    await t.pump(const Duration(seconds: 1));
+    await t.pumpAndSettle();
+    expect(find.text('发现新版本 1.2.0'), findsOneWidget);
+    await tap(t, '稍后再说');
     await tap(t, '有新版本');
     expect(find.text('发现新版本 1.2.0'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
+  });
+
+  test('latestFromFeed picks the highest stable release and ignores prereleases', () {
+    String entry(String tag, String text) =>
+        '<entry><link rel="alternate" href="$releasesUrl/tag/$tag"/><content type="html">&lt;li&gt;$text&lt;/li&gt;</content></entry>';
+    final xml =
+        '<feed>' +
+        entry('v1.0.9', 'old') +
+        entry('v2.0.0-rc', 'preview') +
+        entry('v1.10.0', 'newest stable') +
+        entry('v1.9.9', 'middle') +
+        '</feed>';
+    final best = latestFromFeed(xml)!;
+    expect(best.version, '1.10.0');
+    expect(best.notes, '• newest stable');
+    expect(best.apk, isNull);
+    expect(latestFromFeed('<feed></feed>'), isNull);
+  });
+
+  test('aggregateFeedNotes merges intermediate stable releases in descending order', () {
+    String entry(String tag, String text) =>
+        '<entry><link rel="alternate" href="$releasesUrl/tag/$tag"/><content type="html">&lt;li&gt;$text&lt;/li&gt;</content></entry>';
+    final xml =
+        '<feed>' +
+        entry('v1.0.1', 'old base') +
+        entry('v1.1.0', 'feat A') +
+        entry('v1.2.0-beta', 'preview skip') +
+        entry('v1.1.1', 'fix B') +
+        entry('v1.2.0', 'feat C') +
+        entry('v1.3.0', 'future skip') +
+        '</feed>';
+    final merged = aggregateFeedNotes(xml, '1.0.1', '1.2.0');
+    expect(merged, '## v1.2.0\n• feat C\n## v1.1.1\n• fix B\n## v1.1.0\n• feat A');
+    expect(aggregateFeedNotes(xml, '1.1.1', '1.2.0'), isEmpty);
+    expect(aggregateFeedNotes(xml, '1.2.0', '1.2.0'), isEmpty);
+    expect(aggregateFeedNotes(xml, 'bad', '1.2.0'), isEmpty);
+    final clipped = aggregateFeedNotes(xml, '1.0.1', '1.2.0', maxLength: 38);
+    expect(clipped, contains('## v1.2.0'));
+    expect(clipped, contains('其余历史版本更新请查看发布页。'));
+  });
+
+  testWidgets('Studio passes installed version to fetchReleaseForVersion', (
+    t,
+  ) async {
+    final d = UpdateDevice()..version = '1.0.1';
+    String? received;
+    t.view.physicalSize = const Size(360, 780);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    await t.pumpWidget(
+      Studio(
+        engine: d,
+        fetchReleaseForVersion: (current) async {
+          received = current;
+          return note('v1.2.0', '## v1.2.0\n• 新版\n## v1.1.0\n• 旧版');
+        },
+      ),
+    );
+    await t.pumpAndSettle();
+    expect(received, '1.0.1');
+    expect(find.text('发现新版本 1.2.0'), findsOneWidget);
   });
 
   testWidgets('an in-flight startup response cannot interrupt a new export', (
@@ -762,6 +898,8 @@ void main() {
     await tap(t, '知道了');
     expect(d.showChanges, false);
     expect(d.requests, 1);
+    expect(find.byType(UpdateDialog), findsOneWidget);
+    await tap(t, '稍后再说');
     expect(find.byType(UpdateDialog), findsNothing);
   });
 

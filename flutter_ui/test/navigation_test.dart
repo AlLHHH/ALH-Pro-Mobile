@@ -116,19 +116,21 @@ void main() {
           of: find.byType(BottomSheet),
           matching: find.byType(ListTile),
         ),
-        findsNWidgets(6),
+        findsNWidgets(8),
       );
       expect(
         t.widget<ListTile>(find.widgetWithText(ListTile, '通用')).selected,
         isTrue,
       );
       for (final entry in const {
-        '通用': 'realesr-general-x4v3',
-        '动漫': 'realesr-animevideov3',
-        '细节': '4xLSDIRCompactR3',
-        '高清': 'Real-CUGAN up4x-denoise3x',
-        '超高清': 'Real-ESRGAN x4plus',
         '动漫轻量': 'ArtCNN C4F32_DS',
+        '写实': 'NomosUni SPAN',
+        '实拍': '2xNomosUni Compact',
+        '动漫': 'realesr-animevideov3',
+        '通用': 'realesr-general-x4v3',
+        '细节': '4xLSDIRCompactR3',
+        '高清': 'Real-CUGAN denoise3x',
+        '超高清': 'Real-ESRGAN x4plus',
       }.entries) {
         final row = find.widgetWithText(ListTile, entry.key);
         final detail = find.descendant(
@@ -139,6 +141,19 @@ void main() {
         final name = find.descendant(of: row, matching: find.text(entry.key));
         expect(t.getSize(name).height, lessThan(32), reason: entry.key);
       }
+      final tiles = find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(ListTile),
+      );
+      final listOrder = [
+        for (var i = 0; i < t.widgetList(tiles).length; i++)
+          t
+              .widget<Text>(
+                find.descendant(of: tiles.at(i), matching: find.byType(Text)).first,
+              )
+              .data,
+      ];
+      expect(listOrder, photoModelOptions);
       await tap(t, 'Real-ESRGAN x4plus');
       expect(find.byType(BottomSheet), findsNothing);
       expect(find.text('超高清'), findsOneWidget);
@@ -168,7 +183,7 @@ void main() {
     (t) async {
       final api = await start(t, height: 460);
       await tap(t, '超分模型');
-      for (final label in ['动漫轻量', '细节', '动漫', '通用', '超高清']) {
+      for (final label in ['动漫轻量', '写实', '实拍', '细节', '动漫', '通用', '超高清']) {
         final option = find.widgetWithText(ListTile, label);
         final list = find
             .descendant(
@@ -183,10 +198,15 @@ void main() {
         await t.pumpAndSettle();
         expect(
           api.prefs['photoModel'],
-          ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量'].indexOf(label),
+          ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量', '写实', '实拍'].indexOf(label),
         );
         expect(api.prefs['videoModel'], 1);
-        if (label != '超高清') await tap(t, '超分模型');
+        if (label != '超高清') {
+          final trigger = find.text('超分模型').last;
+          await t.ensureVisible(trigger);
+          await t.pumpAndSettle();
+          await tap(t, '超分模型');
+        }
       }
     },
   );

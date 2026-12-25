@@ -15,11 +15,11 @@ namespace ALHProMobile.Services;
 /// </summary>
 internal static class RifeBackendCache
 {
-	internal const string Header = "ALHRIF2";
+	internal const string Header = "ALHRIF3";
 
 	internal const string FileName = "rife_backend_cache.txt";
 
-	internal const double GpuSpeedupThreshold = 1.20;
+	internal const double GpuSpeedupThreshold = 1.08;
 
 	internal const int MaxEntries = 11;
 

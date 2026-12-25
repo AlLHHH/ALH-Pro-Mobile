@@ -324,8 +324,9 @@ class Panel extends StatelessWidget {
 
 Widget _choiceLabel(BuildContext context, String label, VoidCallback? onHelp) {
   final s = Theme.of(context).colorScheme;
+  final help = HelpHints.visibleOf(context) ? onHelp : null;
   final labelText = Text(label, style: const TextStyle(fontSize: 15));
-  final text = onHelp == null
+  final text = help == null
       ? labelText
       : Row(
           mainAxisSize: MainAxisSize.min,
@@ -333,7 +334,7 @@ Widget _choiceLabel(BuildContext context, String label, VoidCallback? onHelp) {
             Flexible(child: labelText),
             IconButton(
               tooltip: '${label}说明',
-              onPressed: onHelp,
+              onPressed: help,
               constraints: const BoxConstraints(minWidth: 42, minHeight: 42),
               padding: EdgeInsets.zero,
               icon: Icon(
@@ -347,11 +348,40 @@ Widget _choiceLabel(BuildContext context, String label, VoidCallback? onHelp) {
   return text;
 }
 
+class _TagBadge extends StatelessWidget {
+  const _TagBadge(this.text);
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerHighest,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: colors.outlineVariant.withValues(alpha: .7)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+        child: Text(
+          text,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class Line extends StatelessWidget {
-  const Line(this.label, {super.key, this.value, this.tap, this.onHelp});
+  const Line(this.label, {super.key, this.value, this.badge, this.tap, this.onHelp});
   final VoidCallback? onHelp;
   final String label;
   final String? value;
+  final String? badge;
   final VoidCallback? tap;
   @override
   Widget build(BuildContext context) => InkWell(
@@ -366,7 +396,16 @@ class Line extends StatelessWidget {
             Flexible(
               child: Align(
                 alignment: Alignment.centerRight,
-                child: Hint(value!),
+                child: badge == null
+                    ? Hint(value!)
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Flexible(child: Hint(value!)),
+                          const SizedBox(width: 6),
+                          _TagBadge(badge!),
+                        ],
+                      ),
               ),
             ),
           if (tap != null)
@@ -414,6 +453,17 @@ class Toggle extends StatelessWidget {
   );
 }
 
+class HelpHints extends InheritedWidget {
+  const HelpHints({super.key, required this.visible, required super.child});
+  final bool visible;
+
+  static bool visibleOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<HelpHints>()?.visible ?? true;
+
+  @override
+  bool updateShouldNotify(HelpHints oldWidget) => visible != oldWidget.visible;
+}
+
 /// Shared by inline expansions, segment indicators and slider thumbs.
 /// Only the stored preference is persisted, never the temporary job override.
 class BounceMotion extends InheritedWidget {
@@ -455,11 +505,16 @@ class Choice extends StatelessWidget {
     required this.onChanged,
     this.sheet = false,
     this.details,
+    this.badges,
+    this.disabled = const {},
     this.onHelp,
-  }) : assert(details == null || details.length == items.length);
+  }) : assert(details == null || details.length == items.length),
+       assert(badges == null || badges.length == items.length);
   final String label;
   final List<String> items;
   final List<String>? details;
+  final List<String?>? badges;
+  final Set<int> disabled;
   final int index;
   final bool sheet;
   final VoidCallback? onHelp;
@@ -471,6 +526,7 @@ class Choice extends StatelessWidget {
       return Line(
         label,
         value: items[index],
+        badge: badges?[index],
         onHelp: onHelp,
         tap: () async {
           final picked = await showPanelSheet<int>(
@@ -493,7 +549,7 @@ class Choice extends StatelessWidget {
                       selected: i == index,
                       selectedTileColor: s.surfaceContainerHighest,
                       selectedColor: s.onSurface,
-                      title: details == null
+                      title: details == null && badges == null
                           ? Text(items[i])
                           : Wrap(
                               spacing: 10,
@@ -509,13 +565,16 @@ class Choice extends StatelessWidget {
                                     style: const TextStyle(fontSize: 16),
                                   ),
                                 ),
-                                Text(
-                                  details![i],
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: s.onSurfaceVariant,
+                                if (details != null)
+                                  Text(
+                                    details![i],
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: s.onSurfaceVariant,
+                                    ),
                                   ),
-                                ),
+                                if (badges?[i] case final String tag)
+                                  _TagBadge(tag),
                               ],
                             ),
                       trailing: i == index
@@ -543,6 +602,7 @@ class Choice extends StatelessWidget {
           final bar = SegmentBar(
             items: items,
             index: index,
+            disabled: disabled,
             onChanged: onChanged,
             bounce: BounceMotion.of(ctx),
           );

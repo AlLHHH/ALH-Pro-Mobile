@@ -1387,8 +1387,36 @@ public static class MediaFrameIO
 			}
 		}
 
-		private static SKBitmap ScaleTo(SKBitmap src, int w, int h)
+		private static SKBitmap ScaleTo(SKBitmap src, int w, int h, SKBitmap? reuse = null)
 		{
+			if (PixFastNative.Available && src.ColorType == SKColorType.Bgra8888 && src.AlphaType == SKAlphaType.Opaque)
+			{
+				SKBitmap target = reuse != null && reuse.Width == w && reuse.Height == h &&
+					reuse.ColorType == SKColorType.Bgra8888 && reuse.AlphaType == SKAlphaType.Opaque
+					? reuse
+					: new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
+				if (reuse != null && !ReferenceEquals(target, reuse))
+				{
+					reuse.Dispose();
+				}
+				nint srcPtr = src.GetPixels();
+				nint dstPtr = target.GetPixels();
+				int srcW = src.Width;
+				int srcH = src.Height;
+				int srcStride = src.RowBytes;
+				int dstStride = target.RowBytes;
+				RunRows(h, (long)w * (long)h, ConvParallel, delegate(int from, int to)
+				{
+					PixFastNative.alh_resize_bgra_rows(srcPtr, srcW, srcH, srcStride, dstPtr, w, h, dstStride, from, to);
+				});
+				GC.KeepAlive(src);
+				GC.KeepAlive(target);
+				return target;
+			}
+			if (reuse != null)
+			{
+				reuse.Dispose();
+			}
 			SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
 			using SKCanvas sKCanvas = new SKCanvas(sKBitmap);
 			sKCanvas.DrawBitmap(src, new SKRect(0f, 0f, w, h), new SKPaint
@@ -1426,6 +1454,7 @@ public static class MediaFrameIO
 		}
 
 		private byte[]? _encoderScratch;
+		private SKBitmap? _scaleScratch;
 		private bool _reportedPlanar;
 
 		private byte[] PackForEncoder(byte[] planes, int offset)
@@ -1463,8 +1492,14 @@ public static class MediaFrameIO
 				else FeedFrame(() => planes, _duration, 0, ct, 0);
 				return;
 			}
-			using var sized = bmp.Width == _w && bmp.Height == _h ? null : ScaleTo(bmp, _w, _h);
-			FeedFrame(() => _encoderScratch = SkiaToYuv420(sized ?? bmp, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
+			if (bmp.Width == _w && bmp.Height == _h)
+			{
+				FeedFrame(() => _encoderScratch = SkiaToYuv420(bmp, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
+				return;
+			}
+			_scaleScratch = ScaleTo(bmp, _w, _h, _scaleScratch);
+			var scaledRef = _scaleScratch;
+			FeedFrame(() => _encoderScratch = SkiaToYuv420(scaledRef, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
 		}
 
 		// One writer for the first frame, normal frames and VFR tail samples.
@@ -1756,6 +1791,8 @@ public static class MediaFrameIO
 			ReleaseEncoder();
 			_software?.Dispose();
 			_software = null;
+			_scaleScratch?.Dispose();
+			_scaleScratch = null;
 			ReleasePixelScratch();
 			if (_ok)
 			{
@@ -1839,7 +1876,7 @@ public static class MediaFrameIO
 		{
 			if (ConvDegrees <= 0)
 			{
-				return Math.Clamp(DeviceCapabilities.RifeThreads, 1, 4);
+				return Math.Clamp(DeviceCapabilities.RifeThreads, 1, 6);
 			}
 			return Math.Clamp(ConvDegrees, 1, 8);
 		}
@@ -2108,6 +2145,24 @@ public static class MediaFrameIO
 					catch
 					{
 					}
+					try
+					{
+						if (trackFormat.ContainsKey("crop-right") && trackFormat.ContainsKey("crop-bottom"))
+						{
+							int left = trackFormat.ContainsKey("crop-left") ? trackFormat.GetInteger("crop-left") : 0;
+							int top = trackFormat.ContainsKey("crop-top") ? trackFormat.GetInteger("crop-top") : 0;
+							int cw = trackFormat.GetInteger("crop-right") - left + 1;
+							int ch = trackFormat.GetInteger("crop-bottom") - top + 1;
+							if (cw > 0 && ch > 0 && (item <= 0 || cw <= item) && (item2 <= 0 || ch <= item2))
+							{
+								item = cw;
+								item2 = ch;
+							}
+						}
+					}
+					catch
+					{
+					}
 					return (w: item, h: item2);
 				}
 			}
@@ -2319,9 +2374,17 @@ public static class MediaFrameIO
 
 	private unsafe static void YuvRowsDispatch(nint yD, nint uD, nint vD, nint dst, int w, int rows, int yRow, int yPix, int uRow, int uPix, int vRow, int vPix, int yLen, int uLen, int vLen, ColorMat m, bool parallel)
 	{
+		bool useNative = parallel && PixFastNative.Available;
 		RunRows(rows, (long)w * (long)rows, parallel, delegate(int from, int to)
 		{
-			YuvRowsToBgra((byte*)yD, (byte*)uD, (byte*)vD, (byte*)dst, w, yRow, yPix, uRow, uPix, vRow, vPix, yLen, uLen, vLen, m, from, to);
+			if (useNative)
+			{
+				PixFastNative.alh_yuv_rows_to_bgra(yD, uD, vD, dst, w, yRow, yPix, uRow, uPix, vRow, vPix, yLen, uLen, vLen, m.Yk, m.Yo, m.Rv, m.Gu, m.Gv, m.Bu, from, to);
+			}
+			else
+			{
+				YuvRowsToBgra((byte*)yD, (byte*)uD, (byte*)vD, (byte*)dst, w, yRow, yPix, uRow, uPix, vRow, vPix, yLen, uLen, vLen, m, from, to);
+			}
 		});
 	}
 
@@ -2456,50 +2519,72 @@ public static class MediaFrameIO
 		long previousPts = -1;
 		using var bufferInfo = new MediaCodec.BufferInfo();
 		using ByteBuffer byteBuffer = ByteBuffer.AllocateDirect(262144);
-		ex.SelectTrack(srcTrack);
-		do
+		int CopyPass(long passOriginUs, out int skippedNeg)
 		{
-			ct.ThrowIfCancellationRequested();
-			JobPause.Wait(ct);
-			// AAC priming samples may precede video time zero. Only the track
-			// index signals end of input, a negative PTS is not necessarily EOS.
-			if (ex.SampleTrackIndex < 0) break;
-			long num6 = ex.SampleTime - originUs;
-			if (num6 < 0) continue;
-			if (num6 >= maxPtsUs)
+			skippedNeg = 0;
+			int written = 0;
+			ex.SelectTrack(srcTrack);
+			try { ex.SeekTo(0, MediaExtractorSeekTo.PreviousSync); } catch { }
+			do
 			{
-				if (num3 < 0)
+				ct.ThrowIfCancellationRequested();
+				JobPause.Wait(ct);
+				// AAC priming samples may precede video time zero. Only the track
+				// index signals end of input, a negative PTS is not necessarily EOS.
+				if (ex.SampleTrackIndex < 0) break;
+				long num6 = ex.SampleTime - passOriginUs;
+				if (num6 < 0)
 				{
-					num3 = num6 - maxPtsUs;
+					skippedNeg++;
+					continue;
 				}
-				break;
-			}
-			byteBuffer.Clear();
-			int num7 = ex.ReadSampleData(byteBuffer, 0);
-			if (num7 < 0)
-			{
-				break;
-			}
-			if (num == 0)
-			{
-				value = num7;
-			}
-			if (num5 >= 0 && num6 <= num5)
-			{
-				num6 = num5 + 1;
-				num2++;
-			}
-			bufferInfo.Set(0, num7, num6, MediaCodecBufferFlags.None);
-			muxer.WriteSampleData(audioTrackIndex, byteBuffer, bufferInfo);
-			JobMetrics.Audio();
-			if (num4 < 0)
-			{
-				num4 = num6;
-			}
-			previousPts = num5;
-			num5 = num6;
-			num++;
-		} while (ex.Advance());
+				if (num6 >= maxPtsUs)
+				{
+					if (num3 < 0)
+					{
+						num3 = num6 - maxPtsUs;
+					}
+					break;
+				}
+				byteBuffer.Clear();
+				int num7 = ex.ReadSampleData(byteBuffer, 0);
+				if (num7 < 0)
+				{
+					break;
+				}
+				if (written == 0)
+				{
+					value = num7;
+				}
+				if (num5 >= 0 && num6 <= num5)
+				{
+					num6 = num5 + 1;
+					num2++;
+				}
+				bufferInfo.Set(0, num7, num6, MediaCodecBufferFlags.None);
+				muxer.WriteSampleData(audioTrackIndex, byteBuffer, bufferInfo);
+				JobMetrics.Audio();
+				if (num4 < 0)
+				{
+					num4 = num6;
+				}
+				previousPts = num5;
+				num5 = num6;
+				written++;
+			} while (ex.Advance());
+			return written;
+		}
+		num = CopyPass(originUs, out int skippedNegative);
+		if (num == 0 && originUs > 0 && skippedNegative > 0)
+		{
+			AppDebug.LogD($"音频直通按视频首帧偏移 {originUs / 1000.0:0.#}ms 未命中样本，回退按 0ms 重试");
+			num2 = 0;
+			num3 = -1L;
+			num4 = -1L;
+			num5 = -1L;
+			previousPts = -1;
+			num = CopyPass(0, out _);
+		}
 		if (num > 0)
 		{
 			AudioExport.FinishTrack(muxer, audioTrackIndex, previousPts, num5, maxPtsUs);
@@ -3081,6 +3166,36 @@ public static class MediaFrameIO
 		int vr = m.Vr;
 		int vg = m.Vg;
 		int vb = m.Vb;
+		int pairRows = (h + 1) / 2;
+		if (parallel && PixFastNative.Available)
+		{
+			int semi = semiPlanar ? 1 : 0;
+			if (direct != 0)
+			{
+				fixed (byte* pYuv = yuv)
+				{
+					nint dstPtr = (nint)pYuv;
+					RunRows(pairRows, (long)w * (long)h, true, delegate(int fromPair, int toPair)
+					{
+						PixFastNative.alh_bgra_rows_to_yuv420(direct, dstPtr, w, h, semi, yr, yg, yb, yo, ur, ug, ub, vr, vg, vb, fromPair, toPair);
+					});
+				}
+			}
+			else
+			{
+				fixed (int* pSrc = pixels)
+				fixed (byte* pYuv = yuv)
+				{
+					nint srcPtr = (nint)pSrc;
+					nint dstPtr = (nint)pYuv;
+					RunRows(pairRows, (long)w * (long)h, true, delegate(int fromPair, int toPair)
+					{
+						PixFastNative.alh_bgra_rows_to_yuv420(srcPtr, dstPtr, w, h, semi, yr, yg, yb, yo, ur, ug, ub, vr, vg, vb, fromPair, toPair);
+					});
+				}
+			}
+			return;
+		}
 		RunRows(h, (long)w * (long)h, parallel, delegate(int from, int to)
 		{
 			for (int i = from; i < to; i++)

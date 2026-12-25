@@ -19,12 +19,43 @@ class Engine {
 
 const titles = ['图片放大', '视频补帧', '视频超分', '设置'];
 const videoTiles = [0, 128, 256, 384, 512];
+// 智能去重显示顺序：保守 · 均衡 · 激进；后端仍沿用 0=均衡、1=激进、2=保守。
+const smartOptions = ['保守', '均衡', '激进'];
+const smartValues = [2, 0, 1];
+// 超分模型显示顺序严格按主权重(.bin)字节数升序排列，同时确保「动漫轻量」在「动漫」之前；
+// values 保持既有持久化 ID 不变，避免老版本用户设置错位。
+const photoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清', '超高清'];
+const photoModelDetails = [
+  'ArtCNN C4F32_DS',
+  'NomosUni SPAN',
+  '2xNomosUni Compact',
+  'realesr-animevideov3',
+  'realesr-general-x4v3',
+  '4xLSDIRCompactR3',
+  'Real-CUGAN denoise3x',
+  'Real-ESRGAN x4plus',
+];
+const photoModelValues = [5, 6, 7, 1, 0, 2, 3, 4];
+const photoModelBadges = [null, null, '仅限2×', null, null, null, null, null];
+const videoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清'];
+const videoModelDetails = [
+  'ArtCNN C4F32_DS',
+  'NomosUni SPAN',
+  '2xNomosUni Compact',
+  'realesr-animevideov3',
+  'realesr-general-x4v3',
+  '4xLSDIRCompactR3',
+  'Real-CUGAN denoise3x',
+];
+const videoModelValues = [3, 5, 6, 1, 0, 2, 7];
+const videoModelBadges = [null, null, '仅限2×', null, null, null, null];
 const defaults = <String, dynamic>{
   'animations': true,
   'reduceMotionWhileProcessing': true,
   'liquidGlass': true,
   'sliderBounce': true,
   'swipePages': false,
+  'hideHelp': false,
   'muteUpdates': false,
   'scale0': 0,
   'scale1': 0,
@@ -125,10 +156,17 @@ int interpolationEngine(Object? value, {bool hasAlh = true}) =>
     hasAlh && value is int && value == 1 ? 1 : 0;
 
 int videoModel(Object? value) =>
-    value is int && value >= 0 && value <= 4 ? (value == 4 ? 3 : value) : 0;
+    value is int && value >= 0 && value <= 7 ? (value == 4 ? 3 : value) : 0;
+
+const photoCompactModel = 7;
+const videoCompactModel = 6;
+bool is2xOnlyModel(int page, MapData prefs) =>
+    (page == 0 && prefs['photoModel'] == photoCompactModel) ||
+    (page == 2 && videoModel(prefs['videoModel']) == videoCompactModel);
 
 MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
-  final scale = 2 + (x['scale$page'] as int);
+  final rawScale = 2 + (x['scale$page'] as int);
+  final scale = is2xOnlyModel(page, prefs) ? 2 : rawScale;
   final half = prefs['rife'] == 0 && prefs['quality'] == 2;
   return {
     'page': page,

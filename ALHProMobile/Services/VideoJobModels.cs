@@ -207,6 +207,8 @@ public sealed class VideoJobSpec
 		SceneCut = Math.Clamp(SceneCut, 0, 100);
 		UpscaleScale = ClampDouble(UpscaleScale, 1.0, 4.0, 2.0);
 		if (UpscaleModel != -1) UpscaleModel = VideoUpscalePolicy.Model(UpscaleModel);
+		if (Kind == VideoJobKind.Upscale && UpscaleModel != -1)
+			UpscaleScale = Math.Min(UpscaleScale, VideoUpscalePolicy.MaxScale(UpscaleModel));
 		UpscaleTileSize = InferenceMemoryPolicy.VideoTileSize(UpscaleTileSize);
 		Denoise = Math.Clamp(Denoise, 0, 3);
 		Sharpen = Math.Clamp(Sharpen, 0, 100);

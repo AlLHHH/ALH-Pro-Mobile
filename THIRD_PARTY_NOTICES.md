@@ -21,9 +21,11 @@ ALH Pro 手机版（`ALH-Pro-Mobile`）本体依据 **GNU General Public License
 - **随包模型**：
   - `ALHProMobile/Assets/models/upx/realesr_animevideov3_x4.ncnn.{param,bin}`
   - `ALHProMobile/Assets/models/upx/realesr_animevideov3_x2.ncnn.param`
+  - `ALHProMobile/Assets/models/upx/realesr_animevideov3_x3.ncnn.param`（复用 `x4.ncnn.bin`，末尾图内缩放到 3×）
   - `ALHProMobile/Assets/models/upx/realesrgan-x4plus.{param,bin}` 用于图片放大，沿用原始 ncnn 模型参数和权重。
   - `ALHProMobile/Assets/models/upx/realesr_general_x4v3.ncnn.{param,bin}`
   - `ALHProMobile/Assets/models/upx/realesr_general_x4v3_video_x2.ncnn.param` 在通用模型输出后增加双三次缩放和限幅，沿用原始权重。
+  - `ALHProMobile/Assets/models/upx/realesr_general_x4v3_video_x3.ncnn.param` 在通用模型输出后增加 0.75× 双三次缩放和限幅，沿用原始权重。
 - **开源许可**：BSD 3-Clause License（Real-ESRGAN 算法与权重）/ MIT License（realesrgan-ncnn-vulkan 封装与转换）
 - **版权归属**：Xintao Wang 等 / nihui
 
@@ -55,20 +57,28 @@ SOFTWARE.
 Source: https://github.com/nihui/realesrgan-ncnn-vulkan (MIT)
 ```
 
-## 3. 4xLSDIRCompactR3（轻量级实景超分模型）
+## 3. 4xLSDIRCompactR3 与 NomosUni 系列（轻量级写实/通用超分模型）
 
 - **作者与版权**：Copyright (c) Philip Hofmann（Phhofm）
 - **上游项目与模型发布页**：
   - https://github.com/Phhofm/models
   - https://github.com/Phhofm/models/releases/tag/4xLSDIRCompact3
-- **随包模型**：`ALHProMobile/Assets/models/upx/lsdir_compact_r3_x4.ncnn.{param,bin}`
+  - https://github.com/Phhofm/models/releases/tag/2xNomosUni_span_multijpg
+  - https://github.com/Phhofm/models/releases/tag/4xNomosUni_span_multijpg
+  - https://github.com/Phhofm/models/releases/tag/2xNomosUni_compact_multijpg
+- **随包模型**：
+  - `ALHProMobile/Assets/models/upx/lsdir_compact_r3_x4.ncnn.{param,bin}`（及视频 2×/3× 缩放图 `lsdir_compact_r3_video_x2.ncnn.param`、`lsdir_compact_r3_video_x3.ncnn.param`）
+  - `ALHProMobile/Assets/models/upx/nomosuni_span_x2.ncnn.{param,bin}`（2× SPAN）
+  - `ALHProMobile/Assets/models/upx/nomosuni_span_x4.ncnn.{param,bin}`（4× SPAN）
+  - `ALHProMobile/Assets/models/upx/nomosuni_compact_x2.ncnn.{param,bin}`（2× SRVGGNetCompact）
 - **开源许可**：**Creative Commons Attribution 4.0 International（CC-BY-4.0）**
   - 许可证链接：https://creativecommons.org/licenses/by/4.0/
   - 法律文本：https://creativecommons.org/licenses/by/4.0/legalcode
   - 随附全文：`LICENSES/CC-BY-4.0.txt`
-- **修改说明**：随包模型由上游 `4xLSDIRCompactR3`（SRVGGNetCompact，64nf 16nc）权重转换/封装为 ncnn `.param/.bin` 以在 Android 端推理；未修改算法与训练权重本身。本声明同时作为 CC-BY-4.0 要求的修改说明。
+  - SPAN 网络架构参考实现（MIT License）：https://github.com/hongyuanyu/SPAN
+- **修改说明**：随包模型由上游 `4xLSDIRCompactR3`（SRVGGNetCompact，64nf 16nc）、`2xNomosUni_span_multijpg` / `4xNomosUni_span_multijpg`（SPAN，经 `pnnx` 转 FP16 ncnn）及 `2xNomosUni_compact_multijpg`（官方 FP16 ncnn 权重，末尾补齐 `[0, 1]` Clip）封装以在 Android 端推理；未修改算法与训练权重本身。本声明同时作为 CC-BY-4.0 要求的修改说明。
 - **版权归属与免责**：模型作者为 Philip Hofmann；本应用对模型的使用不代表作者对本应用的认可或背书；模型按“原样”提供，不附带任何明示或暗示担保。
-- **上游模型说明**：基于 LSDIR 合成退化训练；上游建议干净图优先使用 N3，JPEG/轻压缩/轻微模糊可试同族 C3，噪声图可试 CR3（本应用随包为 R3 变体）。
+- **上游模型说明**：`4xLSDIRCompactR3` 基于 LSDIR 合成退化训练（噪声图可试同族 CR3，本应用随包为 R3 变体）；`NomosUni` 系列基于 NomosUni 数据集配合多缩放/多 JPEG 压缩退化训练，适合通用写实、实拍及多场景画质增强。
 
 ## 4. Real-CUGAN 与 realcugan-ncnn-vulkan（超分模型）
 
@@ -76,13 +86,15 @@ Source: https://github.com/nihui/realesrgan-ncnn-vulkan (MIT)
   - https://github.com/bilibili/ailab/tree/main/Real-CUGAN （Real-CUGAN 算法、权重与模型卡，bilibili/ailab）
   - https://github.com/nihui/realcugan-ncnn-vulkan （ncnn/Vulkan 推理封装与模型转换）
 - **随包模型**：
+  - `ALHProMobile/Assets/models/upx/realesr_cugan_up2x_denoise3x.ncnn.{param,bin}`（原生 2× 直接输出，`prepad=18`，`align=2`）
+  - `ALHProMobile/Assets/models/upx/realesr_cugan_up3x_denoise3x.ncnn.{param,bin}`（原生 3× 直接输出，`prepad=14`，`align=4`）
   - `ALHProMobile/Assets/models/upx/realesr_cugan_up4x_denoise3x.ncnn.param`
   - `ALHProMobile/Assets/models/upx/realesr_cugan_up4x_denoise3x.ncnn.bin`
-  - 对应上游 `models-se/up4x-denoise3x.{param,bin}`（权重来源与 SHA-256 校验见 `stage2_prep/assets/realcugan_up4x_denoise3x/CHECKSUMS.json` / 发布记录）
+  - 对应上游 `models-se/up{2x,3x,4x}-denoise3x.{param,bin}`（权重来源与 SHA-256 校验见 `stage2_prep/assets/realcugan_up4x_denoise3x/CHECKSUMS.json` / 发布记录）
 - **开源许可**：**MIT License**（Real-CUGAN 算法与权重：Copyright (c) 2022 bilibili；realcugan-ncnn-vulkan 封装与转换：Copyright (c) 2019 nihui）
 - **版权归属**：bilibili/ailab 与 nihui
-- **修改说明**：随包模型沿用上游 realcugan-ncnn-vulkan 的 ncnn 参数与权重，仅按本应用资产命名规则重命名；本应用实现了 19px reflect 预填充、4× 残差叠加与量化输出等推理接入代码，未修改上游模型权重。
-- **说明**：Real-CUGAN 用于图像/视频超分；本应用随包 `up4x-denoise3x`（4×、去噪等级 3）变体，保留原模型 MIT 许可与版权声明。
+- **修改说明**：随包模型沿用上游 realcugan-ncnn-vulkan 的 ncnn 参数与权重，仅按本应用资产命名规则重命名；本应用实现了 reflect 预填充与对齐（`up2x`: 18/2，`up3x`: 14/4，`up4x`: 19/2）、`up4x` 残差叠加与量化输出等推理接入代码，未修改上游模型权重。
+- **说明**：Real-CUGAN 用于图像/视频超分；本应用随包 `up2x/up3x/up4x-denoise3x`（去噪等级 3）变体，保留原模型 MIT 许可与版权声明。
 
 ### MIT License（Real-CUGAN，2022 bilibili）
 

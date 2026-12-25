@@ -735,9 +735,11 @@ public static partial class VideoService
 			long reuseBudget = 0;
 			if (target != null)
 			{
-				bool x2 = target.UseX2 && UpscaleService.VideoModel(upModel).X2Param.Length > 0;
+				var modelSpec = UpscaleService.VideoModel(upModel);
+				bool x2 = target.UseX2 && modelSpec.X2Param.Length > 0;
+				long largeExtra = modelSpec.LargeWorkspace && !target.UseX2 && !target.UseX3 ? 256L << 20 : 0L;
 				long Budget(bool pipeline, bool cache) => inferenceBudget + VideoUpscalePolicy.Peak(px, item3, pipeline, cache, x2)
-					+ (target.SoftwareHevc ? VideoUpscalePolicy.HevcReserve(item3) : 0);
+					+ largeExtra + (target.SoftwareHevc ? VideoUpscalePolicy.HevcReserve(item3) : 0);
 				if (target.SoftwareHevc) AppDebug.Log($"系统编码器未支持目标尺寸，使用 HEVC 软件编码保留 {target.W}×{target.H}");
 				MemoryGuard.Require(Budget(false, false), "视频超分");
 				if (target.SoftwareHevc)
@@ -798,7 +800,8 @@ public static partial class VideoService
 			AppDebug.LogD($"视频内存滑窗: {(parallel ? "解码 ∥ 推理 ∥ 编码，队列各 1 帧" : "串行")}，{(planar ? "优先 I420" : "BGRA")}，无中间文件");
 			// Display the source timeline rate, including fractional rates and
 			// interpolation. Codec throughput limits do not define playback FPS.
-			JobMetrics.BeginVideo(fpsTimeline, Environment.TickCount64, JobPause.TotalPausedMs);
+			long expectedOutFrames = opt.Interpolate ? Math.Max(1L, (long)totalEstSafe * Math.Max(1, opt.InterpFactor)) : totalEstSafe;
+			JobMetrics.BeginVideo(fpsTimeline, Environment.TickCount64, JobPause.TotalPausedMs, expectedOutFrames);
 			JobMetrics.Stage("解码");
 			JobHost.PushUnit(-1, -1);
 			progress?.Report((1, "开始解码"));
@@ -837,6 +840,8 @@ public static partial class VideoService
 				int lastPct = -1, reportedIndex = -1;
 				int completed = 0;
 				bool draining = false;
+				bool slowHintShown = false;
+				int renderedSamples = 0;
 				try
 				{
 					foreach (var next in frames)
@@ -870,6 +875,16 @@ public static partial class VideoService
 							tags = next.Tags;
 							firstPts = next.Pts;
 							AppDebug.LogD($"内存首帧就绪: {Ms(tTask)} ms，{next.W}×{next.H}，{(next.Planes == null ? "BGRA" : "I420")}");
+							if (target != null && (next.W != target.SourceW || next.H != target.SourceH))
+							{
+								var adapted = target.WithDecodedSource(next.W, next.H);
+								if (adapted != null)
+								{
+									target = adapted;
+									item3 = adapted.Pixels;
+									AppDebug.Log($"解码器输出 {next.W}×{next.H}（容器声明 {srcW}×{srcH}），按实际解码尺寸超分至 {target.W}×{target.H}");
+								}
+							}
 						}
 						else
 						{
@@ -932,6 +947,7 @@ public static partial class VideoService
 					}
 					if (useAlh && ((a.W | a.H) & 1) == 0 && AlhFlowService.CanInterpPair(a.W, a.H, slots))
 					{
+						long pairStarted = Stopwatch.GetTimestamp();
 						int got = 0, cursor = 1;
 						// A rejected native frame must not move subsequent frames to
 						// earlier timestamps or jump back to the start of the pair.
@@ -966,6 +982,16 @@ public static partial class VideoService
 						interpMadeAll += got;
 						interpDegradedAll += slots - 1 - got;
 						while (cursor < slots) Emit(got == 0 ? a : b, span.Duration(cursor++), false);
+						if (!slowHintShown && !opt.Upscale && opt.Interpolate && got > 0)
+						{
+							string? advice = JobMetrics.SlowFrameAdvice(Ms(pairStarted), ++renderedSamples, totalEstSafe, upscale: false);
+							if (advice != null)
+							{
+								slowHintShown = true;
+								JobMetrics.SetHint(advice);
+								AppDebug.Log("[耗时提示] " + advice);
+							}
+						}
 						return;
 					}
 					// Exceptional ALH spans can exceed the native 64 MiB output cap.
@@ -983,16 +1009,27 @@ public static partial class VideoService
 					// can still be identical after rounding, so check those once.
 					var rifePair = new RifeInputPair(a.RifeIdentity, b.RifeIdentity,
 						rgbA == null && rgbB == null ? false : null);
+					long rifePairStarted = Stopwatch.GetTimestamp();
 					for (int i = 1; i < slots; i++)
 					{
 						token.ThrowIfCancellationRequested();
 						JobPause.Wait(token);
 						long started = Stopwatch.GetTimestamp();
-						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA ?? a.Bitmap, rgbB ?? b.Bitmap, span.Phase(i), token, rifePair));
+						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA ?? a.Bitmap, rgbB ?? b.Bitmap, span.Phase(i), token, rifePair, deferUpscale: !opt.Upscale && !opt.HasEnhance));
 						token.ThrowIfCancellationRequested();
 						msInterp += Ms(started);
 						Emit(interpolated, span.Duration(i), false);
 						interpMadeAll++;
+					}
+					if (!slowHintShown && !opt.Upscale && opt.Interpolate && slots > 1)
+					{
+						string? advice = JobMetrics.SlowFrameAdvice(Ms(rifePairStarted), ++renderedSamples, totalEstSafe, upscale: false);
+						if (advice != null)
+						{
+							slowHintShown = true;
+							JobMetrics.SetHint(advice);
+							AppDebug.Log("[耗时提示] " + advice);
+						}
 					}
 				}
 
@@ -1060,7 +1097,8 @@ public static partial class VideoService
 							var sub = new SubStep(progress, $"{stage} 第{current}帧", pct);
 							using var rendered = new VideoBuffer(UpscaleService.RenderVideoFrameAsync(source.Bitmap,
 								opt, upScale, upModel, sub, token, tileBuffer,
-								allowReuse && !sameNext ? following?.Bitmap : null).GetAwaiter().GetResult());
+								allowReuse && !sameNext ? following?.Bitmap : null,
+								planOverride: target).GetAwaiter().GetResult());
 							token.ThrowIfCancellationRequested();
 							if (target != null && (rendered.W != target.W || rendered.H != target.H))
 								throw new InvalidOperationException("超分输出尺寸与确认尺寸不一致，已停止导出。");
@@ -1072,7 +1110,20 @@ public static partial class VideoService
 							send(new VideoPacket(rendered.Retain(), duration, last));
 						}
 						long elapsed = Ms(start);
-						if (opt.Upscale) msUpscale += elapsed;
+						if (opt.Upscale)
+						{
+							msUpscale += elapsed;
+							if (!reuse && !slowHintShown)
+							{
+								string? advice = JobMetrics.SlowFrameAdvice(elapsed, ++renderedSamples, totalEstSafe, upscale: true);
+								if (advice != null)
+								{
+									slowHintShown = true;
+									JobMetrics.SetHint(advice);
+									AppDebug.Log("[耗时提示] " + advice);
+								}
+							}
+						}
 						else msEnhance += elapsed;
 						if (frameLog.ShouldLog(Environment.TickCount64, emitted + 1, totalEstSafe))
 							AppDebug.LogD(JobMetrics.FrameSample(stage, emitted + 1, elapsed, reuse, frameLog.TakeSuppressedSinceLog()) +
@@ -1263,7 +1314,9 @@ public static partial class VideoService
 			}
 			else
 			{
-				if (opt.UpscalePlan?.SoftwareHevc == true) UpscaleService.ResetSession();
+				int upModelDone = opt.UpscaleModel >= 0 ? VideoUpscalePolicy.Model(opt.UpscaleModel) : UpscaleService.VideoModelIndex;
+				if (opt.UpscalePlan?.SoftwareHevc == true || (opt.Upscale && UpscaleService.VideoModel(upModelDone).LargeWorkspace))
+					UpscaleService.ResetSession();
 				if (releaseLargeRife)
 				{
 					RifeService.ResetSession();

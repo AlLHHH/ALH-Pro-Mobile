@@ -11,12 +11,14 @@ class SegmentBar extends StatefulWidget {
     required this.index,
     required this.onChanged,
     required this.bounce,
+    this.disabled = const {},
   });
 
   final List<String> items;
   final int index;
   final ValueChanged<int> onChanged;
   final bool bounce;
+  final Set<int> disabled;
 
   @override
   State<SegmentBar> createState() => _SegmentBarState();
@@ -124,34 +126,48 @@ class _SegmentBarState extends State<SegmentBar> with TickerProviderStateMixin {
                 children: [
                   for (int i = 0; i < widget.items.length; i++)
                     Expanded(
-                      child: Semantics(
-                        button: true,
-                        selected: i == widget.index,
-                        child: InkWell(
-                          borderRadius: BorderRadius.circular(13),
-                          onTapDown: elastic
-                              ? (_) => stretch.animateTo(
-                                  -.06,
-                                  duration: const Duration(milliseconds: 95),
-                                  curve: Curves.easeOutCubic,
-                                )
-                              : null,
-                          onTapCancel: () => _rebound(0),
-                          onTap: () {
-                            _rebound(i == widget.index ? -2.5 : 0);
-                            widget.onChanged(i);
-                          },
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(minHeight: 40),
-                            child: Center(
-                              child: Text(
-                                widget.items[i],
-                                style: inactive,
-                                textAlign: TextAlign.center,
+                      child: Builder(
+                        builder: (_) {
+                          final isDisabled = widget.disabled.contains(i);
+                          return Semantics(
+                            button: true,
+                            enabled: !isDisabled,
+                            selected: i == widget.index,
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(13),
+                              onTapDown: elastic && !isDisabled
+                                  ? (_) => stretch.animateTo(
+                                      -.06,
+                                      duration: const Duration(milliseconds: 95),
+                                      curve: Curves.easeOutCubic,
+                                    )
+                                  : null,
+                              onTapCancel: () => _rebound(0),
+                              onTap: isDisabled
+                                  ? null
+                                  : () {
+                                      _rebound(i == widget.index ? -2.5 : 0);
+                                      widget.onChanged(i);
+                                    },
+                              child: ConstrainedBox(
+                                constraints: const BoxConstraints(minHeight: 40),
+                                child: Center(
+                                  child: Text(
+                                    widget.items[i],
+                                    style: isDisabled
+                                        ? inactive.copyWith(
+                                            color: colors.onSurface.withValues(
+                                              alpha: .32,
+                                            ),
+                                          )
+                                        : inactive,
+                                    textAlign: TextAlign.center,
+                                  ),
+                                ),
                               ),
                             ),
-                          ),
-                        ),
+                          );
+                        },
                       ),
                     ),
                 ],

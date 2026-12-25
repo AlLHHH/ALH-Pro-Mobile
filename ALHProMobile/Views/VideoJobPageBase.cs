@@ -3637,7 +3637,8 @@ public abstract class VideoJobPageBase : ContentPage
 			UpdateInterpCfgUi();
 			DedupPills.SetOptions(new string[2] { "关", "开" });
 			DedupModePills.SetOptions(new string[3] { "智能检测", "动漫模式", "手动模式" });
-			DedupSmartPills.SetOptions(new string[3] { "均衡", "激进", "保守" });
+			DedupSmartPills.SetOptions(new string[3] { "保守", "均衡", "激进" });
+			DedupSmartPills.Select(1);
 			DedupAnimePills.SetOptions(DedupAlgorithms.AnimeLabels);
 			DedupAlgoPills.SetOptions(new string[4] { "内容帧率采样", "帧差+SSIM 精确去重", "重复帧检测", "画面变化阈值" });
 			BuildAlignedDedupControls();
@@ -3712,7 +3713,7 @@ public abstract class VideoJobPageBase : ContentPage
 			}
 			string hint = (!on) ? "" : (mode switch
 			{
-				0 => "自动识别画面每隔几帧变化一次，再按这个节奏采样；均衡、激进、保守调节采用门槛与回退力度。",
+				0 => "自动识别画面节奏；连续运动时后续仍逐帧监测重复帧，只在出现重复时去除；保守、均衡、激进调节门槛与力度。",
 				1 => AnimeHint(),
 				_ => algo switch
 				{
@@ -4668,7 +4669,7 @@ public abstract class VideoJobPageBase : ContentPage
 			spec.SceneCut = (int)VSceneCutSlider.Value;
 			spec.Dedup = (DedupPills.SelectedIndex != 0);
 			spec.DedupLevel = DedupModePills.SelectedIndex;
-			spec.DedupSmart = DedupSmartPills.SelectedIndex;
+			spec.DedupSmart = DedupSmartPills.SelectedIndex switch { 0 => 2, 1 => 0, _ => 1 };
 			spec.DedupAnime = DedupAnimePills.SelectedIndex;
 			spec.DedupFps = dedupFps;
 			spec.DedupAlgo = DedupAlgoPills.SelectedIndex;

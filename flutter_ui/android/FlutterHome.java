@@ -288,6 +288,12 @@ public final class FlutterHome extends FlutterActivity {
                     case "shareLog":
                         shareLog(reply);
                         return;
+                    case "openOutput":
+                        openOutput(call.arguments, reply);
+                        return;
+                    case "shareOutput":
+                        shareOutput(call.arguments, reply);
+                        return;
                     case "sponsor":
                         sponsor(reply);
                         return;
@@ -481,6 +487,143 @@ public final class FlutterHome extends FlutterActivity {
             reply.success(true);
         } catch (Exception e) {
             reply.error("browser", "未找到可用的浏览器。你可以在浏览器中手动访问:\n\n" + url, null);
+        }
+    }
+
+    private static String safeMediaMime(String raw) {
+        if (raw == null) return null;
+        String value = raw.trim().toLowerCase(Locale.US);
+        switch (value) {
+            case "image/png":
+            case "image/jpeg":
+            case "video/mp4":
+            case "image/*":
+            case "video/*":
+                return value;
+            default:
+                return null;
+        }
+    }
+
+    private static String inferMediaMime(String raw) {
+        if (raw == null) return null;
+        String lower = raw.toLowerCase(Locale.US);
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        return null;
+    }
+
+    private Uri resolveOutputUri(String raw) {
+        if (raw == null) return null;
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return null;
+        if (trimmed.startsWith("content://")) {
+            Uri parsed = Uri.parse(trimmed);
+            return "content".equals(parsed.getScheme()) ? parsed : null;
+        }
+        File file = new File(trimmed);
+        if (!file.isFile()) return null;
+        return ShareProvider.outputUriFor(this, file);
+    }
+
+    private void openOutput(Object args, MethodChannel.Result reply) {
+        if (!(args instanceof Map<?, ?>)) {
+            reply.error("open", "找不到已保存的成品文件", null);
+            return;
+        }
+        Map<?, ?> map = (Map<?, ?>) args;
+        String rawUri = map.get("uri") instanceof String ? (String) map.get("uri") : null;
+        String mime = safeMediaMime(map.get("mime") instanceof String ? (String) map.get("mime") : null);
+        if (mime == null) mime = inferMediaMime(rawUri);
+        if (mime == null) mime = "*/*";
+        Uri target = resolveOutputUri(rawUri);
+        if (target == null) {
+            reply.error("open", "找不到已保存的成品文件", null);
+            return;
+        }
+        Intent view = new Intent(Intent.ACTION_VIEW);
+        view.setDataAndType(target, mime);
+        view.setClipData(ClipData.newUri(getContentResolver(), "ALH Pro", target));
+        view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(view);
+            reply.success(true);
+        } catch (ActivityNotFoundException ignored) {
+            try {
+                Intent chooser = Intent.createChooser(view, "打开方式");
+                chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(chooser);
+                reply.success(true);
+            } catch (Exception e) {
+                reply.error("open", "未找到可打开此文件的应用", null);
+            }
+        } catch (Exception e) {
+            reply.error("open", "无法打开成品文件", null);
+        }
+    }
+
+    private void shareOutput(Object args, MethodChannel.Result reply) {
+        if (!(args instanceof Map<?, ?>)) {
+            reply.error("share", "找不到可分享的成品文件", null);
+            return;
+        }
+        Map<?, ?> map = (Map<?, ?>) args;
+        Object rawUris = map.get("uris");
+        if (!(rawUris instanceof List<?>)) {
+            reply.error("share", "找不到可分享的成品文件", null);
+            return;
+        }
+        ArrayList<Uri> resolved = new ArrayList<>();
+        boolean allImage = true;
+        boolean allVideo = true;
+        for (Object item : (List<?>) rawUris) {
+            if (!(item instanceof String)) continue;
+            String raw = (String) item;
+            Uri u = resolveOutputUri(raw);
+            if (u == null) continue;
+            resolved.add(u);
+            String m = getContentResolver().getType(u);
+            if (m == null) m = inferMediaMime(raw);
+            if (m == null || !m.startsWith("image/")) allImage = false;
+            if (m == null || !m.startsWith("video/")) allVideo = false;
+        }
+        if (resolved.isEmpty()) {
+            reply.error("share", "找不到可分享的成品文件", null);
+            return;
+        }
+        String hintMime = safeMediaMime(map.get("mime") instanceof String ? (String) map.get("mime") : null);
+        String shareMime;
+        if (resolved.size() == 1) {
+            shareMime = hintMime != null ? hintMime : getContentResolver().getType(resolved.get(0));
+            if (shareMime == null) shareMime = "*/*";
+        } else if (allImage) {
+            shareMime = "image/*";
+        } else if (allVideo) {
+            shareMime = "video/*";
+        } else {
+            shareMime = "*/*";
+        }
+        Intent send = resolved.size() == 1 ? new Intent(Intent.ACTION_SEND) : new Intent(Intent.ACTION_SEND_MULTIPLE);
+        send.setType(shareMime);
+        ClipData clip = ClipData.newUri(getContentResolver(), "ALH Pro", resolved.get(0));
+        if (resolved.size() == 1) {
+            send.putExtra(Intent.EXTRA_STREAM, resolved.get(0));
+        } else {
+            send.putParcelableArrayListExtra(Intent.EXTRA_STREAM, resolved);
+            for (int i = 1; i < resolved.size(); i++) {
+                clip.addItem(new ClipData.Item(resolved.get(i)));
+            }
+        }
+        send.setClipData(clip);
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            Intent chooser = Intent.createChooser(send, "分享成品");
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(chooser);
+            reply.success(true);
+        } catch (Exception e) {
+            reply.error("share", "无法打开分享面板", null);
         }
     }
 
@@ -824,20 +967,81 @@ public final class FlutterHome extends FlutterActivity {
             return new Uri.Builder().scheme("content").authority(AUTHORITY).appendPath(file.getName()).build();
         }
 
+        private static File outputRoot(Context context, String scope) {
+            if ("priv_pic".equals(scope)) {
+                File base = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES);
+                return base == null ? null : new File(base, "ALH Pro");
+            }
+            if ("priv_mov".equals(scope)) {
+                File base = context.getExternalFilesDir(Environment.DIRECTORY_MOVIES);
+                return base == null ? null : new File(base, "ALH Pro");
+            }
+            if (Build.VERSION.SDK_INT < 29 && "pub_pic".equals(scope)) {
+                return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ALH Pro");
+            }
+            if (Build.VERSION.SDK_INT < 29 && "pub_mov".equals(scope)) {
+                return new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), "ALH Pro");
+            }
+            return null;
+        }
+
+        private static boolean isAllowedMediaName(String name) {
+            if (name == null || name.isEmpty() || name.contains("..") || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) {
+                return false;
+            }
+            String lower = name.toLowerCase(Locale.US);
+            return lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".mp4");
+        }
+
+        static Uri outputUriFor(Context context, File file) {
+            if (file == null || !isAllowedMediaName(file.getName())) return null;
+            String[] scopes = Build.VERSION.SDK_INT < 29
+                ? new String[] { "priv_pic", "priv_mov", "pub_pic", "pub_mov" }
+                : new String[] { "priv_pic", "priv_mov" };
+            try {
+                String target = file.getCanonicalPath();
+                for (String scope : scopes) {
+                    File root = outputRoot(context, scope);
+                    if (root == null) continue;
+                    String base = root.getCanonicalPath();
+                    if (target.startsWith(base + File.separator)) {
+                        return new Uri.Builder().scheme("content").authority(AUTHORITY)
+                            .appendPath(scope).appendPath(file.getName()).build();
+                    }
+                }
+            } catch (IOException ignored) { }
+            return null;
+        }
+
         private static File fileFor(Context context, Uri uri) throws FileNotFoundException {
             if (uri == null || !AUTHORITY.equals(uri.getAuthority())) throw new FileNotFoundException("无效的分享地址");
             List<String> segments = uri.getPathSegments();
-            if (segments == null || segments.size() != 1) throw new FileNotFoundException("无效的分享文件");
-            String name = segments.get(0);
-            if (name == null || !name.startsWith("ALHPro-日志-") || !name.endsWith(".txt")
-                    || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) throw new FileNotFoundException("无效的分享文件");
+            if (segments == null) throw new FileNotFoundException("无效的分享文件");
             try {
-                File dir = shareDir(context);
-                File file = new File(dir, name);
-                String base = dir.getCanonicalPath();
-                String path = file.getCanonicalPath();
-                if (!path.startsWith(base + File.separator)) throw new FileNotFoundException("无效的分享文件");
-                return file;
+                if (segments.size() == 1) {
+                    String name = segments.get(0);
+                    if (name == null || !name.startsWith("ALHPro-日志-") || !name.endsWith(".txt")
+                            || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) throw new FileNotFoundException("无效的分享文件");
+                    File dir = shareDir(context);
+                    File file = new File(dir, name);
+                    String base = dir.getCanonicalPath();
+                    String path = file.getCanonicalPath();
+                    if (!path.startsWith(base + File.separator)) throw new FileNotFoundException("无效的分享文件");
+                    return file;
+                }
+                if (segments.size() == 2) {
+                    String scope = segments.get(0);
+                    String name = segments.get(1);
+                    if (!isAllowedMediaName(name)) throw new FileNotFoundException("无效的分享文件");
+                    File dir = outputRoot(context, scope);
+                    if (dir == null) throw new FileNotFoundException("无效的分享文件");
+                    File file = new File(dir, name);
+                    String base = dir.getCanonicalPath();
+                    String path = file.getCanonicalPath();
+                    if (!path.startsWith(base + File.separator)) throw new FileNotFoundException("无效的分享文件");
+                    return file;
+                }
+                throw new FileNotFoundException("无效的分享文件");
             } catch (IOException e) {
                 throw new FileNotFoundException(e.getMessage());
             }
@@ -848,7 +1052,12 @@ public final class FlutterHome extends FlutterActivity {
         @Override public String getType(Uri uri) {
             if (uri == null) return null;
             String last = uri.getLastPathSegment();
-            if (last != null && last.toLowerCase(Locale.US).endsWith(".txt")) return "text/plain";
+            if (last == null) return "application/octet-stream";
+            String lower = last.toLowerCase(Locale.US);
+            if (lower.endsWith(".txt")) return "text/plain";
+            if (lower.endsWith(".png")) return "image/png";
+            if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+            if (lower.endsWith(".mp4")) return "video/mp4";
             return "application/octet-stream";
         }
 
@@ -856,16 +1065,17 @@ public final class FlutterHome extends FlutterActivity {
             Context context = getContext();
             if (context == null) throw new FileNotFoundException("上下文不可用");
             File file = fileFor(context, uri);
+            boolean isLog = uri.getPathSegments() != null && uri.getPathSegments().size() == 1;
             String m = mode == null ? "r" : mode;
             int flags;
             if ("r".equals(m)) {
                 if (!file.isFile()) throw new FileNotFoundException("分享文件不存在");
                 flags = ParcelFileDescriptor.MODE_READ_ONLY;
-            } else if ("wt".equals(m)) {
+            } else if (isLog && "wt".equals(m)) {
                 if (Binder.getCallingUid() != android.os.Process.myUid()) throw new SecurityException("只读分享");
                 flags = ParcelFileDescriptor.MODE_WRITE_ONLY | ParcelFileDescriptor.MODE_CREATE | ParcelFileDescriptor.MODE_TRUNCATE;
             } else {
-                throw new FileNotFoundException("不支持的模式");
+                throw new SecurityException("只读分享");
             }
             return ParcelFileDescriptor.open(file, flags);
         }

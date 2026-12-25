@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -11,6 +12,13 @@ List<int>? _parts(String value) {
   final match = _stableTag.firstMatch(value);
   if (match == null) return null;
   return [for (var i = 1; i <= 3; i++) int.parse(match[i]!)];
+}
+
+int _compareParts(List<int> a, List<int> b) {
+  for (var i = 0; i < 3; i++) {
+    if (a[i] != b[i]) return a[i].compareTo(b[i]);
+  }
+  return 0;
 }
 
 class AppRelease {
@@ -51,10 +59,7 @@ class AppRelease {
   bool newerThan(String current) {
     final installed = _parts(current);
     if (installed == null) throw const FormatException('Invalid app version');
-    for (var i = 0; i < 3; i++) {
-      if (_numbers[i] != installed[i]) return _numbers[i] > installed[i];
-    }
-    return false;
+    return _compareParts(_numbers, installed) > 0;
   }
 
   static AppRelease? parse(Object? data) {
@@ -112,16 +117,74 @@ class AppRelease {
   }
 }
 
-Future<AppRelease?> latestRelease() async {
+Future<T?> _firstNonNull<T>(List<Future<T?>> futures) {
+  final done = Completer<T?>();
+  var remaining = futures.length;
+  if (remaining == 0) {
+    done.complete(null);
+    return done.future;
+  }
+  for (final future in futures) {
+    future.then(
+      (value) {
+        if (done.isCompleted) return;
+        if (value != null) {
+          done.complete(value);
+        } else if (--remaining == 0) {
+          done.complete(null);
+        }
+      },
+      onError: (Object _) {
+        if (!done.isCompleted && --remaining == 0) {
+          done.complete(null);
+        }
+      },
+    );
+  }
+  return done.future;
+}
+
+Future<AppRelease?> latestRelease({String? currentVersion}) async {
   final client = HttpClient()
-    ..connectionTimeout = const Duration(seconds: 4)
+    ..connectionTimeout = const Duration(seconds: 5)
     ..userAgent = 'ALH-Pro-Mobile';
   try {
-    try {
-      return await _readRelease(client).timeout(const Duration(seconds: 5));
-    } on Exception {
-      return await _fromGithubPage(client).timeout(const Duration(seconds: 7));
+    final fromApi = await _firstNonNull<AppRelease>([
+      _readRelease(
+        client,
+        Uri.https('api.github.com', '/repos/$_repo/releases/latest'),
+      ).timeout(const Duration(seconds: 6)),
+      _readRelease(
+        client,
+        Uri.parse(
+          'https://$mirrorHost/https://api.github.com/repos/$_repo/releases/latest',
+        ),
+      ).timeout(const Duration(seconds: 6)),
+    ]);
+    if (fromApi != null) {
+      if (currentVersion != null &&
+          _parts(currentVersion) != null &&
+          fromApi.newerThan(currentVersion)) {
+        final xml = await _fetchFeedXml(client);
+        if (xml != null) {
+          final merged = aggregateFeedNotes(
+            xml,
+            currentVersion,
+            fromApi.version,
+          );
+          if (merged.isNotEmpty) return fromApi.withNotes(merged);
+        }
+      }
+      return fromApi;
     }
+    return await _firstNonNull<AppRelease>([
+      _fromGithubPage(client, currentVersion: currentVersion).timeout(
+        const Duration(seconds: 8),
+      ),
+      _fromMirroredFeed(client, currentVersion: currentVersion).timeout(
+        const Duration(seconds: 8),
+      ),
+    ]);
   } finally {
     client.close(force: true);
   }
@@ -137,55 +200,136 @@ Future<String?> _redirect(HttpClient client, String url) async {
       : null;
 }
 
-Future<AppRelease> _fromGithubPage(HttpClient client) async {
-  final release = AppRelease.fromLatestRedirect(
-    await _redirect(client, '$releasesUrl/latest'),
-  );
-  final announcement = _feedNotes(client, release);
-  final apk = '$releasesUrl/download/${release.tag}/ALH-Pro-Mobile.apk';
+Future<({String url, int bytes})?> _probeApk(
+  HttpClient client,
+  String tag,
+) async {
+  final apk = '$releasesUrl/download/$tag/ALH-Pro-Mobile.apk';
   // Probe only the response headers, never follow a signed asset URL.
   try {
     final location = await _redirect(
       client,
       apk,
-    ).timeout(const Duration(seconds: 2));
+    ).timeout(const Duration(seconds: 3));
     if (location != null &&
         location.startsWith('https://release-assets.githubusercontent.com/')) {
-      return AppRelease._(
-        release.tag,
-        release._numbers,
-        apk,
-        null,
-        0,
-        await announcement,
-      );
+      return (url: apk, bytes: 0);
+    }
+  } on Exception {
+    // Fall back to the allowlisted mirror HEAD probe.
+  }
+  try {
+    final req = await client
+        .headUrl(Uri.parse('https://$mirrorHost/$apk'))
+        .timeout(const Duration(seconds: 3));
+    req.followRedirects = false;
+    final response = await req.close().timeout(const Duration(seconds: 3));
+    final length = response.contentLength;
+    await response.drain<void>();
+    if (response.statusCode == HttpStatus.ok && length > 0) {
+      return (url: apk, bytes: length);
     }
   } on Exception {
     // The version and official release page are still available.
   }
-  return release.withNotes(await announcement);
+  return null;
 }
 
-Future<AppRelease?> _readRelease(HttpClient client) async {
+Future<AppRelease> _fromGithubPage(
+  HttpClient client, {
+  String? currentVersion,
+}) async {
+  final release = AppRelease.fromLatestRedirect(
+    await _redirect(client, '$releasesUrl/latest'),
+  );
+  final announcement = _feedNotes(
+    client,
+    release,
+    currentVersion: currentVersion,
+  );
+  final asset = await _probeApk(client, release.tag);
+  final notes = await announcement;
+  if (asset != null) {
+    return AppRelease._(
+      release.tag,
+      release._numbers,
+      asset.url,
+      null,
+      asset.bytes,
+      notes,
+    );
+  }
+  return release.withNotes(notes);
+}
+
+Future<AppRelease?> _fromMirroredFeed(
+  HttpClient client, {
+  String? currentVersion,
+}) async {
   final text = await _readText(
     client,
-    Uri.https('api.github.com', '/repos/$_repo/releases/latest'),
-    'application/vnd.github+json',
+    Uri.parse('https://$mirrorHost/$releasesUrl.atom'),
+    'application/atom+xml',
   );
+  var release = latestFromFeed(text);
+  if (release == null) return null;
+  if (currentVersion != null &&
+      _parts(currentVersion) != null &&
+      release.newerThan(currentVersion)) {
+    final merged = aggregateFeedNotes(text, currentVersion, release.version);
+    if (merged.isNotEmpty) release = release.withNotes(merged);
+  }
+  final asset = await _probeApk(client, release.tag);
+  if (asset != null) {
+    return AppRelease._(
+      release.tag,
+      release._numbers,
+      asset.url,
+      null,
+      asset.bytes,
+      release.notes,
+    );
+  }
+  return release;
+}
+
+Future<AppRelease?> _readRelease(HttpClient client, Uri uri) async {
+  final text = await _readText(client, uri, 'application/vnd.github+json');
   return AppRelease.parse(jsonDecode(text));
 }
 
-Future<String> _feedNotes(HttpClient client, AppRelease release) async {
-  try {
-    final text = await _readText(
-      client,
-      Uri.parse('$releasesUrl.atom'),
-      'application/atom+xml',
-    ).timeout(const Duration(seconds: 3));
-    return notesFromFeed(text, release);
-  } on Exception {
-    return '';
+Future<String?> _fetchFeedXml(HttpClient client) async {
+  for (final feedUrl in [
+    '$releasesUrl.atom',
+    'https://$mirrorHost/$releasesUrl.atom',
+  ]) {
+    try {
+      return await _readText(
+        client,
+        Uri.parse(feedUrl),
+        'application/atom+xml',
+      ).timeout(const Duration(seconds: 3));
+    } on Exception {
+      // Try next feed endpoint.
+    }
   }
+  return null;
+}
+
+Future<String> _feedNotes(
+  HttpClient client,
+  AppRelease release, {
+  String? currentVersion,
+}) async {
+  final text = await _fetchFeedXml(client);
+  if (text == null) return '';
+  if (currentVersion != null &&
+      _parts(currentVersion) != null &&
+      release.newerThan(currentVersion)) {
+    final merged = aggregateFeedNotes(text, currentVersion, release.version);
+    if (merged.isNotEmpty) return merged;
+  }
+  return notesFromFeed(text, release);
 }
 
 Future<String> _readText(HttpClient client, Uri uri, String accept) async {
@@ -208,6 +352,105 @@ Future<String> _readText(HttpClient client, Uri uri, String accept) async {
 
 // Read only GitHub's escaped, plain-text content. Never render external
 // HTML, resolve entities via a parser, or use feed links for downloads.
+String _extractFeedContent(String entry) {
+  final content = RegExp(r'<content\s+type="html"[^>]*>').firstMatch(entry);
+  if (content == null) return '';
+  final stop = entry.indexOf('</content>', content.end);
+  if (stop < 0) return '';
+  final html = _entities(entry.substring(content.end, stop));
+  return _readable(
+    html
+        .replaceAll(RegExp(r'<li\b[^>]*>'), '\n• ')
+        .replaceAll(RegExp(r'<h[1-6]\b[^>]*>'), '\n## ')
+        .replaceAll(RegExp(r'</(?:li|p|h[1-6]|div)>|<br\s*/?>'), '\n'),
+  );
+}
+
+AppRelease? latestFromFeed(String text) {
+  final tagLink = RegExp(
+    'href="${RegExp.escape(releasesUrl)}/tag/([^"\\s<>]+)"',
+  );
+  AppRelease? best;
+  for (final item in text.split('<entry>').skip(1)) {
+    final end = item.indexOf('</entry>');
+    if (end < 0) continue;
+    final entry = item.substring(0, end);
+    final content = RegExp(r'<content\s+type="html"[^>]*>').firstMatch(entry);
+    final head = content == null ? entry : entry.substring(0, content.start);
+    final match = tagLink.firstMatch(head);
+    if (match == null) continue;
+    final tag = match[1]!;
+    final parts = _parts(tag);
+    if (parts == null) continue;
+    if (best != null && _compareParts(parts, best._numbers) <= 0) continue;
+    best = AppRelease._(tag, parts, null, null, 0, _extractFeedContent(entry));
+  }
+  return best;
+}
+
+// 跨多版本升级时聚合 (current, latest] 区间内所有稳定正式版更新说明，降序排列。
+String aggregateFeedNotes(
+  String text,
+  String currentVersion,
+  String latestVersion, {
+  int maxLength = 8000,
+}) {
+  final current = _parts(currentVersion);
+  final latest = _parts(latestVersion);
+  if (current == null || latest == null || _compareParts(latest, current) <= 0) {
+    return '';
+  }
+  final tagLink = RegExp(
+    'href="${RegExp.escape(releasesUrl)}/tag/([^"\\s<>]+)"',
+  );
+  final byVersion = <String, ({List<int> parts, String notes})>{};
+  for (final item in text.split('<entry>').skip(1)) {
+    final end = item.indexOf('</entry>');
+    if (end < 0) continue;
+    final entry = item.substring(0, end);
+    final content = RegExp(r'<content\s+type="html"[^>]*>').firstMatch(entry);
+    final head = content == null ? entry : entry.substring(0, content.start);
+    final match = tagLink.firstMatch(head);
+    if (match == null) continue;
+    final parts = _parts(match[1]!);
+    if (parts == null) continue;
+    if (_compareParts(parts, current) <= 0 ||
+        _compareParts(parts, latest) > 0) {
+      continue;
+    }
+    final notes = _extractFeedContent(entry);
+    if (notes.isEmpty) continue;
+    final key = parts.join('.');
+    byVersion.putIfAbsent(key, () => (parts: parts, notes: notes));
+  }
+  if (byVersion.length < 2) return '';
+  final items = byVersion.entries.toList()
+    ..sort((a, b) => _compareParts(b.value.parts, a.value.parts));
+  const trailer = '其余历史版本更新请查看发布页。';
+  final sections = <String>[];
+  var length = 0;
+  var truncated = false;
+  for (final entry in items) {
+    final section = '## v${entry.key}\n${entry.value.notes}';
+    final added = sections.isEmpty ? section.length : section.length + 1;
+    if (length + added > maxLength) {
+      truncated = true;
+      break;
+    }
+    sections.add(section);
+    length += added;
+  }
+  if (sections.isEmpty) {
+    final first = items.first;
+    final budget = maxLength - trailer.length - first.key.length - 8;
+    if (budget <= 0) return trailer;
+    final clipped = String.fromCharCodes(first.value.notes.runes.take(budget));
+    return '## v${first.key}\n$clipped\n$trailer';
+  }
+  if (truncated) sections.add(trailer);
+  return sections.join('\n');
+}
+
 String notesFromFeed(String text, AppRelease release) {
   for (final item in text.split('<entry>').skip(1)) {
     final end = item.indexOf('</entry>');
@@ -219,15 +462,7 @@ String notesFromFeed(String text, AppRelease release) {
             .substring(0, content.start)
             .contains('href="' + release.page + '"'))
       continue;
-    final stop = entry.indexOf('</content>', content.end);
-    if (stop < 0) continue;
-    final html = _entities(entry.substring(content.end, stop));
-    return _readable(
-      html
-          .replaceAll(RegExp(r'<li\b[^>]*>'), '\n• ')
-          .replaceAll(RegExp(r'<h[1-6]\b[^>]*>'), '\n## ')
-          .replaceAll(RegExp(r'</(?:li|p|h[1-6]|div)>|<br\s*/?>'), '\n'),
-    );
+    return _extractFeedContent(entry);
   }
   return '';
 }

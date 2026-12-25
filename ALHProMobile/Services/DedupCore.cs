@@ -1001,7 +1001,8 @@ internal enum DedupExecutionKind
 /// <summary>
 /// 统一的纯托管跨批去重调度引擎（1:1 严格对齐电脑免费版 6 条路径）：
 ///   · 智能检测（Level=0）：全批连续 scdet 语义估拍数 → 置信门控 → 命中走浮点网格+相位对齐；
-///     未命中时：保守档 / 几乎静止(Fps&lt;=0.5) / 几乎连续运动(Fps&gt;=inFps*0.95) 原样保留；
+///     未命中时：几乎连续运动(Fps&gt;=inFps*0.95) 开启逐帧 SsimDedupEngine 监测后续重复帧（不抽掉前段正常运动帧）；
+///     保守档（非连续运动）/ 几乎静止(Fps&lt;=0.5) 原样保留；
 ///     均衡/激进回退 DedupTier 缩放的 SsimDedupEngine，且删帧占比分别需 &gt;=10% / &gt;=5% 才采用，否则原样保留。
 ///   · 动漫模式（Level=1）：5 档除数（2.0/3.0/2.5/1.6/4.0）浮点网格 + 可控相位对齐。
 ///   · 手动模式（Level=2）：
@@ -1311,15 +1312,47 @@ internal sealed class DedupEngineSession
 		// 未命中拍数时的早退规则（1:1 对齐电脑免费版）
 		bool fbStatic = cfInfo.Fps <= 0.5;
 		bool fbContinuous = !fbStatic && cfInfo.Fps >= _srcFps * 0.95;
-		if (smart == 2 || fbStatic || fbContinuous)
+		if (fbContinuous)
+		{
+			// 开头连续运动、后面才出现重复帧/卡顿的片子：不再整段原样放行。
+			// 仍按档位缩放 SSIM 防线，只在后续真正出现重复帧时删除；前面连续帧不会被抽掉。
+			double contForce = DedupTier.Force(smart);
+			double contSad = DedupTier.ScaleSad(3.0, contForce);
+			double contSsim = DedupTier.ScaleSsim(0.97, contForce, smart);
+			double contProtect = DedupTier.ScaleProtect(DedupAlgorithms.SmartFallbackProtectBase, contForce);
+			SsimDedupEngine continuousEngine = new SsimDedupEngine(
+				sadThr: contSad,
+				ssimThr: contSsim,
+				protectRatio: contProtect,
+				window: 1,
+				blockThr: DedupAlgorithms.DefaultBlockThr,
+				segSsim: 0.0,
+				segSad: DedupTier.ScaleSegSad(5.0, contForce),
+				protectSmallMotion: true);
+			List<int> keptContinuous = new List<int>(batchFrames.Count);
+			for (int i = 0; i < batchFrames.Count; i++)
+			{
+				bool isFirst = i == 0;
+				bool isLast = isLastBatch && i == batchFrames.Count - 1;
+				if (continuousEngine.ShouldKeep(batchFrames[i], isFirst, isLast))
+				{
+					keptContinuous.Add(i);
+				}
+				onStep?.Invoke(i + 1, keptContinuous.Count);
+			}
+			_ssim = continuousEngine;
+			ExecutionKind = DedupExecutionKind.SsimPerFrame;
+			EffectiveFps = _srcFps * (double)keptContinuous.Count / (double)Math.Max(1, batchFrames.Count);
+			DecisionSummary = $"智能检测({tierName}):首批为连续运动，后续逐帧监测重复帧（快筛 {contSad:0.##}/SSIM {contSsim:0.###}/保护 {contProtect:0.##}），重复 {batchFrames.Count - keptContinuous.Count}/{batchFrames.Count}";
+			return keptContinuous;
+		}
+		if (smart == 2 || fbStatic)
 		{
 			ExecutionKind = DedupExecutionKind.Passthrough;
 			EffectiveFps = _srcFps;
 			DecisionSummary = smart == 2
 				? $"智能检测({tierName}):未采用拍数({cfInfo.Summary},置信 {cfInfo.Confidence:0%}),保守档不参与回退,原样保留"
-				: (fbStatic
-					? $"智能检测({tierName}):素材几乎无变化,原样保留"
-					: $"智能检测({tierName}):素材几乎连续运动,原样保留");
+				: $"智能检测({tierName}):素材几乎无变化,原样保留";
 			List<int> allEarly = new List<int>(batchFrames.Count);
 			for (int i = 0; i < batchFrames.Count; i++)
 			{

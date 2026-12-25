@@ -18,22 +18,25 @@ public static partial class VideoService
 			return first && w == Math.Round(width * scale / 2) * 2 && h == Math.Round(height * scale / 2) * 2 &&
 				MediaFrameIO.TryRequestedSize(w,h);
 		}
+		var m = UpscaleService.VideoModel(model);
+		scale = Math.Clamp(scale, 1.0, m.NativeScale);
 		return VideoUpscalePolicy.Plan(width, height, scale, fps, MemoryGuard.AvailableBytes(),
-			Environment.Is64BitProcess, UpscaleService.VideoModel(model).X2Param.Length > 0, check,
-			check != null ? AllowSlow : null, SoftwareHevc.Available);
+			Environment.Is64BitProcess, m.X2Param.Length > 0, check,
+			check != null ? AllowSlow : null, SoftwareHevc.Available, largeWorkspace: m.LargeWorkspace);
 	}
 
 	private static VideoUpscalePlan ResolveUpscale(VideoOptions opt, int width, int height, int fps, int model)
 	{
+		double requestedScale = Math.Clamp(opt.UpscaleScale, 1.0, UpscaleService.VideoModel(model).NativeScale);
 		var plan = opt.UpscalePlan;
 		if (plan == null)
 		{
-			plan = PrepareUpscale(width, height, opt.UpscaleScale, model, fps);
+			plan = PrepareUpscale(width, height, requestedScale, model, fps);
 			if (plan.NeedsApproval)
 				throw new InvalidOperationException(plan.Adjustment + "。请在视频超分页重新确认尺寸。");
 			opt.UpscalePlan = plan;
 		}
-		if (plan.SourceW != width || plan.SourceH != height || plan.Scale != opt.UpscaleScale)
+		if (plan.SourceW != width || plan.SourceH != height || plan.Scale != requestedScale)
 			throw new InvalidOperationException("原片尺寸或超分倍率发生变化，请重新添加视频。");
 		return plan;
 	}

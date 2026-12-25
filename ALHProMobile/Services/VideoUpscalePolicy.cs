@@ -12,21 +12,67 @@ internal sealed record VideoUpscalePlan(int SourceW, int SourceH, double Scale, 
 	internal bool NeedsApproval => W != RequestedW || H != RequestedH;
 	internal long Pixels => (long)W * H;
 	internal bool UseX2 => W <= 2 * SourceW && H <= 2 * SourceH;
+	internal bool UseX3 => !UseX2 && W <= 3 * SourceW && H <= 3 * SourceH;
 	internal string Adjustment => $"{SourceW}×{SourceH} 原片，目标 {RequestedW}×{RequestedH}，可输出 {W}×{H}" +
 		(W == SourceW && H == SourceH ? "（仅增强，不放大）" : "") +
 		(MemoryLimited && EncoderLimited ? "。内存和编码器受限" : MemoryLimited ? "。可用内存受限" : "。编码器受限");
+
+	internal VideoUpscalePlan? WithDecodedSource(int decodedW, int decodedH)
+	{
+		if (decodedW == SourceW && decodedH == SourceH) return this;
+		if (decodedW < 2 || decodedH < 2 || Math.Abs(decodedW - SourceW) > 16 || Math.Abs(decodedH - SourceH) > 16) return null;
+		static int Even(double n) => Math.Max(2, (int)Math.Round(n / 2.0) * 2);
+		int nw, nh;
+		if (W == SourceW && H == SourceH)
+		{
+			nw = Math.Min(W, Math.Max(2, decodedW & ~1));
+			nh = Math.Min(H, Math.Max(2, decodedH & ~1));
+		}
+		else
+		{
+			nw = Math.Clamp(Even(decodedW * ((double)W / SourceW)), 2, Math.Min(W, decodedW * 4));
+			nh = Math.Clamp(Even(decodedH * ((double)H / SourceH)), 2, Math.Min(H, decodedH * 4));
+		}
+		return this with
+		{
+			SourceW = decodedW,
+			SourceH = decodedH,
+			RequestedW = Even(decodedW * Scale),
+			RequestedH = Even(decodedH * Scale),
+			W = nw,
+			H = nh,
+		};
+	}
 }
 
 internal static class VideoUpscalePolicy
 {
 	internal const int MaxInputSide = 4096;
-	// Stored video IDs 0..2 are shared with photos. Photo IDs 3 and 4
-	// are CUGAN and x4plus and must never be selected by a video job.
+	// Stored video IDs 0..2 are shared with photos. Photo ID 4 (x4plus)
+	// must never be selected by a video job.
 	// Legacy video IDs 3/4 (old light/sharp ArtCNN) both migrate to the single light model.
-	internal const int MaxVideoModel = 3;
-	internal static int ModelIndex(int value) => Model(value) switch { 3 => 5, var id => id };
-	internal static int Model(int value) => value switch { >= 0 and <= 2 => value, 3 or 4 => 3, _ => 0 };
+	// Video IDs 5 and 6 map to photo ModelList indices 6 (NomosUni SPAN) and 7 (2xNomosUni Compact).
+	// Video ID 7 maps to photo ModelList index 3 (Real-CUGAN denoise3x).
+	internal const int MaxVideoModel = 7;
+	internal static int ModelIndex(int value) => Model(value) switch { 3 => 5, 5 => 6, 6 => 7, 7 => 3, var id => id };
+	internal static int Model(int value) => value switch { >= 0 and <= 2 => value, 3 or 4 => 3, 5 => 5, 6 => 6, 7 => 7, _ => 0 };
+	internal static double MaxScale(int videoModel) => Model(videoModel) == 6 ? 2.0 : 4.0;
 	private const long MiB = 1L << 20;
+
+	internal static string? HeavyJobWarning(VideoUpscalePlan plan, double durationSec, int fps, int videoModel)
+	{
+		long estFrames = durationSec > 0 && double.IsFinite(durationSec)
+			? (long)Math.Round(durationSec * Math.Max(1, fps))
+			: 0;
+		int modelId = Model(videoModel);
+		bool heavyModel = modelId is 0 or 7;
+		bool over4k = plan.Pixels > 3840L * 2160;
+		bool extremeWork = heavyModel && estFrames > 0 &&
+			(double)estFrames * plan.Pixels > 12_000_000_000.0;
+		if (!over4k && !extremeWork) return null;
+		string framesText = estFrames > 0 ? $"约 {estFrames} 帧，" : "";
+		return $"高负载提醒：{plan.W}×{plan.H}，{framesText}预计耗时较长且发热明显。建议改用更轻快的「写实 NomosUni SPAN」或「动漫轻量 ArtCNN」，或降低输出倍率后重试。";
+	}
 
 	// Peak allowances include native tile/model workspace, decode surfaces,
 	// BGRA canvas, YUV scratch, codec buffers and a margin outside the OS reserve.
@@ -45,7 +91,8 @@ internal static class VideoUpscalePolicy
 	internal static long HevcReserve(long pixels) => checked(32 * MiB + 12 * pixels);
 
 	internal static VideoUpscalePlan Plan(int sw, int sh, double scale, int fps, long? available, bool is64Bit,
-		bool hasX2, Func<int, int, bool>? supports, Func<int, int, bool>? supportsSlow = null, bool softwareAvailable = false)
+		bool hasX2, Func<int, int, bool>? supports, Func<int, int, bool>? supportsSlow = null, bool softwareAvailable = false,
+		bool largeWorkspace = false)
 	{
 		if (sw < 2 || sh < 2) throw new InvalidOperationException("无法读取视频尺寸，请检查原片能否正常播放。");
 		if (Math.Max(sw, sh) > MaxInputSide)
@@ -63,7 +110,8 @@ internal static class VideoUpscalePolicy
 		VideoUpscalePlan? TrySize(int w, int h)
 		{
 			long pixels = (long)w * h;
-			long peak = Peak(source, pixels, false, false, hasX2 && w <= 2 * sw && h <= 2 * sh);
+			long peak = Peak(source, pixels, false, false, hasX2 && w <= 2 * sw && h <= 2 * sh)
+				+ (largeWorkspace && (w > 3 * sw || h > 3 * sh) ? 256L * MiB : 0L);
 			if (pixels * 4 > maxCanvas || peak > budget)
 			{
 				memoryLimited = true;
@@ -202,6 +250,8 @@ internal static class VideoExportQuality
 internal sealed class VideoTileBuffer
 {
 	private float[] storage = Array.Empty<float>();
+	private float[] storageAlt = Array.Empty<float>();
+	private int activeSlot;
 	private float[] input = Array.Empty<float>();
 	private byte[] top = Array.Empty<byte>(), left = Array.Empty<byte>();
 	internal int CpuThreads { get; set; }
@@ -209,8 +259,10 @@ internal sealed class VideoTileBuffer
 	private int calls;
 	internal void StartFrame() { inferenceMs = 0; calls = 0; }
 	internal void RecordTile(double elapsedMs) { inferenceMs += elapsedMs; calls++; }
+	internal void SwapOutputSlot() => activeSlot ^= 1;
+	internal void TrimAlt() { storageAlt = Array.Empty<float>(); activeSlot = 0; }
 	internal string FrameStats() =>
-		$"，分块推理 {calls} 次，含数据传输 {inferenceMs:0} ms，托管工作区 {((long)input.Length * 4 + (long)storage.Length * 4 + top.Length + left.Length) / 1048576.0:0.#} MiB";
+		$"，分块推理 {calls} 次，含数据传输 {inferenceMs:0} ms，托管工作区 {((long)input.Length * 4 + (long)storage.Length * 4 + (long)storageAlt.Length * 4 + top.Length + left.Length) / 1048576.0:0.#} MiB";
 	internal byte[] Feather(bool horizontal, int length)
 	{
 		ref byte[] strip = ref (horizontal ? ref top : ref left);
@@ -223,7 +275,8 @@ internal sealed class VideoTileBuffer
 	internal bool PoolActive { get; set; }
 	internal void Trim()
 	{
-		input = storage = Array.Empty<float>();
+		input = storage = storageAlt = Array.Empty<float>();
+		activeSlot = 0;
 		top = left = Array.Empty<byte>();
 		Reuse.Clear();
 	}
@@ -253,7 +306,8 @@ internal sealed class VideoTileBuffer
 	internal float[] Acquire(int length)
 	{
 		if (length <= 0) throw new ArgumentOutOfRangeException(nameof(length));
-		if (storage.Length < length) storage = new float[length];
-		return storage;
+		ref float[] target = ref (activeSlot == 0 ? ref storage : ref storageAlt);
+		if (target.Length < length) target = new float[length];
+		return target;
 	}
 }

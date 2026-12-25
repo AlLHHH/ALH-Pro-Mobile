@@ -14,7 +14,7 @@ import 'page_slide.dart';
 import 'support_panel.dart';
 import 'settings_help.dart';
 
-const fallbackVersion = '1.1.1';
+const fallbackVersion = '1.1.2';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -37,13 +37,35 @@ void main() {
   runApp(Studio(engine: Engine()));
 }
 
+class _UpdateRouteObserver extends NavigatorObserver {
+  _UpdateRouteObserver(this.onReturned);
+  final VoidCallback onReturned;
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      onReturned();
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      onReturned();
+}
+
 class Studio extends StatefulWidget {
   const Studio({
     super.key,
     required this.engine,
-    this.fetchRelease = latestRelease,
+    this.fetchRelease,
+    this.fetchReleaseForVersion,
+    this.retryDelays = const [
+      Duration(seconds: 10),
+      Duration(seconds: 30),
+      Duration(seconds: 90),
+    ],
   });
-  final Future<AppRelease?> Function() fetchRelease;
+  final Future<AppRelease?> Function()? fetchRelease;
+  final Future<AppRelease?> Function(String currentVersion)?
+  fetchReleaseForVersion;
+  final List<Duration> retryDelays;
   final Engine engine;
   @override
   State<Studio> createState() => _StudioState();
@@ -61,10 +83,20 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   int _cacheReads = 0;
   int _cacheTicket = 0;
   int _cachePolls = 0;
-  Timer? timer, save, _nextUpdate;
+  Timer? timer, save, _nextUpdate, _retryUpdate;
   bool _updateDue = true;
+  bool _updateSettled = false;
+  int _updateRetryCount = 0;
+  bool _showingUpdate = false;
   String? _announcedVersion;
   int _runs = 0;
+  late final _UpdateRouteObserver _routeObserver = _UpdateRouteObserver(
+    _schedulePendingUpdateCheck,
+  );
+  bool get _hasPendingUpdate =>
+      available != null &&
+      x['muteUpdates'] != true &&
+      available!.version != _announcedVersion;
   bool locked = false, paused = false, reading = false;
   bool? screenOn;
   int? approvalId;
@@ -110,6 +142,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _nextUpdate?.cancel();
+    _retryUpdate?.cancel();
     releases.dispose();
     timer?.cancel();
     save?.cancel();
@@ -121,6 +154,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     paused = state != AppLifecycleState.resumed;
     if (paused) {
       timer?.cancel();
+      _retryUpdate?.cancel();
       flush();
     } else {
       if (running) poll();
@@ -128,7 +162,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         readBackground();
         readCache();
       }
-      if (_updateDue || info['showChanges'] == true) _queueStartupCheck();
+      if (!_updateSettled && x['muteUpdates'] != true && !agreement) {
+        _updateDue = true;
+        _updateRetryCount = 0;
+      }
+      if (_updateDue || info['showChanges'] == true || _hasPendingUpdate) {
+        _queueStartupCheck();
+      }
     }
   }
 
@@ -163,9 +203,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           if (mounted) poll();
         });
       }
+      readBackground();
       if (tab == 3) {
         readCache();
-        readBackground();
       }
     } catch (e) {
       if (mounted) setState(() => failure = errorText(e));
@@ -217,6 +257,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   // one check due, never a queue of missed requests.
   void _scheduleUpdate() {
     _nextUpdate?.cancel();
+    _retryUpdate?.cancel();
     _updateDue = false;
     if (x['muteUpdates'] == true || agreement || info['version'] is! String)
       return;
@@ -224,6 +265,49 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       _updateDue = true;
       if (mounted && !paused) unawaited(_checkUpdates());
     });
+  }
+
+  void _scheduleRetry() {
+    if (x['muteUpdates'] == true ||
+        agreement ||
+        paused ||
+        info['version'] is! String)
+      return;
+    if (_updateRetryCount >= widget.retryDelays.length) return;
+    final delay = widget.retryDelays[_updateRetryCount++];
+    _retryUpdate?.cancel();
+    _retryUpdate = Timer(delay, () {
+      if (mounted && !paused && x['muteUpdates'] != true && !agreement) {
+        unawaited(_checkUpdates());
+      }
+    });
+  }
+
+  void _schedulePendingUpdateCheck() {
+    if (!_hasPendingUpdate || agreement || paused) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_tryShowPendingUpdate());
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _tryShowPendingUpdate() async {
+    if (!mounted ||
+        paused ||
+        agreement ||
+        _showingChanges ||
+        _showingUpdate ||
+        running ||
+        locked ||
+        _pickingPage != null ||
+        !_hasPendingUpdate) {
+      return;
+    }
+    final navigator = nav.currentState;
+    if (navigator == null || navigator.canPop()) return;
+    final pending = available!;
+    _announcedVersion = pending.version;
+    await _showUpdate(pending);
   }
 
   bool _showingChanges = false;
@@ -257,7 +341,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           _showingChanges = false;
         }
       }
-      if (mounted && _updateDue) unawaited(_checkUpdates());
+      if (mounted && _updateDue) {
+        unawaited(_checkUpdates());
+      } else if (mounted && _hasPendingUpdate) {
+        unawaited(_tryShowPendingUpdate());
+      }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
@@ -277,11 +365,6 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       if (manual && !details) setState(() => _manualRequested = true);
       return;
     }
-    final quiet =
-        running ||
-        locked ||
-        _pickingPage != null ||
-        nav.currentState?.canPop() != false;
     final runsAtRequest = _runs;
     _scheduleUpdate();
     setState(() {
@@ -298,7 +381,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     AppRelease? release;
     bool newer = false;
     try {
-      release = await widget.fetchRelease();
+      release = await (widget.fetchRelease != null
+          ? widget.fetchRelease!()
+          : (widget.fetchReleaseForVersion ??
+                (v) => latestRelease(currentVersion: v))(current));
       newer = release?.newerThan(current) ?? false;
     } catch (_) {
       // An offline launch must never block local processing.
@@ -326,25 +412,32 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       offline: release == null,
       cached: reuseNotes || release == null && cached != null,
     );
+    if (release != null) {
+      _updateSettled = true;
+      _updateRetryCount = 0;
+      _retryUpdate?.cancel();
+    }
     setState(() {
       if (release != null) available = newer ? release : null;
       _checking = false;
       _manualRequested = false;
     });
+    if (release == null && !requested && !details) {
+      _scheduleRetry();
+    }
     if (details) return;
+    if (!requested) {
+      if (x['muteUpdates'] == true || !newer) return;
+      await _tryShowPendingUpdate();
+      return;
+    }
     final navigator = nav.currentState;
     if (paused ||
         locked ||
         _runs != runsAtRequest ||
-        (!requested && (running || quiet || _pickingPage != null)) ||
         agreement ||
         navigator == null ||
         navigator.canPop())
-      return;
-    if (!requested &&
-        (x['muteUpdates'] == true ||
-            !newer ||
-            release?.version == _announcedVersion))
       return;
     if (release != null && !newer) {
       toast('当前已是最新版本 $current');
@@ -355,20 +448,27 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   }
 
   Future<void> _showUpdate(AppRelease? release) async {
+    if (_showingUpdate) return;
     final navigator = nav.currentState;
     if (navigator == null || navigator.canPop()) return;
     final current = info['version'] as String;
-    final url = await navigator.push(
-      DialogRoute<String>(
-        context: navigator.context,
-        animationStyle: motionStyle(navigator.context),
-        builder: (_) => UpdateDialog(
-          current: current,
-          release: release,
-          onDetails: openUpdateDetails,
+    _showingUpdate = true;
+    String? url;
+    try {
+      url = await navigator.push(
+        DialogRoute<String>(
+          context: navigator.context,
+          animationStyle: motionStyle(navigator.context),
+          builder: (_) => UpdateDialog(
+            current: current,
+            release: release,
+            onDetails: openUpdateDetails,
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _showingUpdate = false;
+    }
     if (url != null && mounted) await _openReleaseUrl(url);
   }
 
@@ -399,7 +499,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     } catch (e) {
       toast(e);
     } finally {
-      if (mounted) setState(() => locked = false);
+      if (mounted) {
+        setState(() => locked = false);
+        _schedulePendingUpdateCheck();
+      }
     }
   }
 
@@ -471,6 +574,109 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       ],
     ),
   );
+
+  List<MapData> _outputsOf(MapData state) {
+    final raw = state['outputs'];
+    if (raw is! List) return const [];
+    final items = <MapData>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final uri = item['uri'];
+      final mime = item['mime'];
+      if (uri is String && uri.isNotEmpty && mime is String && mime.isNotEmpty) {
+        items.add({'uri': uri, 'mime': mime});
+      }
+    }
+    return items;
+  }
+
+  bool _sameOutputs(Object? a, Object? b) {
+    final la = a is List ? a : const [];
+    final lb = b is List ? b : const [];
+    if (la.length != lb.length) return false;
+    for (var i = 0; i < la.length; i++) {
+      final ma = la[i];
+      final mb = lb[i];
+      if (ma is! Map || mb is! Map) return false;
+      if (ma['uri'] != mb['uri'] || ma['mime'] != mb['mime']) return false;
+    }
+    return true;
+  }
+
+  Future<void> openOutput(List<MapData> outputs) async {
+    if (outputs.isEmpty) return;
+    try {
+      await api.native('openOutput', {
+        'uri': outputs.first['uri'],
+        'mime': outputs.first['mime'],
+      });
+    } catch (e) {
+      if (mounted) toast(e);
+    }
+  }
+
+  Future<void> shareOutputs(List<MapData> outputs) async {
+    if (outputs.isEmpty) return;
+    try {
+      await api.native('shareOutput', {
+        'uris': [for (final o in outputs) o['uri']],
+        'mime': outputs.first['mime'],
+      });
+    } catch (e) {
+      if (mounted) toast(e);
+    }
+  }
+
+  Future<void> _showResultDialog(String message, List<MapData> outputs) async {
+    final action = await nav.currentState!.push(
+      DialogRoute<String>(
+        animationStyle: motionStyle(nav.currentContext!),
+        context: nav.currentContext!,
+        builder: (c) => AlertDialog(
+          title: const Text('处理结果'),
+          content: SingleChildScrollView(
+            child: Text(message, style: const TextStyle(height: 1.55)),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(c, 'share'),
+              child: Text(outputs.length > 1 ? '分享 (${outputs.length})' : '分享'),
+            ),
+            OutlinedButton(
+              onPressed: () => Navigator.pop(c, 'open'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 40),
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                textStyle: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              child: const Text('打开查看'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(c, 'ok'),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 40),
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                textStyle: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'open') {
+      await openOutput(outputs);
+    } else if (action == 'share') {
+      await shareOutputs(outputs);
+    }
+  }
 
   Future<bool> confirm(
     String title,
@@ -558,6 +764,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           key == 'liquidGlass' ||
           key == 'sliderBounce' ||
           key == 'swipePages' ||
+          key == 'hideHelp' ||
           key == 'muteUpdates')
         unawaited(flush());
     } else {
@@ -656,7 +863,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) toast(e);
     } finally {
-      if (mounted) setState(() => _pickingPage = null);
+      if (mounted) {
+        setState(() => _pickingPage = null);
+        _schedulePendingUpdateCheck();
+      }
     }
   }
 
@@ -711,6 +921,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           job['log'] != state['log'] ||
           job['outputRate'] != state['outputRate'] ||
           job['speed'] != state['speed'] ||
+          job['device'] != state['device'] ||
+          job['eta'] != state['eta'] ||
+          !_sameOutputs(job['outputs'], state['outputs']) ||
+          job['hint'] != state['hint'] ||
           job['paused'] != state['paused'] ||
           job['approvalId'] != state['approvalId'] ||
           job['pending'] != state['pending']) {
@@ -745,11 +959,20 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         if (tab == job['page'] &&
             !locked &&
             nav.currentState?.canPop() == false) {
-          await confirm('处理结果', job['message'], '知道了', dismiss: false);
+          final outputs = _outputsOf(job);
+          if (outputs.isEmpty) {
+            await confirm('处理结果', job['message'], '知道了', dismiss: false);
+          } else {
+            await _showResultDialog(job['message'] ?? '', outputs);
+          }
         } else {
           toast(job['message'] ?? '处理结束');
         }
-        if (mounted && info['showChanges'] == true) _queueStartupCheck();
+        if (mounted && info['showChanges'] == true) {
+          _queueStartupCheck();
+        } else if (mounted && _hasPendingUpdate) {
+          _schedulePendingUpdateCheck();
+        }
       }
     } catch (e) {
       toast(e);
@@ -797,6 +1020,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
       ),
+      outlinedButtonTheme: OutlinedButtonThemeData(
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(0, 52),
+          textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+          side: BorderSide(color: scheme.onSurface.withValues(alpha: .18)),
+        ),
+      ),
     );
   }
 
@@ -804,6 +1034,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return MaterialApp(
       navigatorKey: nav,
+      navigatorObservers: [_routeObserver],
       scaffoldMessengerKey: messenger,
       debugShowCheckedModeBanner: false,
       locale: const Locale('zh', 'CN'),
@@ -824,7 +1055,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           ),
           child: BounceMotion(
             enabled: x['sliderBounce'] != false,
-            child: child!,
+            child: HelpHints(
+              visible: x['hideHelp'] != true,
+              child: child!,
+            ),
           ),
         );
       },
@@ -1028,19 +1262,28 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     String key,
     List<String> options, {
     int offset = 0,
+    List<int>? values,
     bool sheet = false,
     List<String>? details,
+    List<String?>? badges,
+    Set<int> disabled = const {},
     VoidCallback? help,
-  }) => Choice(
-    key: ValueKey(key),
-    onHelp: help,
-    label: label,
-    items: options,
-    index: ((prefs[key] ?? x[key]) as int) - offset,
-    sheet: sheet,
-    details: details,
-    onChanged: (v) => change(key, v + offset),
-  );
+  }) {
+    final current = (prefs[key] ?? x[key]) as int;
+    final mapped = values?.indexOf(current) ?? -1;
+    return Choice(
+      key: ValueKey(key),
+      onHelp: help,
+      label: label,
+      items: options,
+      index: values == null ? current - offset : (mapped < 0 ? 0 : mapped),
+      sheet: sheet,
+      details: details,
+      badges: badges,
+      disabled: disabled,
+      onChanged: (v) => change(key, values == null ? v + offset : values[v]),
+    );
+  }
   Widget toggle(String label, String key) =>
       Toggle(label, value: prefs[key] ?? x[key], change: (v) => change(key, v));
   Widget slider(
@@ -1113,8 +1356,16 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     final repair = prefs['repair'] as int? ?? 0;
     final fixedRepair = ratios.contains(repair);
     final entries = files[i];
+    final twoXOnly = !interp && is2xOnlyModel(i, prefs);
     final owner = processing(i);
     final result = lastJobs[i];
+    final resultOutputs = _outputsOf(result);
+    final device = (job['device'] as String? ?? '').trim();
+    final eta = (job['eta'] as String? ?? '').trim();
+    final rate = !image ? (job['outputRate'] as String? ?? '') : '';
+    final speed = !image && job['paused'] != true
+        ? (job['speed'] as String? ?? '')
+        : '';
     final log = (result['log'] as String? ?? '').trim();
     return [
       ImportPanel(
@@ -1138,21 +1389,25 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             Panel(
               title: titles[i],
               children: [
-                select(interp ? '补帧倍率' : '放大倍率', 'scale$i', ['2×', '3×', '4×']),
+                Choice(
+                  key: ValueKey('scale$i'),
+                  label: interp ? '补帧倍率' : '放大倍率',
+                  items: const ['2×', '3×', '4×'],
+                  index: twoXOnly ? 0 : x['scale$i'] as int,
+                  disabled: twoXOnly ? const {1, 2} : const {},
+                  onChanged: (v) {
+                    if (!twoXOnly) change('scale$i', v);
+                  },
+                ),
                 if (image) ...[
                   select(
                     '超分模型',
                     'photoModel',
-                    const ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量'],
+                    photoModelOptions,
+                    values: photoModelValues,
                     sheet: true,
-                    details: const [
-                      'realesr-general-x4v3',
-                      'realesr-animevideov3',
-                      '4xLSDIRCompactR3',
-                      'Real-CUGAN up4x-denoise3x',
-                      'Real-ESRGAN x4plus',
-                      'ArtCNN C4F32_DS',
-                    ],
+                    details: photoModelDetails,
+                    badges: photoModelBadges,
                   ),
                   Choice(
                     label: '模糊图智能修复',
@@ -1162,6 +1417,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                         : prefs['repair'] == 2
                         ? 2
                         : 0,
+                    onHelp: () => showHelp(nav.currentContext!, blurRepairHelp),
                     onChanged: (v) =>
                         change('repair', [0, fixedRepair ? repair : 3, 2][v]),
                   ),
@@ -1218,20 +1474,23 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   select(
                     '超分模型',
                     'videoModel',
-                    const ['通用', '动漫', '细节', '动漫轻量'],
+                    videoModelOptions,
+                    values: videoModelValues,
                     sheet: true,
-                    details: const [
-                      'realesr-general-x4v3',
-                      'realesr-animevideov3',
-                      '4xLSDIRCompactR3',
-                      'ArtCNN C4F32_DS',
-                    ],
+                    details: videoModelDetails,
+                    badges: videoModelBadges,
                     help: () => showHelp(nav.currentContext!, videoModelHelp),
                   ),
-                  select('分块大小', 'videoTile', [
-                    for (final size in videoTiles)
-                      size == 0 ? '自动' : '$size × $size px',
-                  ], sheet: true),
+                  select(
+                    '分块大小',
+                    'videoTile',
+                    [
+                      for (final size in videoTiles)
+                        size == 0 ? '自动' : '$size × $size px',
+                    ],
+                    sheet: true,
+                    help: () => showHelp(nav.currentContext!, videoTileHelp),
+                  ),
                 ],
               ],
             ),
@@ -1253,7 +1512,12 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                           child: Column(
                             children: [
                               if (x['mode'] == 0)
-                                select('检测策略', 'smart', ['均衡', '激进', '保守']),
+                                select(
+                                  '检测策略',
+                                  'smart',
+                                  smartOptions,
+                                  values: smartValues,
+                                ),
                               if (x['mode'] == 1)
                                 select('动漫节奏', 'anime', [
                                   '去除一拍二',
@@ -1360,24 +1624,61 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         Panel(
           key: ValueKey('active-job-$i'),
           title: titles[i],
-          trailing: !image && (job['outputRate'] ?? '').isNotEmpty
+          trailing: device.isNotEmpty || rate.isNotEmpty
               ? Expanded(
                   flex: 2,
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      Text(
-                        job['outputRate'],
-                        textAlign: TextAlign.end,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14,
-                        ),
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          if (device.isNotEmpty)
+                            DecoratedBox(
+                              key: ValueKey('job-device-$i'),
+                              decoration: BoxDecoration(
+                                color: Theme.of(
+                                  nav.currentContext!,
+                                ).colorScheme.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(20),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2,
+                                ),
+                                child: Text(
+                                  device,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: Theme.of(
+                                      nav.currentContext!,
+                                    ).colorScheme.onSurfaceVariant,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          if (device.isNotEmpty && rate.isNotEmpty)
+                            const SizedBox(width: 6),
+                          if (rate.isNotEmpty)
+                            Flexible(
+                              child: Text(
+                                rate,
+                                textAlign: TextAlign.end,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 14,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                      if (job['paused'] != true &&
-                          (job['speed'] ?? '').isNotEmpty)
+                      if (speed.isNotEmpty)
                         Text(
-                          job['speed'],
+                          speed,
                           textAlign: TextAlign.end,
                           style: TextStyle(
                             color: Theme.of(
@@ -1397,6 +1698,50 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
               value: job['pct'] == 0 ? null : (job['pct'] as num) / 100,
               borderRadius: BorderRadius.circular(6),
             ),
+            if (job['paused'] != true && eta.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                eta,
+                key: ValueKey('job-eta-$i'),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: Theme.of(
+                    nav.currentContext!,
+                  ).colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+            if ((job['hint'] as String? ?? '').isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Hint(job['hint'] as String),
+            ],
+            if (battery == false && i != 0) ...[
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '未开启后台保活，切后台可能被系统冻结暂停',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: Theme.of(nav.currentContext!)
+                            .colorScheme
+                            .onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => openPermission('openBattery'),
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: const Text('去开启'),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 14),
             Row(
               children: [
@@ -1418,10 +1763,59 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           ],
         ),
       if (!running && (result['message'] ?? '').isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Text(result['message']),
-        ),
+        if (resultOutputs.isEmpty)
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(result['message']),
+          )
+        else
+          Panel(
+            key: ValueKey('result-actions-$i'),
+            animate: false,
+            children: [
+              Text(result['message']),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: () => openOutput(resultOutputs),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(0, 42),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        textStyle: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 17),
+                      label: const Text('打开查看'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: FilledButton.tonalIcon(
+                      onPressed: () => shareOutputs(resultOutputs),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(0, 42),
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        textStyle: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      icon: const Icon(Icons.share_rounded, size: 17),
+                      label: Text(
+                        resultOutputs.length > 1
+                            ? '分享 (${resultOutputs.length})'
+                            : '分享',
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
       if (prefs['logs'] == true &&
           !owner &&
           entries.isNotEmpty &&
@@ -1541,7 +1935,12 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                       option('左右滑动切换页面', 'swipePages'),
                     ],
                   ),
-                  Panel(children: [option('显示运行日志', 'logs')]),
+                  Panel(
+                    children: [
+                      option('显示运行日志', 'logs'),
+                      option('隐藏问号提示', 'hideHelp'),
+                    ],
+                  ),
                   Panel(
                     children: [
                       option('处理时削弱界面动效', 'reduceMotionWhileProcessing'),

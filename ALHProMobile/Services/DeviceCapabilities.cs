@@ -38,14 +38,18 @@ public static class DeviceCapabilities
 				return ncnnThreads.GetValueOrDefault();
 			}
 			int num = NcnnCpu.PhysicalBigCores();
-			_ncnnThreads = Math.Clamp((num > 0) ? num : IntraThreads, 1, 8);
+			DeviceTier tier = Tier;
+			int fallback = tier.BigCores >= 3
+				? Math.Min(tier.BigCores, 4)
+				: (tier.BigCores == 0 && tier.CpuCores >= 6 ? 4 : tier.IntraThreads);
+			_ncnnThreads = Math.Clamp(Math.Max(num, fallback), 1, 8);
 			return _ncnnThreads.Value;
 		}
 	}
 
 	/// <summary>
 	/// ALH Frame 光流内核的线程预算:只按大核给(大小核全塞满会让小核拖慢并触发降频),
-	/// 未分出大核时退回总核数预算,统一钳在 1..8。AlhFlowService.Threads 直接用它。
+	/// 未分出大核(全核同频或全高性能核)时按总核数预算(已预留 1~2 核),统一钳在 1..8。AlhFlowService.Threads 直接用它。
 	/// </summary>
 	public static int AlhThreads
 	{
@@ -103,6 +107,60 @@ public static class DeviceCapabilities
 		return new DeviceTier((totalRamMB >= 6000) ? "高端" : ((totalRamMB >= 3000) ? "中端" : "低端"), totalRamMB, num, num2, tileInput, intraThreads);
 	}
 
+	internal static int CountPerformanceCores(IReadOnlyList<long> maxFreqs)
+	{
+		List<long> valid = new List<long>();
+		if (maxFreqs != null)
+		{
+			for (int i = 0; i < maxFreqs.Count; i++)
+			{
+				if (maxFreqs[i] > 0)
+				{
+					valid.Add(maxFreqs[i]);
+				}
+			}
+		}
+		if (valid.Count < 2)
+		{
+			return 0;
+		}
+		long max = valid.Max();
+		long min = valid.Min();
+		if (min >= max * 0.90)
+		{
+			return 0;
+		}
+		int count;
+		if (min < max * 0.72)
+		{
+			// 存在明显能效小核档（如 1+3+4、1+3+2+2）：把所有性能核集群纳入大核预算。
+			count = valid.Count((long f) => f >= max * 0.72 && f > min * 1.12);
+		}
+		else
+		{
+			// 2+6 全大核旗舰（如 SM8850 的 3.53 GHz 性能核）最低频较高，全部视为高性能核；
+			// 传统 4+4 等最低频 < 2.2 GHz 且小核占比 <= 50% 时仍按 0.80 识别大核。
+			int minCount = valid.Count((long f) => f == min);
+			if (min >= 2_600_000)
+			{
+				return 0;
+			}
+			if (min < 2_200_000 && minCount * 2 <= valid.Count)
+			{
+				count = valid.Count((long f) => f >= max * 0.80);
+			}
+			else
+			{
+				return 0;
+			}
+		}
+		if (count <= 0 || count >= valid.Count)
+		{
+			return 0;
+		}
+		return count;
+	}
+
 	private static int CountBigCores(int totalCores)
 	{
 		try
@@ -116,17 +174,7 @@ public static class DeviceCapabilities
 					list.Add(result);
 				}
 			}
-			if (list.Count < 2)
-			{
-				return 0;
-			}
-			long max = list.Max();
-			int num = list.Count((long f) => (double)f >= (double)max * 0.8);
-			if (num >= list.Count)
-			{
-				return 0;
-			}
-			return num;
+			return CountPerformanceCores(list);
 		}
 		catch
 		{

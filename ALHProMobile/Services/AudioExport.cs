@@ -139,6 +139,7 @@ internal static class AudioExport
         try
         {
             source.SelectTrack(sourceTrack);
+            try { source.SeekTo(0, MediaExtractorSeekTo.PreviousSync); } catch { }
             decoder.Configure(input, null, null, MediaCodecConfigFlags.None);
             encoder.Configure(output, null, null, MediaCodecConfigFlags.Encode);
             decoder.Start();

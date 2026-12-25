@@ -25,8 +25,11 @@ internal static class JobHost
 
 internal static class GallerySaver
 {
+    internal readonly record struct SavedMedia(string Uri, string Mime, bool InGallery);
     internal static bool Fail;
+    internal static IReadOnlyList<SavedMedia> Saved = Array.Empty<SavedMedia>();
     internal static TaskCompletionSource Entered, Release;
+    internal static IReadOnlyList<SavedMedia> TakeLastSaved() => Interlocked.Exchange(ref Saved, Array.Empty<SavedMedia>());
     internal static async Task<string> SaveBatchAsync(List<string> files, bool video, CancellationToken ct)
     {
         Entered.SetResult();

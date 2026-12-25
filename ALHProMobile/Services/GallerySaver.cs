@@ -14,6 +14,11 @@ namespace ALHProMobile.Services;
 public static class GallerySaver
 {
 	public readonly record struct SaveResult(string Path, bool InGallery);
+	public readonly record struct SavedMedia(string Uri, string Mime, bool InGallery);
+	private static IReadOnlyList<SavedMedia> _lastSaved = Array.Empty<SavedMedia>();
+
+	internal static IReadOnlyList<SavedMedia> TakeLastSaved() =>
+		Interlocked.Exchange(ref _lastSaved, Array.Empty<SavedMedia>());
 
 	public static async Task<SaveResult> SaveImageAsync(string path, string name)
 	{
@@ -28,6 +33,8 @@ public static class GallerySaver
 
 	internal static async Task<string> SaveBatchAsync(List<string> results, bool video, CancellationToken ct)
 	{
+		Interlocked.Exchange(ref _lastSaved, Array.Empty<SavedMedia>());
+		var saved = new List<SavedMedia>(results.Count);
 		int outside = 0;
 		string dir = "";
 		string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
@@ -39,8 +46,10 @@ public static class GallerySaver
 			JobHost.Report(99, status);
 			string name = $"ALHPro_{ts}_{j+1:00}" + Path.GetExtension(results[j]);
 			var result = await SaveAndroidAsync(results[j], name, video, ct).ConfigureAwait(false);
+			saved.Add(new SavedMedia(result.Path, MimeOf(name), result.InGallery));
 			if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
 		}
+		Interlocked.Exchange(ref _lastSaved, saved);
 		return outside == 0 ? "已保存到手机相册" : $"其中 {outside} 个已保存至应用目录\n{dir}";
 	}
 
