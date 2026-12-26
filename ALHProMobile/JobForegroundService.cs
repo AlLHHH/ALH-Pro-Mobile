@@ -84,7 +84,8 @@ public class JobForegroundService : Service
 		}
 	}
 
-	public static bool InForegroundState { get; private set; }
+	private static volatile bool _inForeground;
+	public static bool InForegroundState { get => _inForeground; private set => _inForeground = value; }
 
 	public static int NotifyCalls { get; private set; }
 
@@ -128,10 +129,23 @@ public class JobForegroundService : Service
 			string reason = (promoteError != null) ? shortMsg(promoteError) : "未知错误";
 			lock (Gate)
 			{
-				InForegroundState = false;
-				LastFailure = "没能进入前台态:" + reason;
+				// A rejected stale start must not stop a newer healthy owner.
+				if (!ReferenceEquals(_self, this)) return StartCommandResult.NotSticky;
+				if (InForegroundState && _desiredSession != 0 && _promotedSession == _desiredSession)
+				{
+					_lastStartId = startId;
+					return StartCommandResult.NotSticky;
+				}
+				if (_desiredSession == session)
+				{
+					InForegroundState = false;
+					LastFailure = "没能进入前台态:" + reason;
+					ReleaseWakeLockLocked();
+				}
 			}
 			JobHost.Acknowledge(session, reason);
+			// Both promotion attempts have failed. Stop only this start request.
+			StopRequest(startId);
 			AppDebug.Log("⚠ 前台服务未能进入前台状态:后台可能被系统冻结,请保持应用在前台。" + reason);
 			return StartCommandResult.NotSticky;
 		}
@@ -142,8 +156,11 @@ public class JobForegroundService : Service
 		{
 			_self = this;
 			_promoted = true;
-			_promotedSession = session;
 			_lastStartId = startId;
+			// A late duplicate must not demote a newer already promoted owner.
+			if (InForegroundState && _desiredSession != 0 && _promotedSession == _desiredSession)
+				session = _desiredSession;
+			_promotedSession = session;
 			if (session != 0L && _desiredSession == session)
 			{
 				InForegroundState = true;
@@ -155,7 +172,7 @@ public class JobForegroundService : Service
 				InForegroundState = false;
 				// 已取消（desired=0）或同会话重拉的旧 start：履约后安全自停。
 				// 若 desired 是另一个更新的非零会话，则等待它的 start 命令来更新通知，不在这里停掉。
-				if (_desiredSession == 0L || (session != 0L && _desiredSession == session))
+				if (_desiredSession == 0L)
 				{
 					stopNow = true;
 				}
@@ -182,14 +199,14 @@ public class JobForegroundService : Service
 
 	private bool PromoteToForeground(ref Exception? error)
 	{
-		Notification? primary = BuildStartupNotification();
+		using Notification? primary = BuildStartupNotification();
 		Exception? firstError = null;
 		if (primary != null && TryStartForeground(primary, out firstError))
 		{
 			return true;
 		}
 		// 主通知被系统拒绝（例如极端情况下自定义资源/样式异常）时，用内置兜底图标的最小通知再履约一次。
-		Notification? fallback = BuildMinimalNotification();
+		using Notification? fallback = BuildMinimalNotification();
 		Exception? secondError = null;
 		if (fallback != null && !ReferenceEquals(fallback, primary) && TryStartForeground(fallback, out secondError))
 		{
@@ -275,14 +292,18 @@ public class JobForegroundService : Service
 	[Java.Interop.Export("onTimeout")]
 	public void OnTimeout(int startId)
 	{
-		if (startId != _lastStartId) return;
-		long session = Interlocked.Read(ref _promotedSession);
-		try { JobHost.StopOnTimeout(session); }
-		finally
+		long session;
+		lock (Gate)
 		{
-			StopForSession(session);
-			StopSelfResult(startId);
+			if (!ReferenceEquals(_self, this) || startId != _lastStartId || !_promoted) return;
+			session = _promotedSession;
+			_promoted = false;
+			InForegroundState = false;
+			ReleaseWakeLockLocked();
+			if (_desiredSession == session) _desiredSession = 0;
 		}
+		try { JobHost.StopOnTimeout(session); }
+		finally { StopRequest(startId); }
 	}
 
 	[Java.Interop.Export("onTimeout")]
@@ -351,6 +372,11 @@ public class JobForegroundService : Service
 			InForegroundState = false;
 			ReleaseWakeLockLocked();
 		}
+		StopRequest(startId);
+	}
+
+	private void StopRequest(int startId)
+	{
 		try
 		{
 			StopSelfResult(startId);
@@ -441,7 +467,7 @@ public class JobForegroundService : Service
 	{
 		lock (Gate)
 		{
-			ReleaseWakeLockLocked();
+			if (JobPause.Paused) ReleaseWakeLockLocked();
 		}
 	}
 
@@ -613,9 +639,14 @@ public class JobForegroundService : Service
 				}
 				return;
 			}
-			manager.Notify(NotificationId, MakeNotification(self, stateText, detail));
+			using var notification = MakeNotification(self, stateText, detail);
 			lock (Gate)
 			{
+				// Building a notification can outlive StopForSession or OnDestroy.
+				if (!ReferenceEquals(self, _self) || !self._promoted || !InForegroundState ||
+					_desiredSession == 0 || self._promotedSession != _desiredSession ||
+					(owner != 0 && owner != _desiredSession)) return;
+				manager.Notify(NotificationId, notification);
 				NotifyCalls++;
 				LastNotifyAt = DateTime.Now;
 			}

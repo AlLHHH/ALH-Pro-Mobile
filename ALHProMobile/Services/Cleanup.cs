@@ -29,12 +29,54 @@ public static class Cleanup
 	{
 		// Only ncnn generated GPU programs. Models, calibration, logs, shared files
 		// and user preferences live outside the manual cleanup allowlist.
-		foreach (string file in Directory.EnumerateFiles(FileSystem.AppDataDirectory, "ncnn_pipe_*.bin"))
+		foreach (string file in Directory.EnumerateFiles(FileSystem.AppDataDirectory, "ncnn_pipe_*.bin*"))
 		{
-			string stem = Path.GetFileNameWithoutExtension(file);
+			if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+			string name = Path.GetFileName(file);
+			if (name.EndsWith(".bin.tmp", StringComparison.Ordinal)) name = name[..^4];
+			if (!name.EndsWith(".bin", StringComparison.Ordinal)) continue;
+			string stem = Path.GetFileNameWithoutExtension(name);
 			if (stem.Length == 22 && stem.AsSpan(10).IndexOfAnyExcept("0123456789ABCDEF".AsSpan()) < 0)
 				yield return file;
 		}
+	}
+
+	private static IEnumerable<string> NpuCaches()
+	{
+		string dir = Path.Combine(FileSystem.AppDataDirectory, "npu_cache");
+		if (!Directory.Exists(dir) || (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) yield break;
+		foreach (string file in Directory.EnumerateFiles(dir))
+		{
+			if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) != 0) continue;
+			string name = Path.GetFileName(file);
+			if ((name.StartsWith("npu_", StringComparison.OrdinalIgnoreCase) &&
+			     (name.EndsWith(".ctx.onnx", StringComparison.OrdinalIgnoreCase) ||
+			      name.EndsWith(".onnx", StringComparison.OrdinalIgnoreCase) ||
+			      name.EndsWith(".tflite", StringComparison.OrdinalIgnoreCase))) ||
+			    name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))
+			{
+				yield return file;
+			}
+		}
+		string litertDir = Path.Combine(dir, "litert_cache");
+		if (Directory.Exists(litertDir) && (File.GetAttributes(litertDir) & FileAttributes.ReparsePoint) == 0)
+		{
+			var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+			foreach (string file in Directory.EnumerateFiles(litertDir, "*", options))
+			{
+				yield return file;
+			}
+		}
+	}
+
+	private static bool WorkActive()
+	{
+#if ANDROID
+		return JobHost.Busy || VideoJobQueue.HasWork || VideoService.HasActiveRun ||
+			UpscaleService.AnyInFlight || RifeService.AnyInFlight;
+#else
+		return false;
+#endif
 	}
 
 	public static int CleanCache(TimeSpan? minAge = null) =>
@@ -43,6 +85,7 @@ public static class Cleanup
 	internal static int CleanCache(TimeSpan timeSpan, string tempRoot)
 	{
 		int num = 0;
+		if (WorkActive()) return 0;
 		DateTime cutoff = DateTime.Now - timeSpan;
 		if (timeSpan == TimeSpan.Zero)
 		{
@@ -50,10 +93,20 @@ public static class Cleanup
 			{
 				foreach (var file in Pipelines())
 				{
+					if (WorkActive()) return num;
 					try { File.Delete(file); num++; } catch (IOException) { }
 				}
 			}
 			catch (Exception ex) { AppDebug.LogException("清理 GPU 缓存", ex); }
+			try
+			{
+				foreach (var file in NpuCaches())
+				{
+					if (WorkActive()) return num;
+					try { File.Delete(file); num++; } catch (IOException) { }
+				}
+			}
+			catch (Exception ex) { AppDebug.LogException("清理 NPU 缓存", ex); }
 		}
 		foreach (string root in Roots(tempRoot))
 		{
@@ -71,7 +124,8 @@ public static class Cleanup
 	private static int CleanOneRoot(string root, DateTime cutoff)
 	{
 		int num = 0;
-		if (string.IsNullOrEmpty(root) || !Directory.Exists(root))
+		if (string.IsNullOrEmpty(root) || !Directory.Exists(root) ||
+			(File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
 		{
 			return 0;
 		}
@@ -83,6 +137,7 @@ public static class Cleanup
 				if (Match(Path.GetFileName(path), AllPrefixes) && IsOldEnough(path, cutoff) &&
 					(File.GetAttributes(path) & FileAttributes.ReparsePoint) == 0)
 				{
+					if (WorkActive()) return num;
 					Directory.Delete(path, recursive: true);
 					num++;
 				}
@@ -96,8 +151,10 @@ public static class Cleanup
 		{
 			try
 			{
-				if (Match(Path.GetFileName(path2), AllPrefixes) && IsOldEnough(path2, cutoff))
+				if (Match(Path.GetFileName(path2), AllPrefixes) && IsOldEnough(path2, cutoff) &&
+					(File.GetAttributes(path2) & FileAttributes.ReparsePoint) == 0)
 				{
+					if (WorkActive()) return num;
 					File.Delete(path2);
 					num++;
 				}
@@ -166,6 +223,9 @@ public static class Cleanup
 			catch (UnauthorizedAccessException) { }
 		}
 		try { foreach (var file in Pipelines()) Count(file); }
+		catch (IOException) { }
+		catch (UnauthorizedAccessException) { }
+		try { foreach (var file in NpuCaches()) Count(file); }
 		catch (IOException) { }
 		catch (UnauthorizedAccessException) { }
 		return total;

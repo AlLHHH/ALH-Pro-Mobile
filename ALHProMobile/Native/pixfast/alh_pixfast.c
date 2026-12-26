@@ -16,6 +16,20 @@
 #define ALH_EXPORT
 #endif
 
+// Buffer sizes are owned by callers. Reject shapes that cannot be addressed
+// even with a complete buffer, including on 32-bit ARM.
+static inline int valid_bgra(int w, int h, int stride) {
+    return w > 0 && h > 0 && (int64_t)w * 4 <= stride &&
+           (uint64_t)(h - 1) * stride + (uint64_t)w * 4 <= PTRDIFF_MAX;
+}
+
+static inline int valid_planes(int w, int h, const float* p) {
+    return w > 0 && h > 0 && (uintptr_t)p % sizeof(float) == 0 &&
+           (uint64_t)w * h <= PTRDIFF_MAX / (3 * sizeof(float));
+}
+
+static inline int coeff(int x) { return x >= -1024 && x <= 1024; }
+
 static inline uint8_t clamp_u8(int32_t v) {
     if (v < 0) return 0;
     if (v > 255) return 255;
@@ -35,6 +49,11 @@ static inline uint8x8_t pack_clamp_s32_to_u8(int32x4_t lo, int32x4_t hi) {
     return vqmovun_s16(s16);
 }
 
+// With bounded coefficients the rounded intermediate fits int16.
+static inline uint8x8_t round_channel(int32x4_t lo, int32x4_t hi) {
+    return vqmovun_s16(vcombine_s16(vrshrn_n_s32(lo, 8), vrshrn_n_s32(hi, 8)));
+}
+
 static inline uint16x4_t load_bgra4_u16(const uint8_t* p) {
     uint32_t raw;
     memcpy(&raw, p, sizeof(raw));
@@ -43,7 +62,7 @@ static inline uint16x4_t load_bgra4_u16(const uint8_t* p) {
 #endif
 
 ALH_EXPORT const char* alh_pix_build_tag(void) {
-    return "2026-12-25-neon-v2";
+    return "2026-12-25-neon-v2+uv16";
 }
 
 ALH_EXPORT void alh_yuv_rows_to_bgra(
@@ -69,19 +88,17 @@ ALH_EXPORT void alh_yuv_rows_to_bgra(
     int bu,
     int from,
     int to) {
-    if (!yBase || !uBase || !vBase || !dst || w <= 0 || from >= to) return;
+    if (!yBase || !uBase || !vBase || !dst || w <= 0 || from < 0 || from >= to ||
+        yPix <= 0 || uPix <= 0 || vPix <= 0 || yLen <= 0 || uLen <= 0 || vLen <= 0 ||
+        (int64_t)(w - 1) * yPix >= yRow || (int64_t)((w - 1) / 2) * uPix >= uRow ||
+        (int64_t)((w - 1) / 2) * vPix >= vRow ||
+        (uint64_t)w * to > PTRDIFF_MAX / 4 || yo < 0 || yo > 255 ||
+        !coeff(yk) || !coeff(rv) || !coeff(gu) || !coeff(gv) || !coeff(bu)) return;
 
 #if ALH_HAVE_NEON
-    const int fast_uv_planar = (yPix == 1 && uPix == 1 && vPix == 1);
-    const int fast_uv_semi = (yPix == 1 && uPix == 2 && vPix == 2);
-    const int32x4_t v_yk = vdupq_n_s32(yk);
-    const int32x4_t v_yo = vdupq_n_s32(yo);
-    const int32x4_t v_rv = vdupq_n_s32(rv);
-    const int32x4_t v_ngu = vdupq_n_s32(-gu);
-    const int32x4_t v_ngv = vdupq_n_s32(-gv);
-    const int32x4_t v_bu = vdupq_n_s32(bu);
-    const int32x4_t v_128 = vdupq_n_s32(128);
-    const uint8x8_t v_alpha = vdup_n_u8(255);
+    int planar = uPix == 1 && vPix == 1;
+    int uv = uPix == 2 && vPix == 2 && uRow == vRow && uBase + 1 == vBase;
+    int vu = uPix == 2 && vPix == 2 && uRow == vRow && vBase + 1 == uBase;
 #endif
 
     for (int i = from; i < to; i++) {
@@ -89,64 +106,46 @@ ALH_EXPORT void alh_yuv_rows_to_bgra(
         int64_t uOff = (int64_t)(i >> 1) * uRow;
         int64_t vOff = (int64_t)(i >> 1) * vRow;
         int rowOk = (yOff >= 0) && (yOff + (int64_t)(w - 1) * yPix < yLen);
-        const uint8_t* ptr = yBase + yOff;
+        const uint8_t* ptr = rowOk ? yBase + yOff : yBase;
         uint8_t* out = dst + (size_t)i * (size_t)w * 4;
         int j = 0;
 
 #if ALH_HAVE_NEON
-        if (rowOk && (fast_uv_planar || fast_uv_semi) && uOff >= 0 && vOff >= 0) {
-            for (; j + 7 < w; j += 8) {
-                int half = j >> 1;
-                int64_t ui = uOff + (int64_t)half * uPix;
-                int64_t vi = vOff + (int64_t)half * vPix;
-                uint8x8_t u4x8, v4x8;
-                if (fast_uv_planar) {
-                    if (ui + 7 >= uLen || vi + 7 >= vLen) break;
-                    u4x8 = vld1_u8(uBase + ui);
-                    v4x8 = vld1_u8(vBase + vi);
+        if (rowOk && yPix == 1 && (planar || uv || vu)) {
+            // Load exactly 8 chroma samples for 16 luma pixels. Android's
+            // interleaved views can be one byte shorter on the last row.
+            for (; j <= w - 16; j += 16) {
+                int64_t ui = uOff + (int64_t)(j / 2) * uPix;
+                int64_t vi = vOff + (int64_t)(j / 2) * vPix;
+                uint8x8_t u8, v8;
+                if (planar) {
+                    if (ui + 8 > uLen || vi + 8 > vLen) break;
+                    u8 = vld1_u8(uBase + ui);
+                    v8 = vld1_u8(vBase + vi);
                 } else {
-                    if (ui + 15 >= uLen || vi + 15 >= vLen) break;
-                    uint8x8x2_t u2 = vld2_u8(uBase + ui);
-                    uint8x8x2_t v2 = vld2_u8(vBase + vi);
-                    u4x8 = u2.val[0];
-                    v4x8 = v2.val[0];
+                    if (ui + 15 + uv > uLen || vi + 15 + vu > vLen) break;
+                    uint8x8x2_t pair = vld2_u8(uv ? uBase + ui : vBase + vi);
+                    u8 = pair.val[vu];
+                    v8 = pair.val[uv];
                 }
-                // 把 4 个 UV 样本复制成 [c0,c0,c1,c1,c2,c2,c3,c3]
-                uint8x8_t uRep = vzip_u8(u4x8, u4x8).val[0];
-                uint8x8_t vRep = vzip_u8(v4x8, v4x8).val[0];
-                uint8x8_t y8 = vld1_u8(ptr + j);
-
-                int16x8_t y16 = vreinterpretq_s16_u16(vmovl_u8(y8));
-                int16x8_t u16 = vreinterpretq_s16_u16(vmovl_u8(uRep));
-                int16x8_t v16 = vreinterpretq_s16_u16(vmovl_u8(vRep));
-
-                int32x4_t y_lo = vmulq_s32(v_yk, vsubq_s32(vmovl_s16(vget_low_s16(y16)), v_yo));
-                int32x4_t y_hi = vmulq_s32(v_yk, vsubq_s32(vmovl_s16(vget_high_s16(y16)), v_yo));
-                int32x4_t u_lo = vsubq_s32(vmovl_s16(vget_low_s16(u16)), v_128);
-                int32x4_t u_hi = vsubq_s32(vmovl_s16(vget_high_s16(u16)), v_128);
-                int32x4_t v_lo = vsubq_s32(vmovl_s16(vget_low_s16(v16)), v_128);
-                int32x4_t v_hi = vsubq_s32(vmovl_s16(vget_high_s16(v16)), v_128);
-
-                int32x4_t rOff_lo = vmlaq_s32(v_128, v_rv, v_lo);
-                int32x4_t rOff_hi = vmlaq_s32(v_128, v_rv, v_hi);
-                int32x4_t gOff_lo = vmlaq_s32(vmlaq_s32(v_128, v_ngu, u_lo), v_ngv, v_lo);
-                int32x4_t gOff_hi = vmlaq_s32(vmlaq_s32(v_128, v_ngu, u_hi), v_ngv, v_hi);
-                int32x4_t bOff_lo = vmlaq_s32(v_128, v_bu, u_lo);
-                int32x4_t bOff_hi = vmlaq_s32(v_128, v_bu, u_hi);
-
-                int32x4_t b_lo = vshrq_n_s32(vaddq_s32(y_lo, bOff_lo), 8);
-                int32x4_t b_hi = vshrq_n_s32(vaddq_s32(y_hi, bOff_hi), 8);
-                int32x4_t g_lo = vshrq_n_s32(vaddq_s32(y_lo, gOff_lo), 8);
-                int32x4_t g_hi = vshrq_n_s32(vaddq_s32(y_hi, gOff_hi), 8);
-                int32x4_t r_lo = vshrq_n_s32(vaddq_s32(y_lo, rOff_lo), 8);
-                int32x4_t r_hi = vshrq_n_s32(vaddq_s32(y_hi, rOff_hi), 8);
-
-                uint8x8x4_t bgra;
-                bgra.val[0] = pack_clamp_s32_to_u8(b_lo, b_hi);
-                bgra.val[1] = pack_clamp_s32_to_u8(g_lo, g_hi);
-                bgra.val[2] = pack_clamp_s32_to_u8(r_lo, r_hi);
-                bgra.val[3] = v_alpha;
-                vst4_u8(out + (size_t)j * 4, bgra);
+                int16x8_t u = vreinterpretq_s16_u16(vsubl_u8(u8, vdup_n_u8(128)));
+                int16x8_t v = vreinterpretq_s16_u16(vsubl_u8(v8, vdup_n_u8(128)));
+                int16x8x2_t us = vzipq_s16(u, u), vs = vzipq_s16(v, v);
+                for (int k = 0; k < 2; k++) {
+                    uint8x8_t y = vld1_u8(ptr + j + 8 * k);
+                    int16x8_t l = vreinterpretq_s16_u16(vsubl_u8(y, vdup_n_u8(yo)));
+                    int16x4_t ul = vget_low_s16(us.val[k]), uh = vget_high_s16(us.val[k]);
+                    int16x4_t vl = vget_low_s16(vs.val[k]), vh = vget_high_s16(vs.val[k]);
+                    int32x4_t lo = vmull_n_s16(vget_low_s16(l), yk);
+                    int32x4_t hi = vmull_n_s16(vget_high_s16(l), yk);
+                    uint8x8x4_t bgra;
+                    bgra.val[0] = round_channel(vmlal_n_s16(lo, ul, bu), vmlal_n_s16(hi, uh, bu));
+                    bgra.val[1] = round_channel(vmlsl_n_s16(vmlsl_n_s16(lo, ul, gu), vl, gv),
+                                                vmlsl_n_s16(vmlsl_n_s16(hi, uh, gu), vh, gv));
+                    bgra.val[2] = round_channel(vmlal_n_s16(lo, vl, rv), vmlal_n_s16(hi, vh, rv));
+                    bgra.val[3] = vdup_n_u8(255);
+                    vst4_u8(out + (size_t)(j + 8 * k) * 4, bgra);
+                }
             }
         }
 #endif
@@ -189,28 +188,18 @@ static inline void write_y_row(
     int yo2) {
     int j = 0;
 #if ALH_HAVE_NEON
-    const int32x4_t v_yr = vdupq_n_s32(yr);
-    const int32x4_t v_yg = vdupq_n_s32(yg);
-    const int32x4_t v_yb = vdupq_n_s32(yb);
-    const int32x4_t v_yo2 = vdupq_n_s32(yo2);
-    const int32x4_t v_128 = vdupq_n_s32(128);
-    for (; j + 7 < w; j += 8) {
-        uint8x8x4_t px = vld4_u8(bgraRow + (size_t)j * 4);
-        int16x8_t b16 = vreinterpretq_s16_u16(vmovl_u8(px.val[0]));
-        int16x8_t g16 = vreinterpretq_s16_u16(vmovl_u8(px.val[1]));
-        int16x8_t r16 = vreinterpretq_s16_u16(vmovl_u8(px.val[2]));
-
-        int32x4_t acc_lo = vmlaq_s32(v_128, v_yr, vmovl_s16(vget_low_s16(r16)));
-        acc_lo = vmlaq_s32(acc_lo, v_yg, vmovl_s16(vget_low_s16(g16)));
-        acc_lo = vmlaq_s32(acc_lo, v_yb, vmovl_s16(vget_low_s16(b16)));
-        acc_lo = vaddq_s32(vshrq_n_s32(acc_lo, 8), v_yo2);
-
-        int32x4_t acc_hi = vmlaq_s32(v_128, v_yr, vmovl_s16(vget_high_s16(r16)));
-        acc_hi = vmlaq_s32(acc_hi, v_yg, vmovl_s16(vget_high_s16(g16)));
-        acc_hi = vmlaq_s32(acc_hi, v_yb, vmovl_s16(vget_high_s16(b16)));
-        acc_hi = vaddq_s32(vshrq_n_s32(acc_hi, 8), v_yo2);
-
-        vst1_u8(yDst + j, pack_clamp_s32_to_u8(acc_lo, acc_hi));
+    // Normal matrices have non-negative luma coefficients summing to at
+    // most 256, so the largest unrounded dot product is 255 * 256.
+    if (yr >= 0 && yg >= 0 && yb >= 0 && yr + yg + yb <= 256 &&
+        yr < 256 && yg < 256 && yb < 256 && yo2 >= 0 && yo2 <= 255) {
+        uint8x8_t cr = vdup_n_u8(yr), cg = vdup_n_u8(yg), cb = vdup_n_u8(yb);
+        for (; j <= w - 8; j += 8) {
+            uint8x8x4_t px = vld4_u8(bgraRow + (size_t)j * 4);
+            uint16x8_t sum = vmull_u8(px.val[2], cr);
+            sum = vmlal_u8(sum, px.val[1], cg);
+            sum = vmlal_u8(sum, px.val[0], cb);
+            vst1_u8(yDst + j, vqadd_u8(vrshrn_n_u16(sum, 8), vdup_n_u8(yo2)));
+        }
     }
 #endif
     for (; j < w; j++) {
@@ -240,9 +229,15 @@ ALH_EXPORT void alh_bgra_rows_to_yuv420(
     int vb,
     int fromPairRow,
     int toPairRow) {
-    if (!bgra || !yuv || w <= 0 || h <= 0 || fromPairRow >= toPairRow) return;
+    // The packed ABI allocates exactly w*h*3/2 bytes (no odd chroma padding).
+    if (!bgra || !yuv || w <= 0 || h <= 0 || ((w | h) & 1) ||
+        (uint64_t)w * h > PTRDIFF_MAX / 4 || fromPairRow < 0 ||
+        fromPairRow >= toPairRow || toPairRow > h / 2 ||
+        !coeff(yr) || !coeff(yg) || !coeff(yb) || !coeff(yo2) ||
+        !coeff(ur) || !coeff(ug) || !coeff(ub) ||
+        !coeff(vr) || !coeff(vg) || !coeff(vb)) return;
     size_t frameSize = (size_t)w * (size_t)h;
-    int pairs = (w + 1) / 2;
+    int pairs = w / 2;
     size_t vPlaneBase = frameSize + frameSize / 4;
 
 #if ALH_HAVE_NEON
@@ -340,25 +335,42 @@ ALH_EXPORT void alh_resize_bgra_rows(
     int dstStride,
     int fromY,
     int toY) {
-    if (!src || !dst || srcW <= 0 || srcH <= 0 || dstW <= 0 || dstH <= 0 || fromY >= toY) return;
+    if (!src || !dst || !valid_bgra(srcW, srcH, srcStride) ||
+        !valid_bgra(dstW, dstH, dstStride) || fromY >= toY) return;
     if (fromY < 0) fromY = 0;
     if (toY > dstH) toY = dstH;
 
     // 大幅缩小时（>=2x）采用整数区域均值采样，避免锯齿且单次顺序读完源像素
-    if (srcW >= dstW * 2 && srcH >= dstH * 2) {
+    if (srcW >= dstW * 2 && srcH >= (int64_t)dstH * 2) {
         for (int y = fromY; y < toY; y++) {
             int sy0 = (int)((int64_t)y * srcH / dstH);
             int sy1 = (int)((int64_t)(y + 1) * srcH / dstH);
             if (sy1 <= sy0) sy1 = sy0 + 1;
             if (sy1 > srcH) sy1 = srcH;
             uint8_t* out = dst + (size_t)y * (size_t)dstStride;
-            for (int x = 0; x < dstW; x++) {
+            int x = 0;
+#if ALH_HAVE_NEON
+            if (srcW == dstW * 2 && srcH == (int64_t)dstH * 2) {
+                const uint8_t* a = src + (size_t)sy0 * srcStride;
+                const uint8_t* b = a + srcStride;
+                for (; x <= dstW - 8; x += 8) {
+                    uint8x16x4_t top = vld4q_u8(a + (size_t)x * 8);
+                    uint8x16x4_t bot = vld4q_u8(b + (size_t)x * 8);
+                    uint8x8x4_t pixels;
+                    for (int c = 0; c < 3; c++)
+                        pixels.val[c] = vrshrn_n_u16(vpadalq_u8(vpaddlq_u8(top.val[c]), bot.val[c]), 2);
+                    pixels.val[3] = vdup_n_u8(255);
+                    vst4_u8(out + (size_t)x * 4, pixels);
+                }
+            }
+#endif
+            for (; x < dstW; x++) {
                 int sx0 = (int)((int64_t)x * srcW / dstW);
                 int sx1 = (int)((int64_t)(x + 1) * srcW / dstW);
                 if (sx1 <= sx0) sx1 = sx0 + 1;
                 if (sx1 > srcW) sx1 = srcW;
-                uint32_t sb = 0, sg = 0, sr = 0;
-                uint32_t cnt = 0;
+                uint64_t sb = 0, sg = 0, sr = 0;
+                uint64_t cnt = 0;
                 for (int sy = sy0; sy < sy1; sy++) {
                     const uint8_t* srow = src + (size_t)sy * (size_t)srcStride + (size_t)sx0 * 4;
                     int span = sx1 - sx0;
@@ -370,7 +382,7 @@ ALH_EXPORT void alh_resize_bgra_rows(
                     }
                     cnt += (uint32_t)span;
                 }
-                uint32_t half = cnt >> 1;
+                uint64_t half = cnt >> 1;
                 out[x * 4 + 0] = (uint8_t)((sb + half) / cnt);
                 out[x * 4 + 1] = (uint8_t)((sg + half) / cnt);
                 out[x * 4 + 2] = (uint8_t)((sr + half) / cnt);
@@ -502,7 +514,8 @@ ALH_EXPORT void alh_bgra_to_nchw_rows(
     float* dst,
     int fromY,
     int toY) {
-    if (!src || !dst || w <= 0 || h <= 0 || wp < w || hp < h || fromY >= toY) return;
+    if (!src || !dst || !valid_bgra(w, h, srcStride) || !valid_planes(wp, hp, dst) ||
+        wp < w || hp < h || fromY >= toY) return;
     if (fromY < 0) fromY = 0;
     if (toY > hp) toY = hp;
 
@@ -542,6 +555,19 @@ ALH_EXPORT void alh_bgra_to_nchw_rows(
     }
 }
 
+#if defined(__aarch64__)
+static inline uint16x4_t quantize4(const float* ptr) {
+    // FMAXNM maps NaN to zero. FRINTI uses the same rounding mode as nearbyintf.
+    float32x4_t v = vmaxnmq_f32(vld1q_f32(ptr), vdupq_n_f32(0));
+    v = vminq_f32(v, vdupq_n_f32(1));
+    return vmovn_u32(vcvtq_u32_f32(vrndiq_f32(vmulq_n_f32(v, 255))));
+}
+
+static inline uint8x8_t quantize8(const float* ptr) {
+    return vmovn_u16(vcombine_u16(quantize4(ptr), quantize4(ptr + 4)));
+}
+#endif
+
 ALH_EXPORT void alh_nchw_to_bgra_rows(
     const float* planes,
     int planeW,
@@ -557,11 +583,15 @@ ALH_EXPORT void alh_nchw_to_bgra_rows(
     int zeroTailW,
     int fromY,
     int toY) {
-    if (!planes || !dst || planeW <= 0 || planeH <= 0 || fromY >= toY) return;
+    if (!planes || !dst || !valid_planes(planeW, planeH, planes) || fromY >= toY ||
+        srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0 || copyH <= 0 ||
+        copyH > planeH - srcY || dstY > INT32_MAX - copyH) return;
     if (copyW < 0) copyW = 0;
     if (zeroTailW < 0) zeroTailW = 0;
     if (fromY < 0) fromY = 0;
     if (toY > copyH) toY = copyH;
+    if (copyW > planeW - srcX || (int64_t)dstX + copyW + zeroTailW > dstStride / 4 ||
+        !valid_bgra(dstX + copyW + zeroTailW, dstY + copyH, dstStride)) return;
 
     const size_t plane = (size_t)planeW * (size_t)planeH;
     const float* rBase = planes;
@@ -574,7 +604,16 @@ ALH_EXPORT void alh_nchw_to_bgra_rows(
         const float* gPtr = gBase + i0;
         const float* bPtr = bBase + i0;
         uint8_t* out = dst + (size_t)(dstY + ry) * (size_t)dstStride + (size_t)dstX * 4;
-        for (int rx = 0; rx < copyW; rx++) {
+        int rx = 0;
+#if defined(__aarch64__)
+        for (; rx <= copyW - 8; rx += 8) {
+            uint8x8x4_t pixels = {{ quantize8(bPtr + rx), quantize8(gPtr + rx),
+                                    quantize8(rPtr + rx), vdup_n_u8(255) }};
+            vst4_u8(out, pixels);
+            out += 32;
+        }
+#endif
+        for (; rx < copyW; rx++) {
             out[0] = float01_to_u8(bPtr[rx]);
             out[1] = float01_to_u8(gPtr[rx]);
             out[2] = float01_to_u8(rPtr[rx]);

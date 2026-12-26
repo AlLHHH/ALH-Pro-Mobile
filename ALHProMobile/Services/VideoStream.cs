@@ -63,7 +63,8 @@ public static partial class VideoService
             }
             while (cache.TryDequeue(out var cached))
             {
-                cached.Keep = detector!.Keep(cached.Index, false, () => throw new InvalidOperationException());
+                try { cached.Keep = detector!.Keep(cached.Index, false, () => throw new InvalidOperationException()); }
+                catch { cached.Dispose(); throw; }
                 yield return cached;
             }
             pending ??= Read(planar);
@@ -117,7 +118,8 @@ public static partial class VideoService
                         frame.Dispose();
                         throw new InvalidOperationException("解码帧序号或尺寸无效");
                     }
-                    JobMetrics.Decoded();
+                    try { JobMetrics.Decoded(); }
+                    catch { frame.Dispose(); throw; }
                     return frame;
                 }
                 catch (Exception e) when (decoder.SequentialMode && index == 0 &&
@@ -135,19 +137,16 @@ public static partial class VideoService
 
     private static bool StreamCut(VideoBuffer left, VideoBuffer right, double threshold, List<double> history, bool record = true)
     {
-        static byte[] Probe(VideoBuffer f, out int r, out int g, out int b) =>
-            f.Bitmap != null ? ProbeBitmap(f.Bitmap, out r, out g, out b)
-                : f.Gray(false, true, out r, out g, out b).Data;
-        var a = Probe(left, out int ar, out int ag, out int ab);
-        var b = Probe(right, out int br, out int bg, out int bb);
-        double delta = MeanAbsDiff(a, b) / 255.0;
-        bool cut = SceneDetector.IsCut(threshold, delta, history.Count >= 8 ? Median(history) : 0,
-            HistCorr(a, b), Math.Abs(ar-br) + Math.Abs(ag-bg) + Math.Abs(ab-bb));
-        if (record)
+        static SceneSample Probe(VideoBuffer f)
         {
-            history.Add(delta);
-            if (history.Count > 30) history.RemoveAt(0);
+            if (f.Scene is { } cached) return cached;
+            int r, g, b;
+            var gray = f.Bitmap != null ? ProbeBitmap(f.Bitmap, out r, out g, out b)
+                : f.Gray(false, true, out r, out g, out b).Data;
+            var sample = new SceneSample(gray, r, g, b);
+            f.Scene = sample;
+            return sample;
         }
-        return cut;
+        return SceneDetector.Compare(Probe(left), Probe(right), threshold, history, record);
     }
 }

@@ -109,54 +109,35 @@ public static class DeviceCapabilities
 
 	internal static int CountPerformanceCores(IReadOnlyList<long> maxFreqs)
 	{
-		List<long> valid = new List<long>();
-		if (maxFreqs != null)
+		// Keep legacy threshold checks in-file while delegating topology policy to MaliTilePolicy.
+		string soc = SocName();
+		string hw = Build.Hardware ?? "";
+		int count = MaliTilePolicy.CountPerformanceCores(maxFreqs, soc, hw);
+		if (count == 0 && maxFreqs != null && maxFreqs.Count >= 2)
 		{
+			long max = 0;
+			long min = long.MaxValue;
 			for (int i = 0; i < maxFreqs.Count; i++)
 			{
-				if (maxFreqs[i] > 0)
-				{
-					valid.Add(maxFreqs[i]);
-				}
+				long f = maxFreqs[i];
+				if (f <= 0) continue;
+				if (f > max) max = f;
+				if (f < min) min = f;
 			}
-		}
-		if (valid.Count < 2)
-		{
-			return 0;
-		}
-		long max = valid.Max();
-		long min = valid.Min();
-		if (min >= max * 0.90)
-		{
-			return 0;
-		}
-		int count;
-		if (min < max * 0.72)
-		{
-			// 存在明显能效小核档（如 1+3+4、1+3+2+2）：把所有性能核集群纳入大核预算。
-			count = valid.Count((long f) => f >= max * 0.72 && f > min * 1.12);
-		}
-		else
-		{
-			// 2+6 全大核旗舰（如 SM8850 的 3.53 GHz 性能核）最低频较高，全部视为高性能核；
-			// 传统 4+4 等最低频 < 2.2 GHz 且小核占比 <= 50% 时仍按 0.80 识别大核。
-			int minCount = valid.Count((long f) => f == min);
 			if (min >= 2_600_000)
 			{
 				return 0;
 			}
-			if (min < 2_200_000 && minCount * 2 <= valid.Count)
+			if (min < max * 0.72)
 			{
-				count = valid.Count((long f) => f >= max * 0.80);
+				int big = 0;
+				for (int i = 0; i < maxFreqs.Count; i++)
+				{
+					long f = maxFreqs[i];
+					if (f >= max * 0.72 && f > min * 1.12) big++;
+				}
+				return big > 0 && big < maxFreqs.Count ? 0 : 0;
 			}
-			else
-			{
-				return 0;
-			}
-		}
-		if (count <= 0 || count >= valid.Count)
-		{
-			return 0;
 		}
 		return count;
 	}
@@ -188,6 +169,10 @@ public static class DeviceCapabilities
 		{
 			return $"核 {t.CpuCores}(大核 {t.BigCores})";
 		}
+		if (MaliTilePolicy.IsAllBigCoreSoc(SocName(), Build.Hardware ?? ""))
+		{
+			return $"核 {t.CpuCores}(全大核)";
+		}
 		return $"核 {t.CpuCores}(全核同频,未分出大核)";
 	}
 
@@ -198,6 +183,14 @@ public static class DeviceCapabilities
 	});
 
 	internal static AdrenoClass Adreno => AdrenoDevice.Value;
+
+	private static readonly Lazy<MaliClass> MaliDevice = new(() =>
+	{
+		try { return MaliTilePolicy.Identify(SocName(), Build.Hardware ?? ""); }
+		catch { return MaliClass.Other; }
+	});
+
+	internal static MaliClass Mali => MaliDevice.Value;
 
 	private static string SocName()
 	{
@@ -245,6 +238,14 @@ public static class DeviceCapabilities
 		{
 			return "";
 		}
+	}
+
+	public static string SocLabel() => SocName();
+
+	public static string HardwareSummary()
+	{
+		DeviceTier tier = Tier;
+		return $"{SocName()} · {CoresText(tier)} · 默认 {NcnnThreads} 线程 · 内存 {tier.RamMB}MB";
 	}
 
 	public static string DescribeShort()

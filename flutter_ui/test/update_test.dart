@@ -193,6 +193,9 @@ void main() {
       expect(installedNotes('1.1.1'), contains('原生 2× 模型'));
       expect(installedNotes('1.1.2'), contains('NomosUni SPAN'));
       expect(installedNotes('1.1.2'), contains('隐藏问号提示'));
+      expect(installedNotes('1.1.3'), contains('NPU 硬件推理'));
+      expect(installedNotes('1.1.3'), contains('液态玻璃 V2'));
+      expect(installedNotes('1.1.3'), contains('sleepMs'));
       expect(installedNotes('2.0.0'), isNot(contains('超高清')));
     },
   );
@@ -219,6 +222,17 @@ void main() {
       expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
     },
   );
+  testWidgets('1.1.3 shows its local notes once', (t) async {
+    final d = UpdateDevice()
+      ..version = '1.1.3'
+      ..showChanges = true
+      ..release = stable('v1.1.2');
+    await launch(t, d);
+    expect(find.text('更新详情  1.1.3'), findsOneWidget);
+    expect(find.textContaining('NPU 硬件推理', findRichText: true), findsWidgets);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
   testWidgets('1.1.2 shows its local notes once', (t) async {
     final d = UpdateDevice()
       ..version = '1.1.2'

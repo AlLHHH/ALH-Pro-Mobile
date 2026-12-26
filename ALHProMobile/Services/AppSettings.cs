@@ -6,14 +6,15 @@ using Microsoft.Maui.Storage;
 namespace ALHProMobile.Services;
 
 /// <summary>
-/// 推理后端三态（默认自动）。0..2 已实现；3+ 预留未来后端（例如 NPU），
+/// 推理后端四态（默认自动）：Auto / GPU(Vulkan) / CPU / NPU(高通 QNN HTP / 联发科天玑 LiteRT / Google Tensor LiteRT / NNAPI 硬件加速器)。
 /// 遇到未知持久化值时按「自动」安全处理，便于平滑扩展。
 /// </summary>
 public enum InferenceBackendMode
 {
 	Auto = 0,
 	Gpu = 1,
-	Cpu = 2
+	Cpu = 2,
+	Npu = 3
 }
 
 /// <summary>主题偏好：跟随系统（默认）/ 浅色 / 深色；未知持久化值按跟随系统处理。</summary>
@@ -219,12 +220,13 @@ public static class AppSettings
 		{
 			InferenceBackendMode.Gpu => "GPU",
 			InferenceBackendMode.Cpu => "CPU",
+			InferenceBackendMode.Npu => "NPU",
 			_ => "自动",
 		};
 	}
 
 	/// <summary>
-	/// 推理后端（超分与 RIFE 补帧共用）：自动 / GPU(Vulkan) / CPU。
+	/// 推理后端：自动 / GPU(Vulkan) / CPU / NPU(QNN HTP / 天玑 LiteRT / Google Tensor / NNAPI 硬件加速器，仅超分使用，补帧自动回退 GPU/CPU)。
 	/// 旧版本只保存 gpu_accelerate（bool）；首次读取时平滑迁移并写入新键。
 	/// </summary>
 	public static InferenceBackendMode InferenceBackend
@@ -236,11 +238,11 @@ public static class AppSettings
 				if (Preferences.Default.ContainsKey(KeyInferenceBackend))
 				{
 					int stored = Preferences.Default.Get(KeyInferenceBackend, 0);
-					if (stored >= 0 && stored <= 2)
+					if (stored >= 0 && stored <= 3)
 					{
 						return (InferenceBackendMode)stored;
 					}
-					// 预留扩展位：未知/未来值先按自动处理（读取不崩、不误走 Vulkan 探针）。
+					// 预留扩展位：未知/未来值先按自动处理（读取不崩、不误走探针）。
 					return InferenceBackendMode.Auto;
 				}
 				bool legacyGpu;
@@ -269,7 +271,7 @@ public static class AppSettings
 		}
 		set
 		{
-			InferenceBackendMode normalized = (value == InferenceBackendMode.Gpu || value == InferenceBackendMode.Cpu) ? value : InferenceBackendMode.Auto;
+			InferenceBackendMode normalized = (value == InferenceBackendMode.Gpu || value == InferenceBackendMode.Cpu || value == InferenceBackendMode.Npu) ? value : InferenceBackendMode.Auto;
 			if (InferenceBackend == normalized)
 			{
 				return;
@@ -691,7 +693,7 @@ public static class AppSettings
 		}
 		try
 		{
-			L("NNAPI 路线: 不支持 —— 实测慢 7.3 倍,且安卓 15 起已废弃");
+			L("NPU 路线: " + NativeProbe.NpuStatusDetail);
 		}
 		catch
 		{
@@ -744,7 +746,7 @@ public static class AppSettings
 			}
 			else
 			{
-				L("补帧质量: " + (RifeQualityIndex switch { 2 => "半分辨率光流", 1 => "快速（整帧缩小）", _ => "标准" }));
+				L("补帧质量: " + (RifeQualityIndex switch { 2 => "半分辨率光流", 1 => "快速", _ => "标准" }));
 				L("补帧模型: " + ((InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13-lite 均衡"));
 				L($"补帧线程: {DeviceCapabilities.RifeThreads}(= {DeviceCapabilities.RifeThreadsNote},无手动档) · 补帧为串行(无并行档)");
 			}

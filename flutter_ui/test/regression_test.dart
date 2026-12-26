@@ -8,6 +8,9 @@ import 'package:flutter_test/flutter_test.dart';
 import 'navigation_test.dart' show Device;
 
 class RegressionDevice extends Device {
+  MapData? hardware;
+  int hardwareReads = 0;
+  Completer<MapData>? probe;
   Completer<List<MapData>>? picking;
   bool cancelled = false;
   @override
@@ -20,6 +23,7 @@ class RegressionDevice extends Device {
   String usage = '0B';
   int cacheReads = 0;
   Completer<String>? nextUsage;
+  Completer<MapData>? nextStatus;
   final answers = <Object?>[];
   MapData status = {'busy': false, 'page': 0, 'log': ''};
   Completer<void>? boot;
@@ -45,7 +49,11 @@ class RegressionDevice extends Device {
           ...await super.call(action),
           'extra': extra,
           'status': {...status},
+          if (hardware != null) 'hardware': hardware,
         };
+      case 'hardware':
+        hardwareReads++;
+        return probe == null ? hardware : await probe!.future;
       case 'logs':
         return '详细运行记录';
       case 'cache':
@@ -54,6 +62,9 @@ class RegressionDevice extends Device {
         nextUsage = null;
         return pending == null ? usage : await pending.future;
       case 'status':
+        final delayed = nextStatus;
+        nextStatus = null;
+        if (delayed != null) return delayed.future;
         return <String, dynamic>{...status};
       case 'answer':
         answers.add(data);
@@ -89,6 +100,36 @@ Future<void> tick(WidgetTester t) async {
 void main() {
   Finder dockTab(int i) =>
       find.descendant(of: find.byType(Dock), matching: find.text(titles[i]));
+  testWidgets('探测中不误报 NPU 不可用，回前台后忽略过期硬件回包', (t) async {
+    final api = RegressionDevice()
+      ..hardware = {'npuPending': true, 'npuReady': false};
+    api.prefs['backend'] = 3;
+    await open(t, api);
+    await t.tap(dockTab(3));
+    await t.pumpAndSettle();
+    expect(find.text('NPU: 检测中'), findsOneWidget);
+    expect(find.textContaining('未检测到可用硬件 NPU'), findsNothing);
+    final old = api.probe = Completer<MapData>();
+    await t.pump(const Duration(milliseconds: 600));
+    expect(api.hardwareReads, greaterThan(0));
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await t.pump();
+    api.probe = null;
+    api.hardware = {'npuReady': true, 'npuLabel': 'LiteRT'};
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tick(t);
+    expect(find.text('NPU: 可用'), findsOneWidget);
+    expect(find.byTooltip('LiteRT'), findsOneWidget);
+    old.complete({'npuReady': false});
+    await tick(t);
+    expect(find.text('NPU: 可用'), findsOneWidget);
+    expect(find.byTooltip('LiteRT'), findsOneWidget);
+    final reads = api.hardwareReads;
+    await t.pump(const Duration(seconds: 12));
+    expect(api.hardwareReads, reads);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('slow import on another tab cannot lock pause or stop', (
     t,
   ) async {
@@ -502,6 +543,49 @@ void main() {
       {'id': 2, 'accepted': true},
     ]);
     expect(api.calls.where((s) => s == 'screen'), hasLength(1));
+    await t.pumpWidget(const SizedBox());
+  });
+  testWidgets('a pre-pause poll cannot undo a newer control response', (t) async {
+    final api = RegressionDevice()..ask(3);
+    api.status['pending'] = '';
+    await open(t, api);
+    await t.ensureVisible(find.text('暂停').first);
+    await t.pumpAndSettle();
+    final stale = {...api.status};
+    final response = api.nextStatus = Completer<MapData>();
+    await t.pump(const Duration(milliseconds: 500));
+    expect(api.nextStatus, isNull);
+    await t.tap(find.text('暂停').first);
+    await t.pump();
+    await t.pump();
+    expect(find.text('继续'), findsWidgets);
+    response.complete(stale);
+    await t.pump();
+    await t.pump();
+    expect(find.text('继续'), findsWidgets);
+    api.status['message'] = '已暂停';
+    await tick(t);
+    expect(find.text('已暂停'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+  testWidgets('progress updates preserve the dock, options and unchanged logs', (t) async {
+    final api = RegressionDevice()..ask(4);
+    api.status.addAll({'pending': '', 'log': '首次任务记录'});
+    await open(t, api);
+    await t.ensureVisible(find.text('暂停').first);
+    await t.pumpAndSettle();
+    final dock = t.widget<Dock>(find.byType(Dock));
+    final log = find.byKey(const ValueKey('run-log-2'));
+    final panel = t.widget<Panel>(log);
+    api.status.addAll({'pct': 41, 'message': '超分第 7 帧'});
+    await tick(t);
+    expect(find.text('超分第 7 帧'), findsOneWidget);
+    expect(t.widget<Dock>(find.byType(Dock)), same(dock));
+    expect(t.widget<Panel>(log), same(panel));
+    api.status['log'] = '任务已更新';
+    await tick(t);
+    expect(t.widget<Panel>(log), isNot(same(panel)));
+    expect(t.widget<Dock>(find.byType(Dock)), same(dock));
     await t.pumpWidget(const SizedBox());
   });
   testWidgets(

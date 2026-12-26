@@ -57,17 +57,34 @@ internal static class RifePolicy
     internal const int HalfResFlowMaxSide = 1920;
 
     // Avoid a periodic loss of detail between source and interpolated frames.
-    // Small sources retain full-resolution flow. Never silently switch the fast preset.
+    // Standard retains full-resolution flow on small inputs. In Fast mode keep
+    // the original reduced flow budget and warp a higher resolution image.
     internal static bool PreferDetail(int w, int h, int quality, long? available)
     {
-        if (quality != 0 || !Environment.Is64BitProcess || w <= 0 || h <= 0) return false;
+        if (quality is not (0 or 1) || !Environment.Is64BitProcess || w <= 0 || h <= 0) return false;
         var normal = Plan(w, h, quality);
         if (normal.W == w && normal.H == h) return false;
-        var flow = Plan(w, h, quality, true);
+        var flow = DetailPlan(w, h, quality);
         long allowance = checked((long)w * h * 12 + (32L << 20));
         return flow.W >= normal.W && flow.H >= normal.H &&
             (flow.W > normal.W || flow.H > normal.H) &&
+            (quality != 1 || flow.Budget <= normal.Budget) &&
             (available.HasValue ? flow.Budget + allowance <= available.Value : flow.Budget <= normal.Budget);
+    }
+
+    // A fast graph estimates flow at half the warp resolution. Bounding both
+    // axes to twice the old fast input also bounds its padded feature maps.
+    // Explicit half-flow configurations keep their existing independent plan.
+    internal static (int W, int H, long Budget) DetailPlan(int width, int height, int quality)
+    {
+        var flow = Plan(width, height, quality, true);
+        if (quality != 1) return flow;
+        var fast = Plan(width, height, quality);
+        if (flow.W <= 2 * fast.W && flow.H <= 2 * fast.H) return flow;
+        double ratio = Math.Min(2d * fast.W / width, 2d * fast.H / height);
+        int w = Math.Min(flow.W, Math.Max(32, (int)(width * ratio) & ~1));
+        int h = Math.Min(flow.H, Math.Max(32, (int)(height * ratio) & ~1));
+        return WarpBudget(width, height, w, h);
     }
 
     internal static (int W, int H) TimestepSize(int w, int h, bool halfResFlow) =>
@@ -139,6 +156,12 @@ internal static class RifePolicy
                 h = Math.Max(32, (h - 2) & ~1);
             }
         }
+        return WarpBudget(width, height, w, h);
+    }
+
+    private static (int W, int H, long Budget) WarpBudget(int width, int height, int w, int h)
+    {
+        long pixels = (long)width * height;
         long paddedFull = (long)((w + 63) & ~63) * ((h + 63) & ~63);
         long budget = checked(pixels * 32 + (paddedFull / 4) * 2048 + (96L << 20));
         return (w, h, budget);

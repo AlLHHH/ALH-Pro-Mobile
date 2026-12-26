@@ -395,13 +395,22 @@ public static class BlurPreScalePolicy
     /// 输出安全保护：先按 4096 长边等比封顶，再按 160MiB/4 的像素预算封顶（与 App EffectiveScale/ComposeBudget 对齐）。
     /// 返回最终尺寸、未封顶请求尺寸与是否发生封顶。
     /// </summary>
-    private static (int w, int h, int desiredW, int desiredH, bool capped) FitOutputSize(int srcW, int srcH, double scale)
+    private static (int w, int h, int desiredW, int desiredH, bool capped) FitOutputSize(int srcW, int srcH, double scale, bool direct = false)
     {
-        int dw = Math.Max(1, (int)Math.Round(srcW * scale, MidpointRounding.AwayFromZero));
-        int dh = Math.Max(1, (int)Math.Round(srcH * scale, MidpointRounding.AwayFromZero));
+        var rounding = direct ? MidpointRounding.ToEven : MidpointRounding.AwayFromZero;
+        int dw = Math.Max(1, (int)Math.Round(srcW * scale, rounding));
+        int dh = Math.Max(1, (int)Math.Round(srcH * scale, rounding));
         int ow = dw;
         int oh = dh;
-        if (Math.Max(ow, oh) > MaxOutputSide)
+        if (direct)
+        {
+            // The direct renderer multiplies each original axis by the capped
+            // scale and rounds once. Pre-scaled repair uses its own fitted canvas.
+            double fitted = Math.Min(scale, (double)MaxOutputSide / Math.Max(srcW, srcH));
+            ow = Math.Max(1, (int)Math.Round(srcW * fitted));
+            oh = Math.Max(1, (int)Math.Round(srcH * fitted));
+        }
+        else if (Math.Max(ow, oh) > MaxOutputSide)
         {
             if (ow >= oh)
             {
@@ -504,7 +513,7 @@ public static class BlurPreScalePolicy
         // 无先缩的通用输出（仍遵守 App 4096/内存安全上限）
         BlurPreScalePlan BuildDirect(string message, bool suggestPreScale = false, double suggestedPre = 1.0, BlurRepairMode suggestedMode = BlurRepairMode.Auto)
         {
-            var fit = FitOutputSize(srcW, srcH, req);
+            var fit = FitOutputSize(srcW, srcH, req, direct: true);
             return new BlurPreScalePlan
             {
                 ApplyPreScale = false,

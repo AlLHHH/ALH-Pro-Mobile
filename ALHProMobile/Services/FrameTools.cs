@@ -7,6 +7,24 @@ namespace ALHProMobile.Services;
 
 public static class FrameTools
 {
+	// Read the header only. Unsupported formats still go through the normal
+	// system decoder and participate in the batch at a neutral weight.
+	internal static long EstimatePhotoPixels(string path, double scale)
+	{
+		try
+		{
+			using var codec = SKCodec.Create(path);
+			if (codec != null && codec.Info.Width > 0 && codec.Info.Height > 0)
+			{
+				var size = UpscaleService.DecodeSize(codec.Info.Width, codec.Info.Height, scale,
+					UpscaleService.MaxInputSide, UpscaleService.ComposeBudgetBytes);
+				return (long)size.w * size.h;
+			}
+		}
+		catch (Exception ex) when (ex is not OutOfMemoryException) { }
+		return 1_000_000;
+	}
+
 	public static SKBitmap Decode(string path)
 	{
 		SKBitmap sKBitmap = TryDecodeWithSkia(path);
@@ -19,12 +37,11 @@ public static class FrameTools
 
 	public static SKBitmap DecodeScaled(string path, int maxSide, out bool downscaled)
 	{
+		if (maxSide < 1) throw new ArgumentOutOfRangeException(nameof(maxSide));
 		downscaled = false;
 		try
 		{
-			using FileStream fileStream = File.OpenRead(path);
-			using SKData sKData = SKData.Create(fileStream);
-			using SKCodec sKCodec = SKCodec.Create(sKData);
+			using SKCodec sKCodec = SKCodec.Create(path);
 			if (sKCodec == null)
 			{
 				return DecodeScaledFallback(path, maxSide, out downscaled);
@@ -38,48 +55,23 @@ public static class FrameTools
 			}
 			if (Math.Max(width, height) <= maxSide)
 			{
-				// 文件已经读进 SKData、SKCodec 也建好了,直接在同一份数据上解码。
-				// 旧写法 return Decode(path) 会把同一个文件再完整读一遍并再复制一份 SKData:
-				// 视频逐帧超分时,每一帧都白读一次文件(实测路径见 DecodeForProcessing)。
-				SKBitmap sKBitmapFull = new SKBitmap(info);
-				SKCodecResult sKCodecResult = sKCodec.GetPixels(sKBitmapFull.Info, sKBitmapFull.GetPixels());
-				if (sKCodecResult != 0)
-				{
-					sKBitmapFull.Dispose();
-					AppDebug.Log($"⚠ 单次解码失败({sKCodecResult}),退回系统解码");
-					return DecodeScaledFallback(path, maxSide, out downscaled);
-				}
-				downscaled = false;
+				// Decode from the same file-backed codec without staging the compressed file in SKData.
+				var full = DecodePixels(sKCodec, info);
+				if (full == null) return DecodeScaledFallback(path, maxSide, out downscaled);
 				PerfCounters.DecodeScaledSingleRead();
-				SKBitmap sKBitmapOriented = ApplyOrigin(sKBitmapFull, sKCodec.EncodedOrigin);
-				if (sKBitmapOriented != sKBitmapFull)
-				{
-					sKBitmapFull.Dispose();
-				}
-				return sKBitmapOriented;
+				return full;
 			}
 			double num = (double)maxSide / (double)Math.Max(width, height);
 			int num2 = Math.Max(1, (int)Math.Round((double)width * num));
 			int num3 = Math.Max(1, (int)Math.Round((double)height * num));
 			SKImageInfo sKImageInfo = new SKImageInfo(num2, num3, SKColorType.Bgra8888, SKAlphaType.Premul);
-			SKBitmap sKBitmap = new SKBitmap(sKImageInfo);
-			SKCodecResult pixels = sKCodec.GetPixels(sKImageInfo, sKBitmap.GetPixels());
-			if (pixels != 0)
-			{
-				sKBitmap.Dispose();
-				AppDebug.Log($"⚠ 缩放解码未被支持({pixels}),退回全尺寸解码后再缩");
-				return DecodeScaledFallback(path, maxSide, out downscaled);
-			}
+			var sKBitmap2 = DecodePixels(sKCodec, sKImageInfo);
+			if (sKBitmap2 == null) return DecodeScaledFallback(path, maxSide, out downscaled);
 			downscaled = true;
-			SKBitmap sKBitmap2 = ApplyOrigin(sKBitmap, sKCodec.EncodedOrigin);
-			if (sKBitmap2 != sKBitmap)
-			{
-				sKBitmap.Dispose();
-			}
 			AppDebug.Log($"原图 {width}×{height} 超过长边 {maxSide}:按 {num2}×{num3} 缩放解码(不经过全尺寸位图)");
 			return sKBitmap2;
 		}
-		catch (Exception ex)
+		catch (Exception ex) when (ex is not OutOfMemoryException)
 		{
 			AppDebug.Log("⚠ 缩放解码异常(" + ex.GetType().Name + "),退回全尺寸解码: " + ex.Message.Split('\n')[0]);
 			return DecodeScaledFallback(path, maxSide, out downscaled);
@@ -94,9 +86,9 @@ public static class FrameTools
 			downscaled = false;
 			return sKBitmap;
 		}
+		using var original = sKBitmap;
 		double num = (double)maxSide / (double)Math.Max(sKBitmap.Width, sKBitmap.Height);
 		SKBitmap result = sKBitmap.Resize(new SKImageInfo(Math.Max(1, (int)Math.Round((double)sKBitmap.Width * num)), Math.Max(1, (int)Math.Round((double)sKBitmap.Height * num)), SKColorType.Bgra8888, SKAlphaType.Unpremul), SKFilterQuality.High) ?? throw new InvalidOperationException("图片缩放失败");
-		sKBitmap.Dispose();
 		downscaled = true;
 		return result;
 	}
@@ -105,30 +97,31 @@ public static class FrameTools
 	{
 		try
 		{
-			using FileStream fileStream = File.OpenRead(path);
-			using SKData sKData = SKData.Create(fileStream);
-			using SKCodec sKCodec = SKCodec.Create(sKData);
+			using SKCodec sKCodec = SKCodec.Create(path);
 			if (sKCodec == null)
 			{
 				return null;
 			}
-			SKBitmap sKBitmap = new SKBitmap(sKCodec.Info);
-			if (sKCodec.GetPixels(sKBitmap.Info, sKBitmap.GetPixels()) != 0)
-			{
-				sKBitmap.Dispose();
-				return null;
-			}
-			SKBitmap sKBitmap2 = ApplyOrigin(sKBitmap, sKCodec.EncodedOrigin);
-			if (sKBitmap2 != sKBitmap)
-			{
-				sKBitmap.Dispose();
-			}
-			return sKBitmap2;
+			return DecodePixels(sKCodec, sKCodec.Info);
 		}
-		catch
+		catch (Exception ex) when (ex is not OutOfMemoryException)
 		{
 			return null;
 		}
+	}
+
+	private static SKBitmap? DecodePixels(SKCodec codec, SKImageInfo info)
+	{
+		var bitmap = new SKBitmap(info);
+		SKBitmap? result = null;
+		try
+		{
+			if (bitmap.GetPixels() == IntPtr.Zero || codec.GetPixels(info, bitmap.GetPixels()) != SKCodecResult.Success)
+				return null;
+			result = ApplyOrigin(bitmap, codec.EncodedOrigin);
+			return result;
+		}
+		finally { if (!ReferenceEquals(bitmap, result)) bitmap.Dispose(); }
 	}
 
 	private static SKBitmap ApplyOrigin(SKBitmap src, SKEncodedOrigin origin)
@@ -154,26 +147,26 @@ public static class FrameTools
 			_ => SKMatrix.Identity, 
 		};
 		SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(num, num2, src.ColorType, src.AlphaType));
-		using (SKCanvas sKCanvas = new SKCanvas(sKBitmap))
+		try
 		{
+			using var sKCanvas = new SKCanvas(sKBitmap);
+			using var paint = new SKPaint { FilterQuality = SKFilterQuality.High };
 			sKCanvas.Clear(SKColors.Transparent);
 			sKCanvas.SetMatrix(matrix);
-			sKCanvas.DrawBitmap(src, 0f, 0f, new SKPaint
-			{
-				FilterQuality = SKFilterQuality.High
-			});
+			sKCanvas.DrawBitmap(src, 0f, 0f, paint);
 			sKCanvas.Flush();
 			return sKBitmap;
 		}
+		catch { sKBitmap.Dispose(); throw; }
 		static SKMatrix M(float sx, float kx, float tx, float ky, float sy, float ty)
 		{
 			return new SKMatrix(sx, kx, tx, ky, sy, ty, 0f, 0f, 1f);
 		}
 	}
 
-	private unsafe static SKBitmap DecodeWithSystem(string path)
+	private static SKBitmap DecodeWithSystem(string path)
 	{
-		BitmapFactory.Options options = new BitmapFactory.Options
+		using BitmapFactory.Options options = new BitmapFactory.Options
 		{
 			InPreferredConfig = Bitmap.Config.Argb8888
 		};
@@ -184,43 +177,75 @@ public static class FrameTools
 		}
 		int width = bitmap.Width;
 		int height = bitmap.Height;
-		SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
-		int[] array = new int[width * height];
-		bitmap.GetPixels(array, 0, width, 0, 0, width, height);
-		fixed (int* source = array)
+		var result = new SKBitmap(width, height, SKColorType.Bgra8888, SKAlphaType.Premul);
+		try
 		{
-			Buffer.MemoryCopy(source, ((IntPtr)sKBitmap.GetPixels()).ToPointer(), (long)width * (long)height * 4, (long)width * (long)height * 4);
+			var dst = result.GetPixels();
+			if (dst == 0 || result.RowBytes != checked(width * 4)) throw new InvalidOperationException("图片像素缓冲异常");
+			// Android GetPixels returns straight ARGB. Premultiply only non-opaque
+			// images to match Skia's declared alpha type. Avoid a full-frame copy.
+			int rows = Math.Min(height, 32);
+			int[] block = new int[checked(width * rows)];
+			for (int y = 0; y < height; y += rows)
+			{
+				int count = Math.Min(height - y, rows);
+				bitmap.GetPixels(block, 0, width, 0, y, width, count);
+				if (bitmap.HasAlpha)
+				{
+					for (int i = 0; i < width * count; i++)
+					{
+						int c = block[i], a = (int)((uint)c >> 24);
+						if (a == 255) continue;
+						int r = (((c >> 16) & 255) * a + 127) / 255;
+						int g = (((c >> 8) & 255) * a + 127) / 255;
+						int b = ((c & 255) * a + 127) / 255;
+						block[i] = (a << 24) | (r << 16) | (g << 8) | b;
+					}
+				}
+				System.Runtime.InteropServices.Marshal.Copy(block, 0, dst + checked(y * result.RowBytes), width * count);
+			}
+			return result;
 		}
-		return sKBitmap;
+		catch { result.Dispose(); throw; }
 	}
 
 	public unsafe static float[] ToTensor(SKBitmap src)
 	{
 		int width = src.Width;
 		int height = src.Height;
-		using SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
-		src.CopyTo(sKBitmap, SKColorType.Bgra8888);
-		float[] array = new float[3 * height * width];
-		byte* pixels = (byte*)sKBitmap.GetPixels();
+		using var converted = src.ColorType == SKColorType.Bgra8888 ? null :
+			src.Copy(SKColorType.Bgra8888) ?? throw new InvalidOperationException("无法读取输入像素");
+		var bitmap = converted ?? src;
+		float[] array = new float[checked(3 * height * width)];
+		byte* pixels = (byte*)bitmap.GetPixels();
+		if (pixels == null || bitmap.RowBytes < (long)width*4) throw new InvalidOperationException("位图缓冲异常");
 		int num = width * height;
 		for (int i = 0; i < height; i++)
 		{
 			for (int j = 0; j < width; j++)
 			{
 				int num2 = i * width + j;
-				byte* ptr = pixels + num2 * 4;
+				byte* ptr = pixels + (long)i * bitmap.RowBytes + j * 4;
 				array[num2] = (float)(int)ptr[2] / 255f;
 				array[num + num2] = (float)(int)ptr[1] / 255f;
 				array[num * 2 + num2] = (float)(int)(*ptr) / 255f;
 			}
 		}
+		GC.KeepAlive(bitmap);
 		return array;
 	}
 
 	public unsafe static SKBitmap FromTensor(float[] t, int w, int h)
 	{
+		if (w <= 0 || h <= 0 || (long)w * h > Math.Min(int.MaxValue / 4, t.Length / 3))
+			throw new ArgumentException("输出张量尺寸或长度无效");
 		SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
 		byte* pixels = (byte*)sKBitmap.GetPixels();
+		if (pixels == null || sKBitmap.RowBytes != w * 4)
+		{
+			sKBitmap.Dispose();
+			throw new InvalidOperationException("输出位图缓冲异常");
+		}
 		int num = w * h;
 		for (int i = 0; i < w * h; i++)
 		{

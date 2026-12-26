@@ -1,66 +1,163 @@
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
+import 'dock_metrics.dart';
 
-/// Inward reach of the rim, shared by the shader and vector fallback.
+// 动态折射只作用于图标。静止、拖动与低动效模式共用同一片镜面。
 const dockRefractionBand = .70;
-// Fractions of the radius. Keep both below half the band width so the
-// quadratic sampling profile stays monotonic all the way to the edge.
-const dockRefractionTop = .165;
-const dockRefractionSide = .24;
+const dockBlurSigma = 8.0;
+const dockGlassIor = 1.34;
+const dockGlassThickness = .36;
+const dockDispersion = .072;
+const dockLensBlur = .075;
 
-/// Frost just the clipped strip below the glyphs. A single fixed kernel is
-/// reused at rest and in motion. Only the tint animates under the finger.
+/// 底座只在胶囊内模糊一次，支持运行时滤镜时，再折射已经模糊的像素。
 class DockSurface extends StatelessWidget {
   const DockSurface({
     super.key,
     required this.dark,
     required this.depth,
-    required this.surface,
+    this.blur = true,
+    this.refraction,
+    required this.child,
   });
-  final bool dark;
+  final bool dark, blur;
+  final ui.ImageFilter Function(Rect, Size)? refraction;
   final double depth;
-  final Color surface;
+  final Widget child;
 
-  // Soften the paper under labels more than under the icons. Even when a
-  // black/white button scrolls underneath a tab its label must stay readable.
   static Color labelVeil(bool dark) =>
-      dark ? const Color(0xb81a1b20) : const Color(0xbaffffff);
+      dark ? const Color(0xc9121212) : const Color(0xc9fafafa);
 
   static Color secondaryInk(bool dark) =>
-      dark ? const Color(0xffe0e2e8) : const Color(0xff40424b);
+      dark ? const Color(0xfffafafa) : const Color(0xff131416);
 
-  static final _frost = ui.ImageFilter.blur(sigmaX: 4.5, sigmaY: 4.5);
+  static Color accent(bool dark) =>
+      dark ? const Color(0xff0091ff) : const Color(0xff0088ff);
+
+  // 小字号用同色相、对比度更高的蓝色。
+  static Color accentLabel(bool dark) =>
+      dark ? const Color(0xffb6dfff) : const Color(0xff003b86);
+
+  static final _frost = ui.ImageFilter.blur(
+    sigmaX: dockBlurSigma,
+    sigmaY: dockBlurSigma,
+    tileMode: ui.TileMode.clamp,
+  );
 
   @override
   Widget build(BuildContext context) {
-    final top = Color.lerp(
-      surface.withValues(alpha: dark ? .79 : .76),
-      dark ? const Color(0x921a1b20) : const Color(0x8effffff),
-      depth,
-    )!;
-    final bottom = Color.lerp(
-      surface.withValues(alpha: .88),
-      labelVeil(dark),
-      depth,
-    )!;
-    return BackdropFilter(
-      filter: _frost,
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter,
-            end: Alignment.bottomCenter,
-            colors: [top, bottom],
-            stops: const [.26, .63],
+    final radius = BorderRadius.circular(DockMetrics.height / 2);
+    final tray = _GlassFace(
+      dark: dark,
+      depth: depth,
+      tray: true,
+      child: CustomPaint(
+        key: const ValueKey('dock-veil'),
+        painter: DockVeil(dark, depth),
+      ),
+    );
+    return Stack(
+      fit: StackFit.expand,
+      clipBehavior: Clip.none,
+      children: [
+        // 只有底座裁切模糊区域。把按压镜面留在外层，边缘才能完整浮出。
+        LayoutBuilder(
+          builder: (_, box) => Transform.scale(
+            scale: DockMetrics.trayScale(box.maxWidth, depth),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: radius,
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: dark ? .27 : .125),
+                    blurRadius: 14,
+                    blurStyle: BlurStyle.outer,
+                  ),
+                ],
+              ),
+              child: ClipRRect(
+                borderRadius: radius,
+                child: blur
+                    ? Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          // 合并滤镜时部分 GLES 设备会丢失模糊或扩大取样区域。
+                          // 在同一圆角内依次绘制，保证第二次采样只读到已磨砂的背景。
+                          BackdropFilter(
+                            filter: _frost,
+                            child: const SizedBox.expand(),
+                          ),
+                          if (refraction case final lens?)
+                            _DockBackdrop(filter: lens, child: tray)
+                          else
+                            tray,
+                        ],
+                      )
+                    : ColoredBox(
+                        color: dark
+                            ? const Color(0xff191b20)
+                            : const Color(0xfffcfcfd),
+                        child: tray,
+                      ),
+              ),
+            ),
           ),
         ),
-      ),
+        child,
+      ],
     );
   }
 }
 
-// The trailing cap elongates while the leading cap gathers. Keep the two
-// radii inside the capsule, even in split screen. Also used by the shader.
+// BackdropFilter 取得的是窗口纹理，ImageFiltered 取得的是局部图标纹理。
+// 在 paint 阶段计算全局矩形，包含安全区、居中、横竖屏和按压缩放。
+class _DockBackdrop extends SingleChildRenderObjectWidget {
+  const _DockBackdrop({required this.filter, required super.child});
+  final ui.ImageFilter Function(Rect, Size) filter;
+
+  @override
+  _RenderDockBackdrop createRenderObject(BuildContext context) =>
+      _RenderDockBackdrop(filter, MediaQuery.sizeOf(context));
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    _RenderDockBackdrop renderObject,
+  ) {
+    renderObject
+      ..filter = filter
+      ..viewport = MediaQuery.sizeOf(context)
+      ..markNeedsPaint();
+  }
+}
+
+class _RenderDockBackdrop extends RenderProxyBox {
+  _RenderDockBackdrop(this.filter, this.viewport);
+  ui.ImageFilter Function(Rect, Size) filter;
+  Size viewport;
+
+  @override
+  bool get alwaysNeedsCompositing => true;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final rect = MatrixUtils.transformRect(
+      getTransformTo(null),
+      Offset.zero & size,
+    );
+    if (rect.isEmpty || !rect.isFinite || viewport.isEmpty) {
+      layer = null;
+      super.paint(context, offset);
+      return;
+    }
+    final lens = (layer as BackdropFilterLayer?) ?? BackdropFilterLayer();
+    lens.filter = filter(rect, viewport);
+    layer = lens;
+    context.pushLayer(lens, super.paint, offset);
+  }
+}
+
 BorderRadius liquidContour(Size size, double flow) {
   final r = size.shortestSide / 2;
   final room = size.width / 2 - r;
@@ -71,20 +168,43 @@ BorderRadius liquidContour(Size size, double flow) {
   );
 }
 
+// 0、1 和采样器 0 属于引擎。测试画笔也使用同一套几何和光学参数。
+void configureDockGlass(
+  ui.FragmentShader shader,
+  Rect rect,
+  Size extent,
+  double depth,
+  double bend, {
+  bool backdrop = false,
+}) {
+  shader
+    ..setFloat(2, rect.width / extent.width)
+    ..setFloat(3, rect.height / extent.height)
+    ..setFloat(4, depth)
+    ..setFloat(5, bend)
+    ..setFloat(6, rect.center.dx / extent.width)
+    ..setFloat(7, rect.center.dy / extent.height)
+    ..setFloat(8, backdrop ? .75 : dockRefractionBand)
+    ..setFloat(9, dockGlassIor)
+    ..setFloat(10, backdrop ? 1.45 : dockGlassThickness)
+    ..setFloat(11, backdrop ? 0 : dockDispersion)
+    ..setFloat(12, backdrop ? 0 : dockLensBlur);
+}
+
 class GlassSelection extends StatefulWidget {
   const GlassSelection({
     super.key,
     required this.rect,
+    required this.extent,
     required this.dark,
     required this.depth,
     required this.bend,
     required this.child,
-    required this.solid,
     required this.labels,
   });
 
   final Rect rect;
-  final Color solid;
+  final Size extent;
   final Widget labels;
   final bool dark;
   final double depth, bend;
@@ -95,8 +215,7 @@ class GlassSelection extends StatefulWidget {
 }
 
 class _GlassSelectionState extends State<GlassSelection> {
-  static const asset = 'shaders/dock_glass.frag';
-  ui.FragmentShader? _shader;
+  ui.FragmentShader? _shader, _trayShader;
 
   @override
   void initState() {
@@ -105,158 +224,301 @@ class _GlassSelectionState extends State<GlassSelection> {
   }
 
   Future<void> _load() async {
+    ui.FragmentShader? shader, tray;
     try {
-      final program = await ui.FragmentProgram.fromAsset(asset);
+      final program = await ui.FragmentProgram.fromAsset(
+        'shaders/dock_glass.frag',
+      );
       if (!mounted) return;
-      final shader = program.fragmentShader();
-      setState(() => _shader = shader);
+      shader = program.fragmentShader();
+      ui.ImageFilter.shader(shader);
+      // 底座和前景分开绑定，拖动时不能把选中项的位置写进背景滤镜。
+      tray = program.fragmentShader();
+      ui.ImageFilter.shader(tray);
     } catch (error) {
-      // The vector fallback remains interactive if a driver rejects the shader.
-      debugPrint('Dock glass fallback: $error');
+      shader?.dispose();
+      tray?.dispose();
+      debugPrint('底栏使用矢量玻璃回退：$error');
+      return;
     }
+    setState(() {
+      _shader = shader;
+      _trayShader = tray;
+    });
   }
 
   @override
   void dispose() {
     _shader?.dispose();
+    _trayShader?.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final rect = widget.rect;
+    final extent = widget.extent;
+    if (!extent.isFinite || extent.isEmpty) return const SizedBox.shrink();
     final depth = widget.depth;
     final shader = _shader;
-    final radius = liquidContour(rect.size, widget.bend);
+    final tray = _trayShader;
     final dark = widget.dark;
     final bend = widget.bend;
     final active = depth > .001;
-    final tint = (dark ? const Color(0xffc3cfe3) : const Color(0xff63738c))
-        .withValues(alpha: dark ? .096 : .061);
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        Positioned.fromRect(
-          rect: rect,
-          child: DecoratedBox(
-            key: const ValueKey('selection-capsule'),
-            decoration: BoxDecoration(
-              borderRadius: radius,
-              color: active
-                  ? Color.alphaBlend(
-                      widget.solid.withValues(alpha: 1 - depth),
-                      tint,
-                    )
-                  : widget.solid,
-              boxShadow: active
-                  ? [
-                      BoxShadow(
-                        color: Colors.black.withValues(
-                          alpha: depth * (dark ? .21 : .095),
-                        ),
-                        blurRadius: 2.5 + depth * 1.5,
-                        blurStyle: BlurStyle.outer,
-                      ),
-                    ]
-                  : null,
-            ),
-          ),
-        ),
-        if (active && shader != null)
-          LayoutBuilder(
-            builder: (context, bounds) {
-              final extent = bounds.biggest;
-              // Send the actual moving capsule in dock coordinates. The source
-              // texture can be rounded to whole physical pixels by the backend.
-              shader
-                ..setFloat(2, rect.width / extent.width)
-                ..setFloat(3, rect.height / extent.height)
-                ..setFloat(4, depth)
-                ..setFloat(5, bend)
-                ..setFloat(6, rect.center.dx / extent.width)
-                ..setFloat(7, rect.center.dy / extent.height)
-                ..setFloat(8, dockRefractionBand)
-                ..setFloat(9, dockRefractionTop)
-                ..setFloat(10, dockRefractionSide);
-              return ImageFiltered(
-                imageFilter: ui.ImageFilter.shader(shader),
-                // A single local surface gives the shader a stable sampling
-                // origin. Its bounds must include the padding around the glyphs.
-                child: ColoredBox(
-                  color: dark
-                      ? const Color(0x01000000)
-                      : const Color(0x01ffffff),
-                  child: Stack(
-                    fit: StackFit.expand,
-                    children: [widget.child(false), widget.labels],
-                  ),
-                ),
-              );
+    final filter = active ? shader : null;
+    if (filter != null) {
+      configureDockGlass(filter, rect, extent, depth, bend);
+    }
+
+    return DockSurface(
+      dark: dark,
+      depth: depth,
+      refraction: tray == null
+          ? null
+          : (bounds, viewport) {
+              configureDockGlass(tray, bounds, viewport, 1, 0, backdrop: true);
+              return ui.ImageFilter.shader(tray);
             },
-          )
-        else ...[
-          widget.child(true),
+      child: Stack(
+        clipBehavior: Clip.none,
+        fit: StackFit.expand,
+        children: [
+          DockCapsule(rect: rect, dark: dark, depth: depth, bend: bend),
+          if (filter != null)
+            // 微透明底色固定离屏纹理的尺寸，避免随图标覆盖范围漂移。
+            ImageFiltered(
+              imageFilter: ui.ImageFilter.shader(filter),
+              child: ColoredBox(
+                color: dark ? const Color(0x01000000) : const Color(0x01ffffff),
+                child: widget.child(false),
+              ),
+            )
+          else
+            widget.child(active),
           widget.labels,
         ],
-        if (active)
-          Positioned.fromRect(
-            rect: rect,
-            child: ClipRRect(
-              key: const ValueKey('interaction-lens'),
-              borderRadius: radius,
-              child: CustomPaint(
-                foregroundPainter: _Bevel(dark, depth, bend),
-                child: const SizedBox.expand(),
-              ),
-            ),
-          ),
-      ],
+      ),
     );
   }
 }
 
-/// A restrained inner edge follows the curved surface. No luminous streak or
-/// idle animation. The same contour is used on the non-Impeller path.
-class _Bevel extends CustomPainter {
-  const _Bevel(this.dark, this.depth, this.bend);
+/// 上半部透出页面色彩，字行所在区域加深遮罩，保证滚动时依旧可读。
+class DockVeil extends CustomPainter {
+  const DockVeil(this.dark, this.depth);
   final bool dark;
-  final double depth, bend;
+  final double depth;
 
-  @override
-  void paint(Canvas canvas, Size size) {
-    final box = Offset.zero & size;
-    final shape = liquidContour(size, bend).toRRect(box);
-    final top = Alignment(-.5 + bend * .48, -1);
-    final bottom = Alignment(.4 + bend * .32, 1);
-    final tint = dark ? const Color(0xffdce6fa) : const Color(0xff7e91ae);
-    final brush = Paint()
-      ..shader = LinearGradient(
-        begin: top,
-        end: bottom,
-        colors: [
-          Colors.white.withValues(alpha: depth * (dark ? .10 : .15)),
-          tint.withValues(alpha: depth * (dark ? .025 : .018)),
-          tint.withValues(alpha: depth * (dark ? .095 : .087)),
-        ],
-      ).createShader(box);
-    canvas.drawRRect(shape, brush);
-
-    // A single inset ring shares the exact outline of the clip. Stacking
-    // offset strokes made a second, uneven white lip along the bottom.
-    brush.shader = LinearGradient(
+  LinearGradient get gradient {
+    final surface = dark ? const Color(0xff121212) : const Color(0xfffafafa);
+    return LinearGradient(
       begin: Alignment.topCenter,
       end: Alignment.bottomCenter,
+      stops: const [.19, .59],
       colors: [
-        Colors.white.withValues(alpha: depth * (dark ? .27 : .51)),
-        Colors.black.withValues(alpha: depth * (dark ? .18 : .11)),
-        Colors.black.withValues(alpha: depth * (dark ? .19 : .12)),
+        surface.withValues(alpha: .46 - .10 * depth),
+        Color.lerp(
+          surface.withValues(alpha: .88),
+          DockSurface.labelVeil(dark),
+          depth,
+        )!,
       ],
-      stops: const [0, .44, 1],
-    ).createShader(box);
-    canvas.drawDRRect(shape, shape.deflate(.86), brush);
+    );
   }
 
   @override
-  bool shouldRepaint(_Bevel old) =>
-      old.depth != depth || old.bend != bend || old.dark != dark;
+  void paint(Canvas canvas, Size size) {
+    final bounds = Offset.zero & size;
+    canvas.drawRect(bounds, Paint()..shader = gradient.createShader(bounds));
+  }
+
+  @override
+  bool shouldRepaint(DockVeil old) => old.dark != dark || old.depth != depth;
+}
+
+class DockCapsule extends StatelessWidget {
+  const DockCapsule({
+    super.key,
+    required this.rect,
+    required this.dark,
+    this.depth = 0,
+    this.bend = 0,
+  });
+
+  final Rect rect;
+  final bool dark;
+  final double depth, bend;
+
+  static Color tint(bool dark, double depth) => Color.lerp(
+    (dark ? Colors.white : Colors.black).withValues(alpha: .10),
+    const Color(0x08000000),
+    depth,
+  )!;
+
+  static double shadowOpacity(double depth) => depth * depth * (3 - 2 * depth);
+
+  @override
+  Widget build(BuildContext context) {
+    final active = depth > .001;
+    return Positioned.fromRect(
+      rect: rect,
+      child: DecoratedBox(
+        key: const ValueKey('selection-capsule'),
+        decoration: BoxDecoration(
+          borderRadius: liquidContour(rect.size, bend),
+          color: tint(dark, depth),
+          boxShadow: active
+              ? [
+                  BoxShadow(
+                    color: Colors.black.withValues(
+                      alpha: shadowOpacity(depth) * (dark ? .21 : .13),
+                    ),
+                    blurRadius: 8,
+                    blurStyle: BlurStyle.outer,
+                  ),
+                ]
+              : null,
+        ),
+        child: _GlassFace(dark: dark, depth: depth, bend: bend),
+      ),
+    );
+  }
+}
+
+class _GlassFace extends StatefulWidget {
+  const _GlassFace({
+    required this.dark,
+    required this.depth,
+    this.tray = false,
+    this.bend = 0,
+    this.child,
+  });
+
+  final bool dark, tray;
+  final double depth, bend;
+  final Widget? child;
+
+  @override
+  State<_GlassFace> createState() => _GlassFaceState();
+}
+
+class _GlassFaceState extends State<_GlassFace> {
+  ui.FragmentShader? _surface;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSurface();
+  }
+
+  Future<void> _loadSurface() async {
+    try {
+      final program = await ui.FragmentProgram.fromAsset(
+        'shaders/dock_surface.frag',
+      );
+      if (!mounted) return;
+      setState(() => _surface = program.fragmentShader());
+    } catch (error) {
+      debugPrint('镜面使用渐变回退：$error');
+    }
+  }
+
+  @override
+  void dispose() {
+    _surface?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final _GlassFace(:dark, :depth, :bend, :tray) = widget;
+    return CustomPaint(
+      key: ValueKey(
+        tray
+            ? 'dock-tray'
+            : depth > .001
+            ? 'interaction-lens'
+            : 'rest-lens',
+      ),
+      foregroundPainter: DockReflection(
+        dark,
+        depth,
+        bend,
+        _surface,
+        tray: tray,
+      ),
+      child: widget.child,
+    );
+  }
+}
+
+class DockReflection extends CustomPainter {
+  const DockReflection(
+    this.dark,
+    this.depth,
+    this.bend,
+    this.surface, {
+    this.tray = false,
+  });
+  final bool dark, tray;
+  final double depth, bend;
+  final ui.FragmentShader? surface;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.shortestSide < 3) return;
+    final bounds = Offset.zero & size;
+    final shape = liquidContour(size, bend).toRRect(bounds);
+    final shader = surface;
+    if (shader != null) {
+      shader
+        ..setFloat(0, size.width)
+        ..setFloat(1, size.height)
+        ..setFloat(2, bend)
+        ..setFloat(3, depth)
+        ..setFloat(4, dark ? 1 : 0)
+        ..setFloat(5, tray ? 1 : 0);
+      canvas.drawRRect(shape, Paint()..shader = shader);
+      return;
+    }
+
+    // 加载期间和老引擎上保持一致的轮廓与中性底色。
+    final tint = dark ? Colors.white : const Color(0xff1d2430);
+    final strength = tray ? .85 : .21 + .79 * depth;
+    canvas.drawRRect(
+      shape,
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: strength * (dark ? .11 : .26)),
+            tint.withValues(alpha: 0),
+            tint.withValues(alpha: .012 * strength),
+          ],
+        ).createShader(bounds),
+    );
+    canvas.drawDRRect(
+      shape,
+      shape.deflate(.9),
+      Paint()
+        ..shader = LinearGradient(
+          begin: Alignment(.13 * bend, -1),
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.white.withValues(alpha: strength * (dark ? .50 : .95)),
+            tint.withValues(alpha: .025 * strength),
+            tint.withValues(alpha: .015 * strength),
+          ],
+          stops: const [0, .49, 1],
+        ).createShader(bounds),
+    );
+  }
+
+  @override
+  bool shouldRepaint(DockReflection old) =>
+      old.depth != depth ||
+      old.bend != bend ||
+      old.dark != dark ||
+      old.tray != tray ||
+      old.surface != surface;
 }

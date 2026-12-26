@@ -52,14 +52,17 @@ internal static class NcnnPipelineCache
 				_path = cachePath;
 				if (File.Exists(cachePath))
 				{
+					bool attemptedLoad = false;
 					try
 					{
 						FileInfo fileInfo = new FileInfo(cachePath);
 						if (fileInfo.Length > 0 && fileInfo.Length <= MaxCacheBytes)
 						{
+							attemptedLoad = true;
 							int loadResult = NcnnNative.ncnn_pipelinecache_load(_cache, cachePath);
 							if (loadResult == 0)
 							{
+								attemptedLoad = false;
 								AppDebug.LogD($"ncnn PipelineCache 已加载: {Path.GetFileName(cachePath)} ({fileInfo.Length}B)");
 							}
 							else
@@ -77,6 +80,14 @@ internal static class NcnnPipelineCache
 					{
 						AppDebug.LogD("ncnn PipelineCache 加载异常(忽略): " + ex.GetType().Name);
 						TryDelete(cachePath);
+					}
+					if (attemptedLoad)
+					{
+						// A failed load can leave partial driver state. This handle
+						// has not been published to any Net yet.
+						_cache = IntPtr.Zero;
+						NcnnNative.ncnn_pipelinecache_destroy(handle);
+						_cache = NcnnNative.ncnn_pipelinecache_create(0);
 					}
 				}
 			}
@@ -106,6 +117,8 @@ internal static class NcnnPipelineCache
 				{
 					Directory.CreateDirectory(dir);
 				}
+				// A stale temporary file from a killed process must never be published.
+				File.Delete(tmp);
 				int saveResult = NcnnNative.ncnn_pipelinecache_save(_cache, tmp);
 				if (saveResult == 0 && File.Exists(tmp))
 				{
@@ -189,7 +202,7 @@ internal static class NcnnPipelineCache
 			catch
 			{
 			}
-			fingerprint = Android.OS.Build.Hardware + "|" + Android.OS.Build.Model + "|" + (int)Android.OS.Build.VERSION.SdkInt + "|" + appVersion + "|ncnn=" + ncnnFingerprint + "|warplib=" + warpLibFingerprint + "|warptag=" + warpTag;
+			fingerprint = Android.OS.Build.Fingerprint + "|" + Android.OS.Build.Hardware + "|" + Android.OS.Build.Model + "|" + (int)Android.OS.Build.VERSION.SdkInt + "|" + appVersion + "|ncnn=" + ncnnFingerprint + "|warplib=" + warpLibFingerprint + "|warptag=" + warpTag;
 		}
 		catch
 		{

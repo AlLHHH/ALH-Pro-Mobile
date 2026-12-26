@@ -1,5 +1,7 @@
 using System;
 using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ALHProMobile.Services;
 
@@ -8,6 +10,112 @@ internal static class NativeProbe
 	private static int _ncnn = -1;
 
 	private static int _alh = -1;
+
+	private static int _npuBridge = -1;
+
+	private static readonly object ProbeGate = new();
+	private static Task<(NpuRuntimeKind Kind, string Detail)>? _probe;
+	private static long _probeDeadline;
+
+	internal static string NativeLibraryDir
+	{
+		get
+		{
+			try
+			{
+				return Android.App.Application.Context?.ApplicationInfo?.NativeLibraryDir ?? "";
+			}
+			catch
+			{
+				return "";
+			}
+		}
+	}
+
+	public static bool HasNpuBridge => Check("alhnpu", ref _npuBridge, "alh_npu_probe_ex");
+
+	public static bool HasNpu => ActiveNpuKind != NpuRuntimeKind.None;
+
+	public static bool HasQnnNpu => HasNpu;
+
+	internal static NpuRuntimeKind ActiveNpuKind => ProbeNpu().Kind;
+
+	internal static string ActiveNpuLabel => NpuPolicy.RuntimeLabel(ActiveNpuKind);
+
+	public static string NpuStatusDetail => ProbeNpu().Detail;
+
+	public static void RefreshNpuProbe() => ProbeNpu(refresh: true);
+
+	/// <summary>冷启动时异步预热 NPU 探测，避免阻塞首页首帧。</summary>
+	public static void WarmupNpuProbeAsync()
+	{
+		lock (ProbeGate)
+		{
+			if (_probe != null) return;
+			_probeDeadline = Environment.TickCount64 + 1500;
+			_probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,
+				TaskCreationOptions.LongRunning, TaskScheduler.Default);
+		}
+	}
+
+	/// <summary>非阻塞读取当前 NPU 探测快照，供冷启动 init 与轮询 status 使用。</summary>
+	public static (bool Ready, NpuRuntimeKind Kind, string Detail) TryGetNpuSnapshot()
+	{
+		Task<(NpuRuntimeKind Kind, string Detail)>? task;
+		lock (ProbeGate)
+		{
+			task = _probe;
+		}
+		if (task == null || !task.IsCompleted)
+			return (false, NpuRuntimeKind.None, "NPU 驱动探测中…");
+		var res = task.GetAwaiter().GetResult();
+		return (true, res.Kind, res.Detail);
+	}
+
+	// One in-flight native probe, even if the driver stalls. All callers share
+	// the deadline and can observe late completion without unloading the driver.
+	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu(bool refresh = false)
+	{
+		Task<(NpuRuntimeKind Kind, string Detail)> task;
+		int wait;
+		lock (ProbeGate)
+		{
+			if (_probe == null || (refresh && _probe.IsCompleted))
+			{
+				_probeDeadline = Environment.TickCount64 + 1500;
+				_probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,
+					TaskCreationOptions.LongRunning, TaskScheduler.Default);
+			}
+			task = _probe;
+			wait = (int)Math.Max(0L, _probeDeadline - Environment.TickCount64);
+		}
+		if (!task.IsCompleted && (wait == 0 || !task.Wait(wait)))
+			return (NpuRuntimeKind.None, "NPU 驱动探测仍在后台进行，暂用 GPU/CPU");
+		return task.GetAwaiter().GetResult();
+	}
+
+	private static (NpuRuntimeKind Kind, string Detail) ProbeNpuCore()
+	{
+		try
+		{
+			if (!HasNpuBridge)
+				return (NpuRuntimeKind.None, $"当前 ABI({Abi})未携带 libalhnpu.so 桥接库");
+			string dir = NativeLibraryDir;
+			byte[] info = new byte[512];
+			int ok = NpuNative.alh_npu_probe_ex(dir, out int kindRaw, info, info.Length);
+			string msg = NpuNet.ReadUtf8Z(info);
+			NpuRuntimeKind kind = (ok == 1 && Enum.IsDefined(typeof(NpuRuntimeKind), kindRaw))
+				? (NpuRuntimeKind)kindRaw
+				: NpuRuntimeKind.None;
+			string detail = msg.Length > 0 ? msg : (kind != NpuRuntimeKind.None ? $"可用（{NpuPolicy.RuntimeLabel(kind)}）" : "不可用");
+			AppDebug.Log(kind != NpuRuntimeKind.None ? ("NPU: " + detail) : ("NPU 未启用: " + detail));
+			return (kind, detail);
+		}
+		catch (Exception ex)
+		{
+			return (NpuRuntimeKind.None, "探测异常: " + ex.GetType().Name);
+		}
+	}
 
 	public static string Abi
 	{
@@ -64,15 +172,13 @@ internal static class NativeProbe
 	/// <summary>ncnn 里的 OpenMP 运行时在 x86_64 模拟器上会 __kmp_debug_assert 直接 abort
 	/// (__kmp_affinity_initialize:拿不到 CPU 亲和性拓扑)。必须在**第一次并行区**之前把这些
 	/// 环境开关设好:关掉亲和性绑定、把线程数钉在可用核数以内。</summary>
-	private static bool _envReady;
+	private static readonly Lazy<bool> EnvReady = new(PrepareEnv);
 
 	[DllImport("libc", SetLastError = true)]
 	private static extern int setenv(string name, string value, int overwrite);
 
-	private static void PrepareEnv()
+	private static bool PrepareEnv()
 	{
-		if (_envReady) return;
-		_envReady = true;
 		int cores = Math.Max(1, Environment.ProcessorCount);
 		string[] names = new string[4] { "KMP_AFFINITY", "OMP_NUM_THREADS", "OMP_PROC_BIND", "KMP_BLOCKTIME" };
 		string[] vals = new string[4] { "disabled", cores.ToString(), "false", "0" };
@@ -80,15 +186,16 @@ internal static class NativeProbe
 		{
 			try { setenv(names[i], vals[i], 1); } catch { }
 		}
+		return true;
 	}
 
 	private static bool Check(string name, ref int state, string? requiredExport)
 	{
-		if (state >= 0)
+		if (Volatile.Read(ref state) >= 0)
 		{
 			return state == 0;
 		}
-		PrepareEnv();
+		_ = EnvReady.Value;
 		bool flag;
 		try
 		{
@@ -96,18 +203,15 @@ internal static class NativeProbe
 			if (flag && handle != IntPtr.Zero)
 			{
 				// 只加载成功还不够:换库时曾出现过符号缺失,这里顺手确认关键导出能否解析。
-				if (requiredExport != null && !NativeLibrary.TryGetExport(handle, requiredExport, out _))
-				{
-					flag = false;
-				}
-				NativeLibrary.Free(handle);
+				try { flag = requiredExport == null || NativeLibrary.TryGetExport(handle, requiredExport, out _); }
+				finally { NativeLibrary.Free(handle); }
 			}
 		}
 		catch
 		{
 			flag = false;
 		}
-		state = ((!flag) ? 1 : 0);
+		Volatile.Write(ref state, flag ? 0 : 1);
 		AppDebug.Log(flag ? ("原生库 " + name + ": 可用") : $"⚠ 原生库 {name}: 这个 ABI({Abi})的包里没有对应的 .so{(requiredExport == null ? "" : " 或缺少 " + requiredExport + " 导出")},相关功能直接停用");
 		return flag;
 	}

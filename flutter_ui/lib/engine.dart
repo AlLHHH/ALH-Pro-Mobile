@@ -49,7 +49,70 @@ const videoModelDetails = [
 ];
 const videoModelValues = [3, 5, 6, 1, 0, 2, 7];
 const videoModelBadges = [null, null, '仅限2×', null, null, null, null];
-const defaults = <String, dynamic>{
+const videoCodecOptions = ['自动', 'H.264', 'H.265', 'AV1'];
+const videoBitrateOptions = [
+  '自动', '2 Mbps', '4 Mbps', '6 Mbps', '8 Mbps', '12 Mbps', '16 Mbps',
+  '20 Mbps', '30 Mbps', '40 Mbps', '50 Mbps', '60 Mbps', '80 Mbps',
+  '100 Mbps', '150 Mbps',
+];
+const videoBitrateValues = [
+  0, 2000, 4000, 6000, 8000, 12000, 16000, 20000, 30000, 40000, 50000,
+  60000, 80000, 100000, 150000,
+];
+const videoBitrateModeOptions = ['自动', '动态 VBR', '恒定 CBR', '画质优先 CQ'];
+const videoGopOptions = ['1 秒', '2 秒', '3 秒', '5 秒', '10 秒'];
+const videoGopValues = [1, 2, 3, 5, 10];
+const videoQualityOptions = ['低', '中', '高', '极高', '自定义'];
+const videoBitratePresets = [
+  2000, 4000, 6000, 8000, 12000, 16000, 20000, 30000,
+  40000, 50000, 60000, 80000, 100000, 150000,
+];
+const videoBitrateMinKbps = 500;
+const videoBitrateMaxKbps = 250000;
+const videoBitrateDefaultCustomKbps = 20000;
+
+/// 统一输入框、确认按钮和列表的精度，重新应用时保留到 1 kbps。
+String bitrateMbpsText(int kbps) => (kbps / 1000)
+    .toStringAsFixed(3)
+    .replaceFirst(RegExp(r'\.?0+$'), '');
+
+String formatBitrateMbps(int kbps) => '${bitrateMbpsText(kbps)} Mbps';
+
+/// 解析用户输入的 Mbps 字符串（支持 `0.5 ~ 250`，允许可选 `Mbps`/`M` 后缀）。
+int? parseBitrateMbps(String raw) {
+  final cleaned = raw.trim().replaceFirst(
+    RegExp(r'\s*(mbps|m)$', caseSensitive: false),
+    '',
+  );
+  if (cleaned.isEmpty) return null;
+  final value = double.tryParse(cleaned);
+  if (value == null || !value.isFinite) return null;
+  if (value < videoBitrateMinKbps / 1000.0 ||
+      value > videoBitrateMaxKbps / 1000.0) {
+    return null;
+  }
+  return (value * 1000).round().clamp(videoBitrateMinKbps, videoBitrateMaxKbps);
+}
+
+/// 读取某视频页当前生效的自定义目标码率（kbps；0 表示自动）。
+int resolvedVideoBitrateKbps(MapData x, int page) {
+  final direct = x['bitrateKbps$page'];
+  if (direct is int) {
+    if (direct == 0) return 0;
+    if (direct >= videoBitrateMinKbps && direct <= videoBitrateMaxKbps) {
+      return direct;
+    }
+  }
+  final legacyIdx = x['bitrate$page'];
+  if (legacyIdx is int &&
+      legacyIdx >= 0 &&
+      legacyIdx < videoBitrateValues.length) {
+    return videoBitrateValues[legacyIdx];
+  }
+  return 0;
+}
+
+const _legacyDefaults = <String, dynamic>{
   'animations': true,
   'reduceMotionWhileProcessing': true,
   'liquidGlass': true,
@@ -90,13 +153,29 @@ const defaults = <String, dynamic>{
   'detail': 0,
   'deblur': 0,
 };
+const defaults = <String, dynamic>{
+  ..._legacyDefaults,
+  'codec1': 0,
+  'codec2': 0,
+  'bitrate1': 0,
+  'bitrate2': 0,
+  'bitrateKbps1': 0,
+  'bitrateKbps2': 0,
+  'lastBitrateKbps1': videoBitrateDefaultCustomKbps,
+  'lastBitrateKbps2': videoBitrateDefaultCustomKbps,
+  'bitrateMode1': 0,
+  'bitrateMode2': 0,
+  'gop1': 1,
+  'gop2': 1,
+};
+
 // Restore only settings whose type and range match the controls and native
 // job fields. A single damaged field must not prevent opening the other pages.
 MapData readOptions(Object? text) {
   if (text is String) {
     try {
       final decoded = jsonDecode(text);
-      if (decoded is MapData) return restoreOptions(decoded);
+      if (decoded is MapData) return {...defaults, ...restoreOptions(decoded)};
     } on FormatException {
       // Interrupted or obsolete preference. Use the normal first-run form.
     }
@@ -112,6 +191,16 @@ MapData restoreOptions(MapData saved) {
     'jpeg': (0, 1),
     'export1': (0, 3),
     'export2': (0, 3),
+    'codec1': (0, 3),
+    'codec2': (0, 3),
+    'bitrate1': (0, 14),
+    'bitrate2': (0, 14),
+    'lastBitrateKbps1': (videoBitrateMinKbps, videoBitrateMaxKbps),
+    'lastBitrateKbps2': (videoBitrateMinKbps, videoBitrateMaxKbps),
+    'bitrateMode1': (0, 3),
+    'bitrateMode2': (0, 3),
+    'gop1': (0, 4),
+    'gop2': (0, 4),
     'videoTile': (0, 4),
     'sceneCut': (0, 100),
     'mode': (0, 2),
@@ -135,10 +224,21 @@ MapData restoreOptions(MapData saved) {
     'frac': (.1, .6),
     'thr': (.001, .5),
   };
-  final options = {...defaults};
+  // Preserve the exact field set of a complete pre-encoding archive on
+  // round-trip. readOptions supplies the new defaults when opening the form.
+  final legacy = saved.length == _legacyDefaults.length &&
+      _legacyDefaults.keys.every(saved.containsKey);
+  final options = {...(legacy ? _legacyDefaults : defaults)};
   for (final key in defaults.keys) {
     final value = saved[key];
     if (value is bool && defaults[key] is bool) options[key] = value;
+    if ((key == 'bitrateKbps1' || key == 'bitrateKbps2') && value is int) {
+      if (value == 0 ||
+          (value >= videoBitrateMinKbps && value <= videoBitrateMaxKbps)) {
+        options[key] = value;
+      }
+      continue;
+    }
     final bounds = integers[key] ?? fractions[key];
     if (bounds != null &&
         value is num &&
@@ -146,6 +246,25 @@ MapData restoreOptions(MapData saved) {
         value >= bounds.$1 &&
         value <= bounds.$2) {
       options[key] = value;
+    }
+  }
+  if (!legacy) {
+    for (final page in [1, 2]) {
+      final hasDirect = saved.containsKey('bitrateKbps$page');
+      final legacyIdx = saved['bitrate$page'];
+      if (!hasDirect &&
+          legacyIdx is int &&
+          legacyIdx >= 1 &&
+          legacyIdx < videoBitrateValues.length) {
+        final migrated = videoBitrateValues[legacyIdx];
+        options['bitrateKbps$page'] = migrated;
+        options['lastBitrateKbps$page'] = migrated;
+      } else {
+        final current = options['bitrateKbps$page'] as int? ?? 0;
+        if (current > 0 && !saved.containsKey('lastBitrateKbps$page')) {
+          options['lastBitrateKbps$page'] = current;
+        }
+      }
     }
   }
   return options;
@@ -192,6 +311,10 @@ MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
       if (page != 0) ...{
         'VfrMode': 1,
         'ExportQuality': x['export$page'],
+        'VideoCodec': x['codec$page'] ?? 0,
+        'VideoBitrateKbps': resolvedVideoBitrateKbps(x, page),
+        'VideoBitrateMode': x['bitrateMode$page'] ?? 0,
+        'VideoKeyFrameSec': videoGopValues[x['gop$page'] ?? 1],
         'HighQuality': (x['export$page'] as int) >= 2,
       },
       if (page == 2) ...{

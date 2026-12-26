@@ -1,11 +1,8 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'dock_metrics.dart';
 import 'dock_glass.dart'
-    show
-        dockRefractionBand,
-        dockRefractionTop,
-        dockRefractionSide,
-        liquidContour;
+    show dockRefractionBand, dockGlassIor, dockGlassThickness;
 
 /// Optical coordinates are in dock pixels. Only the overlapping part of a
 /// vector glyph is displaced. Text stays in its own layer at native resolution.
@@ -21,16 +18,17 @@ class DockLens extends StatelessWidget {
     required this.bend,
     required this.refractVectors,
     required this.secondary,
+    required this.accent,
+    required this.glass,
   });
   final int count;
-  final bool refractVectors;
-  final Color secondary;
+  final bool refractVectors, glass;
+  final Color secondary, accent;
   final double position, step, inset, depth, bend;
   final Size size;
 
   @override
   Widget build(BuildContext context) {
-    final colors = Theme.of(context).colorScheme;
     return Padding(
       padding: EdgeInsets.symmetric(horizontal: inset),
       child: Row(
@@ -38,21 +36,28 @@ class DockLens extends StatelessWidget {
           final distance = i - position;
           final focus = (1 - distance.abs()).clamp(0.0, 1.0);
           final dx = distance * step;
+          final scale =
+              DockMetrics.iconSize /
+              24 *
+              (1 + (glass ? DockMetrics.symbolLift * focus * depth : 0));
           return Expanded(
             child: Center(
               child: Transform.translate(
-                offset: const Offset(0, -9),
-                child: CustomPaint(
-                  size: const Size.square(24),
-                  painter: DockGlyph(
-                    i,
-                    Color.lerp(secondary, colors.primary, focus)!,
-                    size,
-                    Offset(dx, -9),
-                    refractVectors && dx.abs() < size.width / 2 + 12
-                        ? depth
-                        : 0,
-                    bend,
+                offset: const Offset(0, DockMetrics.iconY),
+                child: Transform.scale(
+                  scale: scale,
+                  child: CustomPaint(
+                    size: const Size.square(24),
+                    painter: DockGlyph(
+                      i,
+                      Color.lerp(secondary, accent, focus)!,
+                      size / scale,
+                      Offset(dx, DockMetrics.iconY) / scale,
+                      refractVectors && dx.abs() < size.width / 2 + 12 * scale
+                          ? depth
+                          : 0,
+                      bend,
+                    ),
                   ),
                 ),
               ),
@@ -64,8 +69,7 @@ class DockLens extends StatelessWidget {
   }
 }
 
-// Forward project a vector stroke through the rim. The shader samples in
-// reverse, so invert its quadratic profile up to the last visible ray.
+// 低版本引擎使用与着色器相同的曲面，逆向求出笔画的投影位置。
 Offset refractDockPoint(Offset p, Size size, double depth, double bend) {
   if (depth <= 0 || size.isEmpty) return p;
   final r = size.shortestSide * .5;
@@ -81,14 +85,13 @@ Offset refractDockPoint(Offset p, Size size, double depth, double bend) {
   final inside = (1 - rho) * r * rho / length;
   final band = r * dockRefractionBand;
   if (inside >= band) return p;
-  final amplitude =
-      depth *
-      r *
-      (dockRefractionTop + (dockRefractionSide - dockRefractionTop) * nx * nx);
-  final ratio = amplitude / band;
-  final sample = math.min(1 - ratio, 1 - inside / band);
-  final t = 2 * sample / (1 + math.sqrt(1 - 4 * ratio * sample));
-  final shift = amplitude * t * t;
+  final amplitude = depth * r * dockGlassThickness * (dockGlassIor - 1) * .5;
+  double shift = 0;
+  for (int i = 0; i < 3; i++) {
+    final t = (inside - shift) / band;
+    final curve = 4 * t * (1 - t);
+    shift = amplitude * curve * curve;
+  }
   return Offset(p.dx + nx * shift, p.dy + ny * shift);
 }
 
@@ -230,24 +233,8 @@ class DockGlyph extends CustomPainter {
       }
       if (contour.closed) projected.close();
     }
-    // A ray just outside the glass stays straight. Clip the two sides
-    // separately so the bent stroke meets the contour instead of tapering
-    // back several pixels before it.
-    final outline = liquidContour(size, bend).toRRect(
-      Rect.fromCenter(center: -delta, width: size.width, height: size.height),
-    );
-    final outside = Path()
-      ..fillType = PathFillType.evenOdd
-      ..addRect((Offset.zero & box).inflate(4))
-      ..addRRect(outline);
-    canvas.save();
-    canvas.clipPath(outside);
-    canvas.drawPath(_shapes[index], brush);
-    canvas.restore();
-    canvas.save();
-    canvas.clipRRect(outline);
+    // 轮廓处位移为零，整条笔画一次绘制即可，避免交界处的剪裁缝。
     canvas.drawPath(projected, brush);
-    canvas.restore();
   }
 
   @override

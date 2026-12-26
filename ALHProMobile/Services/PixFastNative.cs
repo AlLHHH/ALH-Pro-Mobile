@@ -7,55 +7,31 @@ internal static class PixFastNative
 {
 	private const string Lib = "alhpix";
 
-	private static int _state = -1; // -1=未探测, 0=可用, 1=不可用
+	private static readonly Lazy<bool> Ready = new(Probe);
+	public static bool Available => Ready.Value;
 
-	public static bool Available
+	private static bool Probe()
 	{
-		get
+		try
 		{
-			int s = System.Threading.Volatile.Read(ref _state);
-			if (s >= 0)
-			{
-				return s == 0;
-			}
-			bool ok = false;
-			string tag = "";
+			if (!NativeLibrary.TryLoad(Lib, typeof(PixFastNative).Assembly, null, out nint handle) ||
+				handle == IntPtr.Zero) return false;
 			try
 			{
-				if (NativeLibrary.TryLoad(Lib, typeof(PixFastNative).Assembly, null, out nint handle) && handle != IntPtr.Zero)
-				{
-					bool hasExports =
-						NativeLibrary.TryGetExport(handle, "alh_pix_build_tag", out _) &&
-						NativeLibrary.TryGetExport(handle, "alh_yuv_rows_to_bgra", out _) &&
-						NativeLibrary.TryGetExport(handle, "alh_bgra_rows_to_yuv420", out _) &&
-						NativeLibrary.TryGetExport(handle, "alh_resize_bgra_rows", out _) &&
-						NativeLibrary.TryGetExport(handle, "alh_bgra_to_nchw_rows", out _) &&
-						NativeLibrary.TryGetExport(handle, "alh_nchw_to_bgra_rows", out _);
-					NativeLibrary.Free(handle);
-					if (hasExports)
-					{
-						tag = Marshal.PtrToStringAnsi(alh_pix_build_tag()) ?? "";
-						ok = tag.Length > 0;
-					}
-				}
+				if (!NativeLibrary.TryGetExport(handle, "alh_pix_build_tag", out _) ||
+					!NativeLibrary.TryGetExport(handle, "alh_yuv_rows_to_bgra", out _) ||
+					!NativeLibrary.TryGetExport(handle, "alh_bgra_rows_to_yuv420", out _) ||
+					!NativeLibrary.TryGetExport(handle, "alh_resize_bgra_rows", out _) ||
+					!NativeLibrary.TryGetExport(handle, "alh_bgra_to_nchw_rows", out _) ||
+					!NativeLibrary.TryGetExport(handle, "alh_nchw_to_bgra_rows", out _)) return false;
 			}
-			catch
-			{
-				ok = false;
-			}
-			System.Threading.Interlocked.Exchange(ref _state, ok ? 0 : 1);
-			if (ok)
-			{
-				try
-				{
-					AppDebug.Log($"原生库 alhpix: 可用 ({tag})");
-				}
-				catch
-				{
-				}
-			}
-			return ok;
+			finally { NativeLibrary.Free(handle); }
+			string tag = Marshal.PtrToStringAnsi(alh_pix_build_tag()) ?? "";
+			if (tag.Length == 0) return false;
+			try { AppDebug.Log($"原生库 alhpix: 可用 ({tag})"); } catch { }
+			return true;
 		}
+		catch { return false; }
 	}
 
 	[DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]

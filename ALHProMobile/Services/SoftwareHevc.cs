@@ -39,11 +39,15 @@ internal sealed class SoftwareHevc : SafeHandleZeroOrMinusOneIsInvalid
         int qp = VideoExportQuality.SoftwareQp(quality);
         int workers = Math.Clamp(Environment.ProcessorCount - 1, 1, 4);
         SetHandle(alh_hevc_open(width, height, fps, qp, workers, hd ? 1 : 0, full ? 1 : 0, out var ptr, out int size));
-        if (IsInvalid || ptr == IntPtr.Zero || size <= 0 || size > 1024 * 1024)
-            throw new InvalidOperationException($"无法启动 {width}×{height} HEVC 软件编码");
-        headers = new byte[size];
-        Marshal.Copy(ptr, headers, 0, size);
-        AppDebug.Log($"使用 HEVC 软件编码，保留 {width}×{height}，QP {qp}，{workers} 线程");
+        try
+        {
+            if (IsInvalid || ptr == IntPtr.Zero || size <= 0 || size > 1024 * 1024)
+                throw new InvalidOperationException($"无法启动 {width}×{height} HEVC 软件编码");
+            headers = new byte[size];
+            Marshal.Copy(ptr, headers, 0, size);
+            AppDebug.Log($"使用 HEVC 软件编码，保留 {width}×{height}，QP {qp}，{workers} 线程");
+        }
+        catch { Dispose(); throw; }
     }
 
     internal unsafe void Write(byte[] planes, long pts, MediaMuxer muxer, int track,
@@ -59,9 +63,10 @@ internal sealed class SoftwareHevc : SafeHandleZeroOrMinusOneIsInvalid
             throw new InvalidOperationException("HEVC 软件编码没有返回完整画面");
         if (output == null || output.Capacity() < length)
         {
-            output?.Dispose();
-            output = ByteBuffer.AllocateDirect(Math.Max(length, 65536))
+            var replacement = ByteBuffer.AllocateDirect(Math.Max(length, 65536))
                 ?? throw new OutOfMemoryException("无法分配编码缓冲");
+            output?.Dispose();
+            output = replacement;
         }
         output.Clear();
         var address = output.GetDirectBufferAddress();
@@ -76,8 +81,8 @@ internal sealed class SoftwareHevc : SafeHandleZeroOrMinusOneIsInvalid
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) output?.Dispose();
-        base.Dispose(disposing);
+        try { if (disposing) Interlocked.Exchange(ref output, null)?.Dispose(); }
+        finally { base.Dispose(disposing); }
     }
 
     protected override bool ReleaseHandle()

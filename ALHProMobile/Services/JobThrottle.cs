@@ -8,7 +8,32 @@ namespace ALHProMobile.Services;
 
 public static class JobThrottle
 {
-	public static volatile bool Resumed = true;
+	private static int _resumed = 1;
+	private static long _backgroundTransitions;
+
+	public static bool Resumed
+	{
+		get => Volatile.Read(ref _resumed) != 0;
+		set
+		{
+			int next = value ? 1 : 0;
+			int prev = Interlocked.Exchange(ref _resumed, next);
+			if (!value && prev != 0)
+			{
+				Interlocked.Increment(ref _backgroundTransitions);
+			}
+		}
+	}
+
+	internal static long BackgroundTransitions => Volatile.Read(ref _backgroundTransitions);
+
+	internal static InferenceTiming TimingSnapshot()
+	{
+		long epoch = BackgroundTransitions;
+		double head = CurrentThermalHeadroom();
+		return new InferenceTiming(Resumed && !JobPause.Paused && !MemoryGuard.Constrained &&
+			(head < 0 || head >= .45), epoch, JobPause.TotalPausedMs);
+	}
 
 	private static double _lastFrameMs;
 
@@ -17,7 +42,8 @@ public static class JobThrottle
 	private static double _carryMs;
 	private static bool _lastVisible;
 
-	private static string? _gearText;
+	private static volatile string? _gearText;
+	private static readonly object PacingLock = new();
 
 	private static readonly double[] _win = new double[8];
 
@@ -32,7 +58,8 @@ public static class JobThrottle
 	private static volatile int _gear = 2;
 	internal static void SetGear(int value) => _gear = Math.Clamp(value, 1, 3);
 	internal static int ActiveGear => _gear;
-	private static string _loggedGear = "";
+	private static int _lastGear;
+	private static double _lastRatio = -1;
 
 	public static string GearText
 	{
@@ -108,12 +135,14 @@ public static class JobThrottle
 	}
 
 	// Called outside the ncnn lock on the image/video worker, never on the UI thread.
-	internal static void AfterTile(int gear, double elapsedMs, CancellationToken ct)
+	internal static void AfterTile(int gear, double elapsedMs, CancellationToken ct,
+		double photoGpuMs = 0, double sinceReturnMs = 0)
 	{
 		ct.ThrowIfCancellationRequested();
 		bool visible = Resumed;
 		int atStart = ActiveGear;
-		int delay = DelayForWork(gear, visible, elapsedMs);
+		int delay = Math.Max(DelayForWork(gear, visible, elapsedMs),
+			ThrottlePolicy.PhotoGpuGap(visible, gear, photoGpuMs, sinceReturnMs));
 		while (delay > 0 && visible == Resumed && atStart == ActiveGear)
 		{
 			int slice = Math.Min(100, delay);
@@ -126,34 +155,48 @@ public static class JobThrottle
 	{
 		// Full speed bypasses both thermal sensors and application throttling.
 		double head = gear >= 3 ? -1 : Headroom();
+		// Concurrent photo workers share the fractional pacing budget.
+		lock (PacingLock) return Pace(gear, visible, ms, head);
+	}
+
+	private static int Pace(int gear, bool visible, double ms, double head)
+	{
 		double ratio = ThrottlePolicy.Ratio(visible, gear, head);
-		string state = visible ? "前台" : "后台";
-		string text = ratio > 0
-			? $"{state}{(head is >= 0 and < .30 ? "温控" : "让速")} · 等待 {ratio:P0}"
-			: state + "全速";
-		_gearText = text;
-		if (_loggedGear != text)
+		// A fast tile may be only a few milliseconds. Format and publish the
+		// status only on a transition, not once for every tile on both lanes.
+		if (_lastGear != gear || _lastRatio != ratio || _lastVisible != visible)
 		{
-			_loggedGear = text;
+			string state = visible ? "前台" : "后台";
+			string text = ratio > 0
+				? $"{state}{(head is >= 0 and < .30 ? "温控" : "让速")} · 等待 {ratio:P0}"
+				: state + "全速";
+			_gearText = text;
+			_lastGear = gear;
+			_lastRatio = ratio;
+			_lastVisible = visible;
+			_carryMs = 0;
 			AppDebug.LogD($"[速率] {text} · {AppSettings.PerfGearName(gear)}");
 		}
-		if (_lastVisible != visible) _carryMs = 0;
-		_lastVisible = visible;
 		return ThrottlePolicy.PacedDelay(visible, gear, head, ms, ref _carryMs);
 	}
 
 	internal static void ResetSamples()
 	{
 		_gear = AppSettings.PerfGear;
-		_lastFrameMs = _sleptMs = _carryMs = 0;
-		_winI = _winN = 0;
-		_loggedGear = "";
-		_gearText = null;
+		lock (PacingLock)
+		{
+			_lastFrameMs = _sleptMs = _carryMs = 0;
+			_winI = _winN = 0;
+			_lastRatio = -1;
+			_gearText = null;
+		}
 	}
 
 	private static readonly object ThermalLock = new();
 	private static double _precise = -1;
 	private static long _preciseAt;
+
+	internal static double CurrentThermalHeadroom() => Headroom();
 
 	private static double Headroom()
 	{

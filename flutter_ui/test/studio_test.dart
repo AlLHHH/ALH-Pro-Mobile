@@ -1,5 +1,6 @@
 import 'package:alh_mobile/main.dart';
 import 'package:alh_mobile/engine.dart';
+import 'package:alh_mobile/settings_help.dart' show HardwareSummary;
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -154,6 +155,180 @@ class _ResultEngine extends FakeEngine {
 }
 
 void main() {
+  test('video encoding preferences restore per page and map indices to units', () {
+    final prefs = FakeEngine().prefs;
+    MapData spec(int page, MapData options) => snapshot(page, prefs, options, [])['spec'];
+    final saved = readOptions(
+      '{"codec1":1,"codec2":3,"bitrate1":5,"bitrate2":14,'
+      '"bitrateMode1":2,"bitrateMode2":3,"gop1":0,"gop2":3}',
+    );
+    for (final field in {
+      'VideoCodec': [1, 3],
+      'VideoBitrateKbps': [12000, 150000],
+      'VideoBitrateMode': [2, 3],
+      'VideoKeyFrameSec': [1, 5],
+    }.entries) {
+      expect(spec(0, saved).containsKey(field.key), isFalse);
+      expect(spec(1, saved)[field.key], field.value.first);
+      expect(spec(2, saved)[field.key], field.value.last);
+    }
+    expect(saved['bitrateKbps1'], 12000);
+    expect(saved['lastBitrateKbps1'], 12000);
+    expect(saved['bitrateKbps2'], 150000);
+    expect(saved['lastBitrateKbps2'], 150000);
+    final direct = readOptions(
+      '{"bitrateKbps1":37500,"bitrateKbps2":0,"lastBitrateKbps2":45000}',
+    );
+    expect(spec(1, direct)['VideoBitrateKbps'], 37500);
+    expect(spec(2, direct)['VideoBitrateKbps'], 0);
+    expect(direct['lastBitrateKbps2'], 45000);
+    expect(formatBitrateMbps(20000), '20 Mbps');
+    expect(formatBitrateMbps(12500), '12.5 Mbps');
+    expect(formatBitrateMbps(500), '0.5 Mbps');
+    for (final kbps in [501, 1250, 37005, 37555, 100000, 249999, 250000]) {
+      expect(parseBitrateMbps(bitrateMbpsText(kbps)), kbps);
+      expect(parseBitrateMbps(formatBitrateMbps(kbps)), kbps);
+    }
+    expect(parseBitrateMbps('37.5'), 37500);
+    expect(parseBitrateMbps('20 mbps'), 20000);
+    expect(parseBitrateMbps('0.5M'), 500);
+    expect(parseBitrateMbps('250'), 250000);
+    expect(parseBitrateMbps('0'), isNull);
+    expect(parseBitrateMbps('300'), isNull);
+    expect(parseBitrateMbps('abc'), isNull);
+    expect(parseBitrateMbps(''), isNull);
+    for (final page in [1, 2]) {
+      for (final options in [
+        readOptions('{}'),
+        restoreOptions({
+          'codec$page': 4,
+          'bitrate$page': -1,
+          'bitrateKbps$page': 400,
+          'bitrateMode$page': '1',
+          'gop$page': 5,
+        }),
+      ]) {
+        final job = spec(page, options);
+        expect(job['VideoCodec'], 0);
+        expect(job['VideoBitrateKbps'], 0);
+        expect(job['VideoBitrateMode'], 0);
+        expect(job['VideoKeyFrameSec'], 2);
+      }
+      expect(videoBitrateOptions.length, videoBitrateValues.length);
+      for (var i = 0; i < videoBitrateValues.length; ++i) {
+        final job = spec(page, restoreOptions({'bitrate$page': i}));
+        expect(job['VideoBitrateKbps'], videoBitrateValues[i]);
+        if (i > 0) expect(videoBitrateOptions[i], '${videoBitrateValues[i] ~/ 1000} Mbps');
+      }
+      for (var i = 0; i < videoGopValues.length; ++i) {
+        final job = spec(page, restoreOptions({'gop$page': i}));
+        expect(job['VideoKeyFrameSec'], videoGopValues[i]);
+      }
+    }
+  });
+
+  testWidgets('video quality merges custom bitrate presets and free input per page', (t) async {
+    t.view.physicalSize = const Size(390, 760);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final api = FakeEngine();
+    await t.pumpWidget(Studio(engine: api));
+    await t.pumpAndSettle();
+    await t.tap(find.text('视频超分').last);
+    await t.pumpAndSettle();
+    expect(find.byType(Slider), findsNothing);
+    expect(find.text('目标码率'), findsNothing);
+    expect(find.text('自定义码率'), findsNothing);
+    await t.ensureVisible(find.text('自定义'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('自定义'));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.text('自定义码率'), findsOneWidget);
+    expect(api.last['extra']['bitrateKbps2'], 20000);
+    expect(api.last['extra']['bitrateKbps1'], 0);
+    await t.ensureVisible(find.text('自定义码率'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('自定义码率'));
+    await t.pumpAndSettle();
+    expect(find.text('高清高画质'), findsOneWidget);
+    expect(find.textContaining('MB / 分钟'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('bitrate-preset-150000')));
+    await t.pumpAndSettle();
+    expect(find.text('极高码率 / 后期母带'), findsOneWidget);
+    expect(find.text('应用 150 Mbps'), findsOneWidget);
+    await t.tap(find.byKey(const ValueKey('custom-bitrate-apply')));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(api.last['extra']['bitrateKbps2'], 150000);
+    expect(api.last['extra']['lastBitrateKbps2'], 150000);
+    expect(find.text('150 Mbps'), findsOneWidget);
+    await t.tap(find.text('自定义码率'));
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('custom-bitrate-dec')));
+    await t.pumpAndSettle();
+    expect(find.text('应用 140 Mbps'), findsOneWidget);
+    await t.enterText(find.byKey(const ValueKey('custom-bitrate-input')), '999');
+    await t.pumpAndSettle();
+    expect(find.text('请输入 0.5 ~ 250 之间的数值'), findsOneWidget);
+    expect(find.text('请输入有效码率'), findsOneWidget);
+    const input = ValueKey('custom-bitrate-input');
+    await t.enterText(find.byKey(input), '37.555');
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('custom-bitrate-apply')));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(api.last['extra']['bitrateKbps2'], 37555);
+    expect(find.text('37.555 Mbps'), findsOneWidget);
+    await t.tap(find.text('自定义码率'));
+    await t.pumpAndSettle();
+    expect(t.widget<TextField>(find.byKey(input)).controller!.text, '37.555');
+    await t.enterText(find.byKey(input), '37.5');
+    await t.pumpAndSettle();
+    await t.tap(find.byKey(const ValueKey('custom-bitrate-apply')));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(api.last['extra']['bitrateKbps2'], 37500);
+    expect(api.last['extra']['lastBitrateKbps2'], 37500);
+    expect(find.text('37.5 Mbps'), findsOneWidget);
+    await t.ensureVisible(find.text('编码进阶'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('编码进阶'));
+    await t.pumpAndSettle();
+    expect(find.text('码率模式'), findsOneWidget);
+    expect(find.text('关键帧间隔'), findsOneWidget);
+    for (final choice in {'码率模式': '画质优先 CQ', '关键帧间隔': '5 秒'}.entries) {
+      await t.ensureVisible(find.text(choice.key));
+      await t.pumpAndSettle();
+      await t.tap(find.text(choice.key));
+      await t.pumpAndSettle();
+      final row = find.widgetWithText(ListTile, choice.value);
+      await t.ensureVisible(row);
+      await t.pumpAndSettle();
+      await t.tap(row);
+      await t.pumpAndSettle();
+    }
+    await t.pump(const Duration(milliseconds: 300));
+    expect(find.textContaining('CQ 模式'), findsOneWidget);
+    final saved = restoreOptions(api.last['extra']);
+    expect(snapshot(2, api.prefs, saved, [])['spec']['VideoKeyFrameSec'], 5);
+    expect(snapshot(2, api.prefs, saved, [])['spec']['VideoBitrateMode'], 3);
+    expect(snapshot(2, api.prefs, saved, [])['spec']['VideoBitrateKbps'], 37500);
+    expect(snapshot(1, api.prefs, saved, [])['spec']['VideoKeyFrameSec'], 2);
+    expect(snapshot(1, api.prefs, saved, [])['spec']['VideoBitrateMode'], 0);
+    expect(snapshot(1, api.prefs, saved, [])['spec']['VideoBitrateKbps'], 0);
+    await t.ensureVisible(find.text('极高'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('极高'));
+    await t.pumpAndSettle();
+    await t.pump(const Duration(milliseconds: 300));
+    expect(api.last['extra']['export2'], 3);
+    expect(api.last['extra']['bitrateKbps2'], 0);
+    expect(api.last['extra']['lastBitrateKbps2'], 37500);
+    expect(find.text('自定义码率'), findsNothing);
+  });
+
   test(
     'RIFE is the default unless ALH is explicitly available and selected',
     () {
@@ -691,11 +866,149 @@ void main() {
         await tester.tap(find.text('全速'));
         await tester.pumpAndSettle();
         expect(api.last['gear'], 3);
+        expect(find.text('推理设备'), findsOneWidget);
+        expect(find.text('NPU'), findsOneWidget);
+        await tester.tap(find.text('NPU'));
+        await tester.pumpAndSettle();
+        expect(api.last['backend'], 3);
         await tester.tap(find.text('图片放大').last);
         await tester.pumpAndSettle();
         expect(find.text('测试'), findsOneWidget);
         expect(tester.takeException(), isNull);
       },
     );
+  }
+
+  testWidgets('running status shows NPU device badge cleanly', (tester) async {
+    tester.view.physicalSize = const Size(393, 960);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(Studio(engine: _HintEngine(page: 2, device: 'NPU')));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('job-device-2')),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('NPU'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('设备摘要保留探测状态，窄屏按设备换行', (tester) async {
+    // The test font uses a full em for Latin characters as well as CJK.
+    for (final width in [352.0, 156.0]) {
+      await tester.pumpWidget(MaterialApp(
+        home: Center(
+          child: SizedBox(
+            width: width,
+            child: const HardwareSummary({
+              'npuReady': false,
+              'gpuReady': false,
+              'cpuCores': 4,
+              'cpu': '核 4(全核同频,未分出大核) · 默认 4 线程',
+            }),
+          ),
+        ),
+      ));
+      final row = find.byType(HardwareSummary);
+      final npu = find.text('NPU: 不可用');
+      final gpu = find.text('GPU: 不可用');
+      final cpu = find.text('CPU: 4 核');
+      for (final label in [npu, gpu, cpu]) {
+        expect(tester.getRect(row).contains(tester.getCenter(label)), isTrue);
+      }
+      expect(find.textContaining('全核同频'), findsNothing);
+      expect(tester.getCenter(cpu).dy == tester.getCenter(npu).dy, width > 200);
+      expect(tester.takeException(), isNull);
+    }
+    await tester.pumpWidget(const MaterialApp(
+      home: HardwareSummary({'gpuPending': true, 'npuPending': true}),
+    ));
+    expect(find.text('NPU: 检测中'), findsOneWidget);
+    expect(find.text('GPU: 检测中'), findsOneWidget);
+    expect(find.text('CPU: 未知'), findsOneWidget);
+    await tester.pumpWidget(const MaterialApp(
+      home: HardwareSummary({'gpuReady': null}),
+    ));
+    expect(find.text('GPU: 检测失败'), findsOneWidget);
+  });
+
+  testWidgets('settings shows hardware summary, NPU fallback hint and reprobe action', (tester) async {
+    tester.view.physicalSize = const Size(393, 960);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = _HardwareEngine();
+    await tester.pumpWidget(Studio(engine: api));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置').last);
+    await tester.pumpAndSettle();
+    expect(find.text('NPU: 不可用'), findsOneWidget);
+    expect(find.text('GPU: 可用'), findsOneWidget);
+    expect(find.text('CPU: 8 核'), findsOneWidget);
+    expect(find.byTooltip('核 8(全大核) · 默认 6 线程'), findsOneWidget);
+    await tester.tap(find.text('NPU'));
+    await tester.pumpAndSettle();
+    expect(find.text('当前设备未检测到可用硬件 NPU，处理时将自动回退 GPU/CPU'), findsOneWidget);
+    final reprobe = find.text('重置推理测速缓存');
+    await tester.ensureVisible(reprobe);
+    await tester.tap(reprobe);
+    await tester.pumpAndSettle();
+    expect(find.text('重置'), findsOneWidget);
+    await tester.tap(find.text('重置'));
+    await tester.pumpAndSettle();
+    expect(api.reprobed, isTrue);
+    expect(find.text('NPU: 可用'), findsOneWidget);
+    expect(find.byTooltip('天玑 LiteRT-NPU FP16'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+}
+
+class _HardwareEngine extends FakeEngine {
+  bool reprobed = false;
+  @override
+  Future<dynamic> call(String action, [Object? data]) async {
+    if (action == 'init') {
+      return {
+        'prefs': prefs,
+        'terms': [],
+        'agreement': false,
+        'alh': true,
+        'npu': false,
+        'npuInfo': '初始未检测到',
+        'hardware': {
+          'soc': 'Mediatek MT6993',
+          'cpuCores': 8,
+          'gpuReady': true,
+          'cpu': '核 8(全大核) · 默认 6 线程',
+          'gpu': 'Vulkan 可用',
+          'npuReady': false,
+          'npuLabel': '',
+        },
+        'extra': '{}',
+        'status': {'busy': false},
+      };
+    }
+    if (action == 'reprobeBackend') {
+      reprobed = true;
+      return {
+        'cleared': 3,
+        'npu': true,
+        'npuInfo': '可用',
+        'hardware': {
+          'soc': 'Mediatek MT6993',
+          'cpuCores': 8,
+          'gpuReady': true,
+          'cpu': '核 8(全大核) · 默认 6 线程',
+          'gpu': 'Vulkan 可用',
+          'npuReady': true,
+          'npuLabel': '天玑 LiteRT-NPU FP16',
+        },
+      };
+    }
+    return super.call(action, data);
   }
 }

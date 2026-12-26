@@ -173,6 +173,9 @@ void main() {
       await t.binding.handlePopRoute();
       await t.pumpAndSettle();
       expect(api.prefs['photoModel'], 4);
+      await tap(t, '切换通用');
+      expect(api.last['photoModel'], 0);
+      expect(find.text('切换通用'), findsNothing);
       await tap(t, '超分模型');
       await tap(t, '高清');
       expect(api.last['photoModel'], 3);

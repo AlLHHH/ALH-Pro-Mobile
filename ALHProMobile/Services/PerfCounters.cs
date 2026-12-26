@@ -21,6 +21,10 @@ public static class PerfCounters
 
 	private static long _frameHashNoDecode;
 
+	private static long _encoderCopySkipped;
+
+	public static void EncoderCopySkipped() => Interlocked.Increment(ref _encoderCopySkipped);
+
 	public static void DecodeScaledSingleRead()
 	{
 		Interlocked.Increment(ref _decodeScaledSingleRead);
@@ -59,10 +63,11 @@ public static class PerfCounters
 		Interlocked.Exchange(ref _rifeCopySkipped, 0L);
 		Interlocked.Exchange(ref _upscaleCopySkipped, 0L);
 		Interlocked.Exchange(ref _frameHashNoDecode, 0L);
+		Interlocked.Exchange(ref _encoderCopySkipped, 0L);
 	}
 
 	public static string SnapshotText()
 	{
-		return $"帧读取单次 {Interlocked.Read(ref _decodeScaledSingleRead)} 次 · 颜色缓冲复用 {Interlocked.Read(ref _pixelScratchReuse)} 次 · 补帧左帧复用 {Interlocked.Read(ref _interpDecodeReuse)} 次 · 补帧整帧拷贝省去 {Interlocked.Read(ref _rifeCopySkipped)} 次 · 超分整块拷贝省去 {Interlocked.Read(ref _upscaleCopySkipped)} 次 · 复用判重免解码 {Interlocked.Read(ref _frameHashNoDecode)} 次";
+		return $"帧读取单次 {Interlocked.Read(ref _decodeScaledSingleRead)} 次 · 颜色缓冲复用 {Interlocked.Read(ref _pixelScratchReuse)} 次 · 补帧左帧复用 {Interlocked.Read(ref _interpDecodeReuse)} 次 · 补帧整帧拷贝省去 {Interlocked.Read(ref _rifeCopySkipped)} 次 · 超分整块拷贝省去 {Interlocked.Read(ref _upscaleCopySkipped)} 次 · 复用判重免解码 {Interlocked.Read(ref _frameHashNoDecode)} 次 · 编码直写 {Interlocked.Read(ref _encoderCopySkipped)} 帧";
 	}
 }

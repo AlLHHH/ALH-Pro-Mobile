@@ -42,6 +42,11 @@ public sealed class VideoJobSpec
 	/// <summary>留空时由队列在缓存目录生成 vidout_ 前缀的临时输出。</summary>
 	public string OutputPath { get; set; } = "";
 
+	public int VideoCodec { get; set; }
+	public int VideoBitrateKbps { get; set; }
+	public int VideoBitrateMode { get; set; }
+	public int VideoKeyFrameSec { get; set; }
+
 	private int _exportQuality = VideoExportQuality.Default;
 	private bool _exportQualitySet;
 	private bool _highQuality;
@@ -184,6 +189,10 @@ public sealed class VideoJobSpec
 		SchemaVersion = CurrentSchemaVersion;
 		InputPath ??= "";
 		OutputPath ??= "";
+		VideoCodec = VideoExportEncoding.ClampCodec(VideoCodec);
+		VideoBitrateKbps = VideoExportEncoding.ClampBitrateKbps(VideoBitrateKbps);
+		VideoBitrateMode = VideoExportEncoding.ClampBitrateMode(VideoBitrateMode);
+		VideoKeyFrameSec = VideoExportEncoding.ClampKeyFrameSec(VideoKeyFrameSec);
 		_exportQuality = ExportQuality;
 		_exportQualitySet = true;
 		_highQuality = VideoExportQuality.IsHigh(_exportQuality);
@@ -264,6 +273,10 @@ public sealed class VideoJobSpec
 	{
 		VideoService.VideoOptions videoOptions = new VideoService.VideoOptions();
 		videoOptions.ExportQuality = ExportQuality;
+		videoOptions.VideoCodec = VideoCodec;
+		videoOptions.VideoBitrateKbps = VideoBitrateKbps;
+		videoOptions.VideoBitrateMode = VideoBitrateMode;
+		videoOptions.VideoKeyFrameSec = VideoKeyFrameSec;
 		videoOptions.VfrMode = VfrMode;
 		if (Kind == VideoJobKind.Interpolate)
 		{
@@ -326,6 +339,12 @@ public sealed class VideoJobSpec
 
 	public string Describe()
 	{
+		string encoding = "";
+		if (VideoCodec != 0) encoding += " · " + VideoExportEncoding.CodecName(VideoCodec);
+		if (VideoBitrateKbps > 0) encoding += " · " + VideoExportEncoding.BitrateName(VideoBitrateKbps);
+		if (VideoBitrateMode != 0) encoding += " · " + VideoExportEncoding.BitrateModeName(VideoBitrateMode);
+		if (VideoExportEncoding.ClampKeyFrameSec(VideoKeyFrameSec) != 2)
+			encoding += " · 关键帧间隔 " + VideoExportEncoding.KeyFrameSecName(VideoKeyFrameSec);
 		if (Kind == VideoJobKind.Interpolate)
 		{
 			string dedup = (Dedup ? ("去除重复帧 " + (DedupLevel switch
@@ -351,11 +370,11 @@ public sealed class VideoJobSpec
 			{
 				engine = "引擎参数未知";
 			}
-			return $"{InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · {engine} · 输出保持源分辨率与源时间轴";
+			return $"{InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · {engine} · 输出保持源分辨率与源时间轴";
 		}
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.VideoModel(modelIndex).Label;
-		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)} · 输出保持源帧率与源时间轴";
+		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 输出保持源帧率与源时间轴";
 	}
 
 	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>

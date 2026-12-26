@@ -15,6 +15,8 @@ internal static class JobMetrics
     private static int batchDone;
     // Publish current and total together, including on 32-bit Android.
     private static long tile;
+    private sealed record PhotoTiming(long Tile, double CompletedMs);
+    private static PhotoTiming? photoTiming;
 
     internal readonly record struct ExportStats(string Output, string Speed, string Tile);
 
@@ -51,9 +53,12 @@ internal static class JobMetrics
         SetTile(0, 0);
     }
 
-    internal static void SetTile(int current, int total)
+    internal static void SetTile(int current, int total, double completedMs = 0)
     {
         long next = current > 0 && total > 0 ? ((long)total << 32) | (uint)Math.Min(current, total) : 0;
+        if (next == 0 || completedMs > 0)
+            Volatile.Write(ref photoTiming, next != 0 && current > 1 && double.IsFinite(completedMs)
+                ? new PhotoTiming(next, completedMs) : null);
         if (Interlocked.Exchange(ref tile, next) != next && next != 0)
             StageChanged?.Invoke();
     }
@@ -117,9 +122,14 @@ internal static class JobMetrics
             long tv = Interlocked.Read(ref tile);
             uint curT = (uint)tv;
             long totT = tv >> 32;
+            // A native call may still finish while paused. The per-tile clock
+            // excludes model startup and idle waits but retains that useful work.
+            if (b.Total == 1 && curT > 1 && Volatile.Read(ref photoTiming) is { } sample && sample.Tile == tv)
+                return FormatEta((totT - curT + 1) * sample.CompletedMs / (curT - 1));
             double frac = done;
             if (curT > 0 && totT > 1)
-                frac += Math.Min(0.95, (double)curT / totT);
+                // SetTile records the tile about to start. It can take seconds on a large photo.
+                frac += (curT - 1.0) / totT;
             if ((done >= 1 || (b.Total == 1 && curT >= 2 && totT > 1)) && frac > 0 && frac < b.Total)
                 return FormatEta((b.Total - frac) * elapsed / frac);
         }
@@ -128,17 +138,25 @@ internal static class JobMetrics
 
     private static Call? active;
     private static long decoded, inferred, encoded, audio, saved, frame, block;
-    private static long cpuCalls, gpuCalls, failedCalls, inferMs, maxInferMs;
+    private static long cpuCalls, gpuCalls, npuCalls, failedCalls, inferMs, maxInferMs;
     private static string stage = "";
     private static string job = "";
     private static string hint = "";
     private static string device = "";
     internal static string CurrentHint => Volatile.Read(ref hint);
     internal static void SetHint(string value) => Volatile.Write(ref hint, value ?? "");
+
+    internal static string? SlowPhotoAdvice(bool plus, int tiles, int calls, double inferenceMs)
+    {
+        if (!plus || tiles < 4 || calls < 3 || calls >= tiles || !double.IsFinite(inferenceMs)) return null;
+        double perTile = inferenceMs / calls;
+        if (perTile * tiles < 60_000) return null;
+        return $"超高清共 {tiles} 块，平均推理 {perTile:0} 毫秒/块。如需加快处理，可停止后切换到「通用」。";
+    }
     internal static string CurrentDevice => Volatile.Read(ref device);
     internal static void SetDevice(string value)
     {
-        string normalized = value is "GPU" or "CPU" ? value : "";
+        string normalized = value is "NPU" or "GPU" or "CPU" ? value : "";
         if (Interlocked.Exchange(ref device, normalized) != normalized)
             StageChanged?.Invoke();
     }
@@ -160,7 +178,7 @@ internal static class JobMetrics
         EndVideo();
         EndBatch();
         decoded = inferred = encoded = audio = saved = frame = block = 0;
-        cpuCalls = gpuCalls = failedCalls = inferMs = maxInferMs = 0;
+        cpuCalls = gpuCalls = npuCalls = failedCalls = inferMs = maxInferMs = 0;
         job = title;
         stage = "准备中";
         hint = "";
@@ -193,7 +211,9 @@ internal static class JobMetrics
 
     internal static T Infer<T>(string backend, int width, int height, Func<T> run)
     {
-        SetDevice(backend.Contains("Vulkan", StringComparison.Ordinal) ? "GPU" : "CPU");
+        bool isNpu = backend.Contains("NPU", StringComparison.Ordinal);
+        bool isGpu = !isNpu && backend.Contains("Vulkan", StringComparison.Ordinal);
+        SetDevice(isNpu ? "NPU" : isGpu ? "GPU" : "CPU");
         var call = new Call($"{backend} {width}×{height} 帧/图{Interlocked.Read(ref frame)} 块/调用{Interlocked.Increment(ref block)}", Environment.TickCount64);
         Volatile.Write(ref active, call);
         try
@@ -210,7 +230,8 @@ internal static class JobMetrics
         finally
         {
             long ms = Math.Max(0, Environment.TickCount64 - call.Start);
-            if (backend.Contains("Vulkan", StringComparison.Ordinal)) Interlocked.Increment(ref gpuCalls);
+            if (isNpu) Interlocked.Increment(ref npuCalls);
+            else if (isGpu) Interlocked.Increment(ref gpuCalls);
             else Interlocked.Increment(ref cpuCalls);
             Interlocked.Add(ref inferMs, ms);
             long old;
@@ -219,18 +240,27 @@ internal static class JobMetrics
             Interlocked.CompareExchange(ref active, null, call);
         }
     }
-    internal static string ProgressText(string message, bool stopping)
+    internal static string ProgressText(string message, bool stopping, bool paused = false)
     {
         var call = Volatile.Read(ref active);
         long age = call == null ? 0 : (Environment.TickCount64 - call.Start) / 1000;
-        return DescribeWait(message, stopping, call?.Name.StartsWith("超分 Vulkan", StringComparison.Ordinal) == true, age);
+        string? processor = call?.Name switch
+        {
+            string n when n.StartsWith("超分 NPU", StringComparison.Ordinal) => "NPU",
+            string n when n.StartsWith("超分 Vulkan", StringComparison.Ordinal) => "GPU",
+            string n when n.StartsWith("超分 CPU", StringComparison.Ordinal) => "CPU",
+            _ => null
+        };
+        return DescribeWait(message, stopping, processor, age, paused);
     }
 
-    internal static string DescribeWait(string message, bool stopping, bool gpu, long seconds)
+    internal static string DescribeWait(string message, bool stopping, string? device, long seconds, bool paused = false)
     {
-        if (!gpu || seconds < 4) return stopping ? "正在停止…" : message;
-        return stopping ? $"已请求停止，等待当前 GPU 分块返回（{seconds} 秒）"
-                        : $"超分正在等待 GPU 处理当前分块（{seconds} 秒）";
+        if (paused && !stopping)
+            return device == null ? "已暂停，点「继续」恢复处理" : $"已请求暂停，等待当前 {device} 分块完成（{seconds} 秒）";
+        if (device == null || seconds < 4) return stopping ? "正在停止…" : message;
+        return stopping ? $"已请求停止，等待当前 {device} 分块返回（{seconds} 秒）"
+                        : $"{message} · {device} 已计算 {seconds} 秒";
     }
 
     internal static string Snapshot(bool detail)

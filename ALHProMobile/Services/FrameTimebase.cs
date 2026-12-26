@@ -91,22 +91,15 @@ internal static class FrameTimebase
 	public static List<long> PlanTailHoldPtsUs(long lastPtsUs, long totalUs, long prevDeltaUs, double fpsTimeline, double fpsKey)
 	{
 		List<long> result = new List<long>();
-		if (totalUs <= lastPtsUs)
+		if (lastPtsUs < 0 || totalUs <= lastPtsUs)
 		{
 			return result;
 		}
 		long holdUs = totalUs - lastPtsUs;
 		double fps = NormalizeFps(fpsTimeline, fpsKey);
 		double nominalStepUs = 1000000.0 / fps;
-		int intervals = (int)Math.Round((double)holdUs / nominalStepUs, MidpointRounding.AwayFromZero);
-		if (intervals < 1)
-		{
-			intervals = 1;
-		}
-		if (intervals > MaxTailIntervals)
-		{
-			intervals = MaxTailIntervals;
-		}
+		int intervals = (int)Math.Clamp(Math.Round(holdUs / nominalStepUs,
+			MidpointRounding.AwayFromZero), 1, MaxTailIntervals);
 		// k==1 只有在上一段间隔也约等于末帧保持时长时才能不补帧：muxer 会把上一段间隔当作末样本时长。
 		// 去重跳帧后上一段可能是很长的停格跨度（例如 [0, 0.9667s] 再保持 1/30s），或 VFR 间隔不等，必须补 1 帧把 H 对分。
 		if (intervals == 1 && (prevDeltaUs <= 0 || Math.Abs(prevDeltaUs - holdUs) > AlignToleranceUs))
@@ -130,7 +123,7 @@ internal static class FrameTimebase
 			{
 				// 末样本 duration 会沿用“最后两帧的间隔”；令 2*q - prevQ = totalUs，容器结束时间精确等于 totalUs（奇数微秒差 1µs）。
 				long prevQ = (result.Count > 0) ? result[result.Count - 1] : lastPtsUs;
-				q = (totalUs + prevQ) / 2;
+				q = prevQ + (totalUs - prevQ) / 2;
 			}
 			if (q < minPts)
 			{
@@ -268,7 +261,7 @@ internal sealed class FrameTimebaseState
 	public void BeginAfterFirstAlreadyQueued(IReadOnlyList<double>? durations)
 	{
 		_timeSec = FrameTimebase.EffectiveDuration(durations, 0, _fallbackStepSec);
-		_nextPtsUs = FrameTimebase.ToUs(_timeSec);
+		AdvancePts();
 	}
 
 	/// <summary>当前要送入的 PTS。</summary>
@@ -282,14 +275,23 @@ internal sealed class FrameTimebaseState
 	{
 		RecordQueued(_nextPtsUs);
 		_timeSec += FrameTimebase.EffectiveDuration(durations, index, _fallbackStepSec);
-		_nextPtsUs = FrameTimebase.ToUs(_timeSec);
+		AdvancePts();
 	}
 
 	/// <summary>解码失败等导致本帧没送进编码器：只推进时间轴，保持总时长。</summary>
 	public void Skip(IReadOnlyList<double>? durations, int index)
 	{
 		_timeSec += FrameTimebase.EffectiveDuration(durations, index, _fallbackStepSec);
-		_nextPtsUs = FrameTimebase.ToUs(_timeSec);
+		AdvancePts();
+	}
+
+	private void AdvancePts()
+	{
+		long rounded = FrameTimebase.ToUs(_timeSec);
+		if (!double.IsFinite(_timeSec) || rounded == long.MaxValue)
+			throw new InvalidOperationException("视频时间轴超出可表示范围");
+		// Sub-microsecond VFR intervals must not produce duplicate PTS.
+		_nextPtsUs = Math.Max(rounded, checked(_nextPtsUs + 1));
 	}
 
 	public List<long> PlanTailHold()

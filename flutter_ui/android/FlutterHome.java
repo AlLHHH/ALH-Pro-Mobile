@@ -47,6 +47,7 @@ public final class FlutterHome extends FlutterActivity {
     private static final ExecutorService lifecycle = Executors.newSingleThreadExecutor();
     private MethodChannel.Result pending, savePending, notifyPending;
     private MethodChannel bridge;
+    private KyantDock kyantDock;
     private boolean images, logSharing;
     private boolean refreshActive, powerSaveReceiverRegistered, displayListenerRegistered;
     private BroadcastReceiver powerSaveReceiver;
@@ -266,6 +267,7 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     @Override public void configureFlutterEngine(FlutterEngine engine) {
+        if (Build.VERSION.SDK_INT >= 33) kyantDock = new KyantDock(engine);
         bridge = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), CHANNEL);
         bridge.setMethodCallHandler(new MethodChannel.MethodCallHandler(){ public void onMethodCall(io.flutter.plugin.common.MethodCall call, MethodChannel.Result reply) {
             try {
@@ -943,6 +945,8 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     @Override public void cleanUpFlutterEngine(FlutterEngine engine) {
+        if (kyantDock != null) kyantDock.dispose();
+        kyantDock = null;
         if(bridge!=null) bridge.setMethodCallHandler(null);
         bridge=null;
         pending=null;

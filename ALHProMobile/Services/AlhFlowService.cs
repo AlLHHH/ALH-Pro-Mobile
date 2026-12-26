@@ -18,15 +18,14 @@ public static class AlhFlowService
 
 	// 左右两帧的 YUV420 输入缓冲。每对帧约 2×3MB(1080p),以前每对都新分配;
 	// 原生调用是同步的,返回后缓冲不再被内核持有,可以安全复用。超过 8MB 的不缓存,防 4K 常驻。
-	[ThreadStatic]
 	private static byte[]? _yuvA;
 
-	[ThreadStatic]
 	private static byte[]? _yuvB;
 
 	private const int YuvScratchMax = 8388608;
 
-	private static int _busy;
+	private static readonly object Lifecycle = new();
+	private static bool _busy, _endPending;
 
 	/// <summary>本趟作业实际生效的档位(0=Lite 1=标准 2=Pro)。Pro 单对失败自动降挡后会变小。</summary>
 	private static int _activeTier = 1;
@@ -204,6 +203,13 @@ public static class AlhFlowService
 	/// </summary>
 	public static void BeginRun(int tier)
 	{
+		Enter();
+		try { BeginRunCore(tier); }
+		finally { Leave(); }
+	}
+
+	private static void BeginRunCore(int tier)
+	{
 		int num = ClampTier(tier);
 		_activeTier = num;
 		_tierDowngrades = 0;
@@ -241,12 +247,10 @@ public static class AlhFlowService
 	/// </summary>
 	public static int MaxPairFrames(int width, int height)
 	{
-		long frameBytes = (long)width * (long)height * 3L / 2L;
-		if (frameBytes <= 0L)
-		{
-			return 1;
-		}
-		return (int)Math.Clamp((long)OutCapBytes / frameBytes, 1L, 4096L);
+		if (width <= 0 || height <= 0 || width > 16384 || height > 16384 || ((width | height) & 1) != 0) return 0;
+		long pixels = (long)width * height;
+		if (pixels > OutCapBytes * 2L / 3) return 0;
+		return (int)Math.Min(OutCapBytes / (pixels * 3 / 2), 4096L);
 	}
 
 	/// <summary>这一对该不该交给 ALH:中间帧数(倍率-1)不能超过本分辨率的缓冲容量。nk&lt;=1 表示不插帧。</summary>
@@ -262,17 +266,18 @@ public static class AlhFlowService
 	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0, float[]? phases = null)
 	{
 		NativeProbe.RequireAlh();
-		List<string> list = new List<string>(Math.Max(0, nk - 1));
 		if (nk <= 1)
 		{
-			return list;
+			return new List<string>();
 		}
 		int width = left?.Width ?? rawW;
 		int height = left?.Height ?? rawH;
-		if (width <= 0 || height <= 0)
+		if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
 		{
 			throw new InvalidOperationException($"光流补帧:源帧尺寸非法({width}×{height})");
 		}
+		if ((rawA == null) != (rawB == null) || (rawA == null && (left == null || right == null)))
+			throw new InvalidOperationException("光流补帧需要一对完整的位图或 YUV 平面");
 		if (rawA == null && (right.Width != width || right.Height != height))
 		{
 			throw new InvalidOperationException($"光流补帧:两端尺寸不一致({width}×{height} 与 {right.Width}×{right.Height})");
@@ -287,27 +292,31 @@ public static class AlhFlowService
 		int num2 = nk - 1;
 		if (phases != null && phases.Length < num2)
 			throw new ArgumentException("补帧相位数量不足", nameof(phases));
-		int num3 = Math.Min(num2, Math.Max(1, OutCapBytes / num));
+		int num3 = Math.Min(num2, MaxPairFrames(width, height));
 		if (num2 > num3)
 		{
 			// 输出缓冲按 64 MiB 额度算,本分辨率下最多 num3 帧。原生 v1 遇到 nframes-1 > out_cap 只会
 			// 按 out_cap 截断(静默少出帧);这里提前明确拒绝,让上层改用 RIFE / 源帧补齐,绝不少帧也不越界。
 			throw new InvalidOperationException($"光流补帧:这一对需要 {num2} 张中间帧,{width}×{height} 下 64 MiB 输出缓冲最多 {num3} 张(每帧 {num} 字节);已明确拒绝,请改用 RIFE 或降低补帧倍率");
 		}
-		if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0)
+		if (phases != null)
 		{
-			throw new InvalidOperationException("光流补帧被重入:同一时刻只允许一条补帧流水线");
+			for (int i = 0; i < num2; i++)
+				if (!(phases[i] >= 0f && phases[i] <= 1f))
+					throw new ArgumentException("补帧相位超出有效范围", nameof(phases));
 		}
-		byte[] array, f, f2;
-		int num4;
+		Enter();
 		try
 		{
-			f = rawA ?? MediaFrameIO.SkiaToPlanar420(left, _yuvA);
+			List<string> list = new(num2);
+			byte[] f = rawA ?? MediaFrameIO.SkiaToPlanar420(left, _yuvA);
 			if (rawA == null) _yuvA = ((f.Length <= YuvScratchMax) ? f : null);
-			f2 = rawB ?? MediaFrameIO.SkiaToPlanar420(right, _yuvB);
+			byte[] f2 = rawB ?? MediaFrameIO.SkiaToPlanar420(right, _yuvB);
 			if (rawB == null) _yuvB = ((f2.Length <= YuvScratchMax) ? f2 : null);
-			byte[] outBuf = _outBuf;
-			array = ((outBuf != null && outBuf.Length >= num * num3) ? outBuf : (_outBuf = new byte[num * num3]));
+			int required = checked(num * num3);
+			if (MemoryGuard.TrimRequested && _outBuf != null && _outBuf.Length > 2L * required)
+				_outBuf = null;
+			byte[] array = _outBuf != null && _outBuf.Length >= required ? _outBuf : (_outBuf = new byte[required]);
 			// ⚠ 原生 v1 契约(以 ALHProMobile/Native/alhift/alh_api.h 为准):
 			//   alh_interp_pair(..., int nframes, uint8_t* out, int out_cap) 里的 out_cap 是
 			//   **输出缓冲能容纳的帧数**,不是字节数(旧内核 if (g_outCount >= g_outCap) return 按帧截断);
@@ -315,70 +324,68 @@ public static class AlhFlowService
 			//   再换算成 fsz*n 字节交给 v2 内核,所以这里必须传帧数 num3(≤ num2,由 64 MiB 缓冲额度算出),
 			//   原生写出的字节数恰好 ≤ num*num3 == 本地缓冲长度,缓冲区上限保护始终有效。
 			//   (传字节数的旧写法会被新库当成"巨大帧数",反而绕过原生截断保护 —— 千万别改回去。)
-			num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3, phases));
-		}
-		finally
-		{
-			Volatile.Write(ref _busy, 0);
-		}
-		if (num4 < 0)
-		{
-			// 错误码口径见 native/alh_api.h: -1 参数 / -2 ABI / -3 OOM / -4 容量 / -5 内部 / -6 尺寸。
-			string value = num4 switch
+			int num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3, phases));
+			if (num4 < 0)
 			{
-				-1 => "参数非法(空指针或倍率<2)",
-				-2 => "原生库 ABI 不匹配(头文件与 .so 版本不一致)",
-				-3 => "原生层内存不足",
-				-4 => $"输出缓冲不足(这一对要 {num2} 张,64 MiB 缓冲只够 {num3} 张)",
-				-5 => "内核内部失败",
-				-6 => "尺寸不合法",
-				_ => $"内核返回未知错误码 {num4}",
-			};
-			throw new InvalidOperationException($"光流补帧失败:{value},源 {width}×{height},倍率 {nk},档位 {TierName(_activeTier)}");
-		}
-		if (num4 > num3)
-		{
-			// 防御:原生若声称写了超过缓冲容量的帧数,按容量截断,后面按源帧补齐(绝不读越界)。
-			AppDebug.Log($"⚠ ALH Frame 声称输出 {num4} 帧,超过本分辨率缓冲容量 {num3} 帧,按容量截断");
-			num4 = num3;
-		}
-		if (num4 < num2)
-		{
-			AppDebug.Log($"光流补帧只出了 {num4}/{num2} 帧({width}×{height},档位 {TierName(_activeTier)}),余下按源帧补齐");
-		}
-		int lumaSize = width * height;
-		for (int i = 0; i < num4; i++)
-		{
-			float phase = phases == null ? (float)(i + 1) / nk : phases[i];
-			if (!InterpolationPolicy.ValidLuma(array.AsSpan(i * num, lumaSize),
-				f.AsSpan(0, lumaSize), f2.AsSpan(0, lumaSize), phase))
-			{
-				AppDebug.Log($"⚠ ALH Frame 第 {i + 1}/{num4} 张亮度异常，按原时间戳补齐");
-			}
-			else if (onPlanar?.Invoke(i + 1, array, i * num) == true)
-			{
-				onFrame?.Invoke(i + 1);
-			}
-			else if (onBitmap != null)
-			{
-				SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
-				MediaFrameIO.PlanarToBgra(array, i * num, sKBitmap, width, height);
-				onBitmap(i + 1, sKBitmap);
-				onFrame?.Invoke(i + 1);
-			}
-			else
-			{
-				string text2 = pathFor(i + 1);
-				using (SKBitmap bmp = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque)))
+				// 错误码口径见 native/alh_api.h: -1 参数 / -2 ABI / -3 OOM / -4 容量 / -5 内部 / -6 尺寸。
+				string value = num4 switch
 				{
-					MediaFrameIO.PlanarToBgra(array, i * num, bmp, width, height);
-					MediaFrameIO.SaveFrame(bmp, text2);
-				}
-				list.Add(text2);
-				onFrame?.Invoke(i + 1);
+					-1 => "参数非法(空指针或倍率<2)",
+					-2 => "原生库 ABI 不匹配(头文件与 .so 版本不一致)",
+					-3 => "原生层内存不足",
+					-4 => $"输出缓冲不足(这一对要 {num2} 张,64 MiB 缓冲只够 {num3} 张)",
+					-5 => "内核内部失败",
+					-6 => "尺寸不合法",
+					_ => $"内核返回未知错误码 {num4}",
+				};
+				throw new InvalidOperationException($"光流补帧失败:{value},源 {width}×{height},倍率 {nk},档位 {TierName(_activeTier)}");
 			}
+			if (num4 > num3)
+			{
+				// 防御:原生若声称写了超过缓冲容量的帧数,按容量截断,后面按源帧补齐(绝不读越界)。
+				AppDebug.Log($"⚠ ALH Frame 声称输出 {num4} 帧,超过本分辨率缓冲容量 {num3} 帧,按容量截断");
+				num4 = num3;
+			}
+			if (num4 < num2)
+			{
+				AppDebug.Log($"光流补帧只出了 {num4}/{num2} 帧({width}×{height},档位 {TierName(_activeTier)}),余下按源帧补齐");
+			}
+			int lumaSize = width * height;
+			for (int i = 0; i < num4; i++)
+			{
+				float phase = phases == null ? (float)(i + 1) / nk : phases[i];
+				if (!InterpolationPolicy.ValidLuma(array.AsSpan(i * num, lumaSize),
+					f.AsSpan(0, lumaSize), f2.AsSpan(0, lumaSize), phase))
+				{
+					AppDebug.Log($"⚠ ALH Frame 第 {i + 1}/{num4} 张亮度异常，按原时间戳补齐");
+				}
+				else if (onPlanar?.Invoke(i + 1, array, i * num) == true)
+				{
+					onFrame?.Invoke(i + 1);
+				}
+				else if (onBitmap != null)
+				{
+					SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
+					try { MediaFrameIO.PlanarToBgra(array, i * num, sKBitmap, width, height); }
+					catch { sKBitmap.Dispose(); throw; }
+					onBitmap(i + 1, sKBitmap);
+					onFrame?.Invoke(i + 1);
+				}
+				else
+				{
+					string text2 = pathFor(i + 1);
+					using (SKBitmap bmp = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque)))
+					{
+						MediaFrameIO.PlanarToBgra(array, i * num, bmp, width, height);
+						MediaFrameIO.SaveFrame(bmp, text2);
+					}
+					list.Add(text2);
+					onFrame?.Invoke(i + 1);
+				}
+			}
+			return list;
 		}
-		return list;
+		finally { Leave(); }
 	}
 
 	/// <summary>
@@ -547,6 +554,7 @@ public static class AlhFlowService
 					int rc = AlhReconfigureNative(_v2Ctx, ref cfg);
 					if (rc < 0)
 					{
+						ReleaseContext();
 						cfgRc = rc;
 						return true;
 					}
@@ -641,15 +649,40 @@ public static class AlhFlowService
 		}
 	}
 
+	private static void Enter()
+	{
+		lock (Lifecycle)
+		{
+			if (_busy) throw new InvalidOperationException("光流补帧被重入:同一时刻只允许一条补帧流水线");
+			_busy = true;
+		}
+	}
+
+	// Callbacks consume the shared frame and luma planes synchronously. Keep
+	// ownership through the final callback, without holding a monitor across it.
+	private static void Leave()
+	{
+		lock (Lifecycle)
+		{
+			_busy = false;
+			if (_endPending) ReleaseRun();
+		}
+	}
+
 	public static void EndRun()
 	{
-		if (Interlocked.CompareExchange(ref _busy, 1, 0) != 0) return;
-		try
+		lock (Lifecycle)
 		{
-			ReleaseContext();
-			_outBuf = _yuvA = _yuvB = null;
+			if (_busy) _endPending = true;
+			else ReleaseRun();
 		}
-		finally { Volatile.Write(ref _busy, 0); }
+	}
+
+	private static void ReleaseRun()
+	{
+		_endPending = false;
+		ReleaseContext();
+		_outBuf = _yuvA = _yuvB = null;
 	}
 
 	private static void ReleaseContext()

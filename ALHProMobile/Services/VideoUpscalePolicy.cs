@@ -244,25 +244,88 @@ internal static class VideoExportQuality
 	}
 }
 
+// Persisted integer values are shared by Flutter, the queue and MediaCodec.
+// Unknown choices from newer archives fall back to automatic selection.
+internal static class VideoExportEncoding
+{
+	internal const string Avc = "video/avc", Hevc = "video/hevc", Av1 = "video/av01";
+	internal static int ClampCodec(int codec) => codec is >= 1 and <= 3 ? codec : 0;
+	internal static int ClampBitrateMode(int mode) => mode is >= 1 and <= 3 ? mode : 0;
+	internal static int ClampBitrateKbps(int kbps) => kbps <= 0 ? 0 : Math.Clamp(kbps, 500, 250_000);
+	internal static int ClampKeyFrameSec(int seconds) => seconds <= 0 ? 2 : Math.Min(seconds, 10);
+
+	internal static string CodecMime(int codec) => codec switch
+	{
+		1 => Avc, 2 => Hevc, 3 => Av1, _ => ""
+	};
+	internal static string MimeDisplayName(string mime) => mime switch
+	{
+		Avc => "H.264", Hevc => "H.265", Av1 => "AV1", "" => "自动", _ => mime
+	};
+	internal static string CodecName(int codec) => MimeDisplayName(CodecMime(codec));
+	internal static string BitrateName(int kbps) => kbps <= 0 ? "自动" : $"{ClampBitrateKbps(kbps) / 1000d:0.###} Mbps";
+	internal static string KeyFrameSecName(int seconds) => $"{ClampKeyFrameSec(seconds)} 秒";
+	internal static string BitrateModeName(int mode) => mode switch
+	{
+		1 => "动态 VBR", 2 => "恒定 CBR", 3 => "画质优先 CQ", _ => "自动"
+	};
+
+	// Stable sort preserves hardware before system software within each MIME.
+	internal static int CodecRank(int codec, string mime) => codec switch
+	{
+		1 => mime == Avc ? 0 : 1,
+		2 => mime == Hevc ? 0 : 1,
+		3 => mime switch { Av1 => 0, Hevc => 1, _ => 2 },
+		_ => 0
+	};
+
+	internal static int MapCqQuality(int quality, int lower, int upper)
+	{
+		if (upper <= lower) return lower;
+		return (int)(lower + ((long)upper - lower) * VideoExportQuality.Clamp(quality) / 3);
+	}
+
+	internal static int EffectiveBitrate(long px, int fps, int quality, int bitrateFloor, string mime, int bitrateKbps)
+	{
+		int explicitKbps = ClampBitrateKbps(bitrateKbps);
+		if (explicitKbps > 0) return explicitKbps * 1000;
+		int q = VideoExportQuality.Clamp(quality);
+		int target = VideoExportQuality.TargetBitrate(px, fps, q);
+		double factor = mime switch
+		{
+			Hevc => q == VideoExportQuality.Ultra ? .92 : .82,
+			Av1 => q == VideoExportQuality.Ultra ? .85 : .72,
+			_ => 1.0
+		};
+		int minimum = VideoExportQuality.TargetBitrate(0, 1, q);
+		return Math.Max(bitrateFloor, Math.Max(minimum, (int)Math.Round(target * factor)));
+	}
+}
+
 // One buffer per sequential renderer. A tile is fully composited before the
 // next inference, so edge tiles may borrow a prefix without retaining a map
 // of separate 4x output arrays. Never share this buffer with the encoder.
-internal sealed class VideoTileBuffer
+internal sealed partial class VideoTileBuffer
 {
 	private float[] storage = Array.Empty<float>();
 	private float[] storageAlt = Array.Empty<float>();
 	private int activeSlot;
 	private float[] input = Array.Empty<float>();
+	private float[] inputAlt = Array.Empty<float>();
+	private float[] padded = Array.Empty<float>();
 	private byte[] top = Array.Empty<byte>(), left = Array.Empty<byte>();
 	internal int CpuThreads { get; set; }
 	private double inferenceMs;
 	private int calls;
+	internal double InferenceMs => inferenceMs;
+	internal int InferenceCalls => calls;
+	internal InferenceTrial? Trial { get; set; }
 	internal void StartFrame() { inferenceMs = 0; calls = 0; }
 	internal void RecordTile(double elapsedMs) { inferenceMs += elapsedMs; calls++; }
 	internal void SwapOutputSlot() => activeSlot ^= 1;
-	internal void TrimAlt() { storageAlt = Array.Empty<float>(); activeSlot = 0; }
+	internal void TrimAlt() { storageAlt = Array.Empty<float>(); inputAlt = Array.Empty<float>(); activeSlot = 0; }
 	internal string FrameStats() =>
-		$"，分块推理 {calls} 次，含数据传输 {inferenceMs:0} ms，托管工作区 {((long)input.Length * 4 + (long)storage.Length * 4 + (long)storageAlt.Length * 4 + top.Length + left.Length) / 1048576.0:0.#} MiB";
+		$"，分块推理 {calls} 次，含数据传输 {inferenceMs:0} ms，托管工作区 {((long)(input.Length + inputAlt.Length + padded.Length + storage.Length + storageAlt.Length) * 4 + top.Length + left.Length) / 1048576.0:0.#} MiB";
 	internal byte[] Feather(bool horizontal, int length)
 	{
 		ref byte[] strip = ref (horizontal ? ref top : ref left);
@@ -275,7 +338,7 @@ internal sealed class VideoTileBuffer
 	internal bool PoolActive { get; set; }
 	internal void Trim()
 	{
-		input = storage = storageAlt = Array.Empty<float>();
+		input = inputAlt = padded = storage = storageAlt = Array.Empty<float>();
 		activeSlot = 0;
 		top = left = Array.Empty<byte>();
 		Reuse.Clear();
@@ -283,8 +346,15 @@ internal sealed class VideoTileBuffer
 	internal float[] AcquireInput(int length)
 	{
 		if (length <= 0) throw new ArgumentOutOfRangeException(nameof(length));
-		if (input.Length < length) input = new float[length];
-		return input;
+		ref float[] target = ref (activeSlot == 0 ? ref input : ref inputAlt);
+		if (target.Length < length) target = new float[length];
+		return target;
+	}
+	internal float[] AcquirePadded(int length)
+	{
+		if (length <= 0) throw new ArgumentOutOfRangeException(nameof(length));
+		if (padded.Length < length) padded = new float[length];
+		return padded;
 	}
 	// Only exact flat RGB planes qualify. A single differing pixel, even on
 	// a padded edge, must run the model. Never inspect the unused array tail.

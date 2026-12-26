@@ -1,8 +1,36 @@
 namespace ALHProMobile.Services;
 
+internal static class VideoColorPolicy
+{
+    // Android ColorUtils can report extended standards when a container
+    // specifies the matrix but not the primaries (or vice versa). In particular
+    // 71 = ExtendedStart + MatrixBT709 * 7 + PrimariesUnspecified.
+    // Do not invent a different matrix for such sources based on their size.
+    internal static int Standard(int source, int decoder, int longSide)
+    {
+        static int Known(int value) => value switch
+        {
+            1 or 2 or 4 or 6 => value,
+            65 or 71 => 1,
+            _ => 0
+        };
+        int standard = Known(source);
+        if (standard == 0) standard = Known(decoder);
+        return standard == 0 ? (longSide >= 720 ? 1 : 2) : standard;
+    }
+}
+
 internal static class PlaneLayout
 {
     internal const int I420 = 19, Nv12 = 21, Flexible = 0x7f420888;
+
+    internal static bool DirectEncode(int format, bool imageInput, bool keep, int w, int h, int stride) =>
+        !imageInput && !keep && format is I420 or Nv12 && w > 0 && h > 0 &&
+        ((w | h) & 1) == 0 && (long)w * h <= int.MaxValue / 4 && stride == 4L * w;
+
+    // Packed BGRA readers see the opposite channels for RGBA. Remap the
+    // matrix once per frame instead of swapping two bytes in every pixel.
+    internal static (int r, int b) Channels(int r, int b, bool rgba) => rgba ? (b, r) : (r, b);
 
     // Flexible is an Image contract. Its backing bytes may be planar or
     // interleaved and must never be filled by assuming a fixed layout.
@@ -16,6 +44,19 @@ internal static class PlaneLayout
         Flexible => "YUV420 Flexible",
         _ => $"格式 {id}"
     };
+
+    // Image.CropRect uses exclusive edges in luma coordinates. The last row
+    // of a plane can end immediately after the last visible sample.
+    internal static int CropOffset(int left, int top, int w, int h,
+        int rowStride, int pixelStride, int remaining)
+    {
+        long right = (long)left + w - 1, bottom = (long)top + h - 1;
+        if (left < 0 || top < 0 || w <= 0 || h <= 0 || right >= int.MaxValue ||
+            bottom >= int.MaxValue || pixelStride <= 0 || right * pixelStride >= rowStride ||
+            bottom * rowStride + right * pixelStride >= remaining)
+            throw new InvalidOperationException("YUV 裁剪范围超出平面或步幅无效");
+        return top * rowStride + left * pixelStride;
+    }
 
     internal static void WritePlane(ReadOnlySpan<byte> packed, int w, int h,
         Span<byte> destination, int rowStride, int pixelStride)

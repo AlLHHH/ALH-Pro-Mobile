@@ -261,10 +261,15 @@ public static class AppDebug
 				FirstLogTime = DateTime.Now;
 			}
 			string line = $"[{DateTime.Now:HH:mm:ss.fff}] {Decorate(msg, target)}";
-			// 同一行同时进 logcat(tag ALHPro):发布包不是 debuggable,run-as 读不到 App 私有目录,
-			//   真机取证只能靠这个。`adb logcat -d -s ALHPro` 一条命令就能看全。
-			try { Android.Util.Log.Debug("ALHPro", line); } catch { }
 			bool visible = target == LogTarget.Ui || IsWarnOrError(line);
+			// 同一行同时进 logcat(tag ALHPro):部分 Release ROM(如 vivo)会丢弃 Log.Debug，
+			//   重要/警告/错误行用 Log.Info 保证真机 logcat 可见，明细行维持 Log.Debug。
+			try
+			{
+				if (visible) Android.Util.Log.Info("ALHPro", line);
+				else Android.Util.Log.Debug("ALHPro", line);
+			}
+			catch { }
 			if (visible || msg.StartsWith("===== ", StringComparison.Ordinal))
 			{
 				string compact = ShortForUi(line);

@@ -185,6 +185,18 @@ void main() {
       expect(t.widget<Dock>(find.byType(Dock)).selected, 1);
       expect(find.byKey(const PageStorageKey('page-1')), findsOneWidget);
       await t.pumpAndSettle();
+      // 编码选项展开后，日志卡片可能还未进入列表的构建范围。
+      await t.scrollUntilVisible(
+        find.byKey(const ValueKey('run-log-1')),
+        220,
+        scrollable: find
+            .descendant(
+              of: find.byKey(const PageStorageKey('page-1')),
+              matching: find.byType(Scrollable),
+            )
+            .first,
+      );
+      await t.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('run-log-1'), skipOffstage: false),
         findsOneWidget,
@@ -292,7 +304,7 @@ void main() {
       }
       await g.up();
       double last = t.widget<DockLens>(find.byType(DockLens)).depth;
-      for (int i = 0; i < 22; i++) {
+      for (int i = 0; i < 28; i++) {
         await t.pump(const Duration(milliseconds: 16));
         final value = t.widget<DockLens>(find.byType(DockLens)).depth;
         expect(value, lessThanOrEqualTo(last));

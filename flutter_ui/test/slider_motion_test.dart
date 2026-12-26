@@ -30,6 +30,64 @@ void main() {
   RoundSliderThumbShape thumb(WidgetTester t) =>
       SliderTheme.of(t.element(slider)).thumbShape! as RoundSliderThumbShape;
 
+  testWidgets('非有限滑块值回到下限，无效范围停用且不写回', (t) async {
+    final changes = <double>[];
+    Widget control(double max, int steps) => fixture(
+      Adjustment(
+        label: '阈值',
+        v: double.nan,
+        min: 2,
+        max: max,
+        steps: steps,
+        places: 1,
+        onChanged: changes.add,
+      ),
+    );
+    await t.pumpWidget(control(10, 8));
+    expect(t.widget<Slider>(slider).value, 2);
+    expect(find.text('2.0'), findsOneWidget);
+    for (final config in [
+      control(2, 8),
+      control(1, 8),
+      control(10, 0),
+      control(double.infinity, 8),
+    ]) {
+      await t.pumpWidget(config);
+      expect(t.widget<Slider>(slider).onChanged, isNull);
+      expect(t.widget<Slider>(slider).value, 2);
+    }
+    expect(changes, isEmpty);
+    await t.pumpWidget(control(10, 8));
+    await t.tap(slider);
+    await t.pumpAndSettle();
+    expect(changes, [6]);
+  });
+
+  testWidgets('刷新选项期间隐藏越界指示器并拒绝旧弹窗下标', (t) async {
+    final changes = <int>[];
+    Widget choice(List<String> items, int index, {bool sheet = false}) =>
+        fixture(
+          Choice(
+            label: '参数',
+            items: items,
+            index: index,
+            sheet: sheet,
+            onChanged: changes.add,
+          ),
+        );
+    await t.pumpWidget(choice(const ['甲', '乙'], 2));
+    final clip = t.widget<ClipRRect>(find.byKey(const ValueKey('segment-ink')));
+    expect(clip.clipper!.getClip(const Size(300, 40)), RRect.zero);
+    await t.pumpWidget(choice(const ['甲', '乙'], 2, sheet: true));
+    await t.tap(find.text('参数'));
+    await t.pumpAndSettle();
+    await t.pumpWidget(choice(const ['甲'], 0, sheet: true));
+    await t.tap(find.text('乙'));
+    await t.pumpAndSettle();
+    expect(changes, isEmpty);
+    expect(find.byType(BottomSheet), findsNothing);
+  });
+
   testWidgets('spring only changes the painted thumb and never the value', (
     t,
   ) async {

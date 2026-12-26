@@ -1,4 +1,4 @@
-param([ValidateSet('arm64','x64','arm','universal')][string]$Arch='universal',[switch]$SkipPub,[switch]$PrepareOnly)
+param([ValidateSet('arm64','x64','arm','universal')][string]$Arch='universal',[switch]$SkipPub,[switch]$PrepareOnly,[switch]$NoQnnRuntime)
 $ErrorActionPreference='Stop'
 if (!$env:FLUTTER_ROOT) {$env:FLUTTER_ROOT=Split-Path (Split-Path (Get-Command flutter.bat).Source)}
 if (!$env:ANDROID_HOME -or !$env:JAVA_HOME) { throw 'Set ANDROID_HOME and JAVA_HOME first' }
@@ -8,6 +8,44 @@ $env:FLUTTER_SUPPRESS_ANALYTICS='true'
 $architectures = if ($Arch -eq 'universal') { @('arm64','arm','x64') } else { @($Arch) }
 $target="android-$(@($architectures)[0])"
 $abi=@{arm64='arm64-v8a';arm='armeabi-v7a';x64='x86_64'}
+$qnnLibs=@(
+  'libQnnHtp.so','libQnnSystem.so','libQnnHtpPrepare.so',
+  'libQnnHtpV68Stub.so','libQnnHtpV68Skel.so',
+  'libQnnHtpV69Stub.so','libQnnHtpV69Skel.so',
+  'libQnnHtpV73Stub.so','libQnnHtpV73Skel.so',
+  'libQnnHtpV75Stub.so','libQnnHtpV75Skel.so',
+  'libQnnHtpV79Stub.so','libQnnHtpV79Skel.so',
+  'libQnnHtpV81Stub.so','libQnnHtpV81Skel.so',
+  'libQnnHtpV85Stub.so','libQnnHtpV85Skel.so'
+)
+$npuArmLibs=@(
+  'libonnxruntime.so','libonnxruntime_providers_qnn.so',
+  'libLiteRt.so',
+  'libLiteRtCompilerPlugin_MediaTek.so','libLiteRtDispatch_MediaTek.so',
+  'libLiteRtCompilerPlugin_google_tensor.so','libLiteRtDispatch_GoogleTensor.so'
+) + $qnnLibs
+$bundleNpu=(!$NoQnnRuntime) -and ($architectures -contains 'arm64')
+function Assert-Sha256([string]$Path,[string]$Expected,[string]$Label){
+  $actual=(certutil -hashfile $Path SHA256 | Select-Object -Skip 1 -First 1).Replace(' ','').ToUpperInvariant()
+  if($actual -ne $Expected){ throw "Unexpected $Label digest: $actual" }
+}
+function Ensure-Aar([string]$FilePath,[string]$Url,[string]$ExpectedHash,[string]$Label){
+  if(!(Test-Path -LiteralPath $FilePath)){
+    curl.exe -sSL -f --retry 3 --retry-delay 2 -o $FilePath $Url
+    if($LASTEXITCODE){throw "Failed to download $Label"}
+  }
+  Assert-Sha256 $FilePath $ExpectedHash $Label
+}
+function Extract-Entry([string]$AarPath,[string]$EntryPath,[string]$DestPath,[string]$Label){
+  $z=[IO.Compression.ZipFile]::OpenRead($AarPath)
+  try {
+    $e=$z.GetEntry($EntryPath)
+    if(!$e){throw "$Label missing $EntryPath"}
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($e,$DestPath,$true)
+    # Maven AAR entries share fixed epoch timestamps (1980-02-01), which breaks MSBuild incremental copy checks.
+    [IO.File]::SetLastWriteTimeUtc($DestPath,[DateTime]::UtcNow)
+  } finally {$z.Dispose()}
+}
 Push-Location $PSScriptRoot
 try {
   $base="$PSScriptRoot\build\host"
@@ -15,7 +53,9 @@ try {
   New-Item -ItemType Directory -Force -Path $lib,"$PSScriptRoot\assets" | Out-Null
   Copy-Item ..\ALHProMobile\Resources\Images\logo.png,..\ALHProMobile\Resources\Images\zanshang.jpg,..\ALHProMobile\Resources\Images\qrcode_qq.png assets
   New-Item -ItemType Directory -Force -Path "assets\legal" | Out-Null
-  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ArtCNN.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
+  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ArtCNN.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Kyant-Backdrop.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
+  $notices += @('ONNXRuntime','ONNXRuntime-QNN','ONNXRuntime-ThirdParty','ONNXRuntime-QNN-ThirdParty') |
+    ForEach-Object { "..\LICENSES\$_.txt" }
   Copy-Item -LiteralPath $notices -Destination "assets\legal" -Force
   $manifest=Get-Content ..\ALHProMobile\Platforms\Android\AndroidManifest.xml -Raw -Encoding utf8
   $activity=Get-Content android\launcher.xml -Raw
@@ -28,10 +68,25 @@ try {
   if (!(Test-Path -LiteralPath $aar)) {
     Invoke-WebRequest 'https://repo.maven.apache.org/maven2/com/getkeepsafe/relinker/relinker/1.4.5/relinker-1.4.5.aar' -OutFile $aar
   }
-  if ((Get-FileHash -LiteralPath $aar).Hash -ne 'B03B4D113A9FEF79400AE854C17757C2915725E6FFD1D61116EADAEB5613374A') {throw 'Unexpected ReLinker artifact'}
-  $zip=[IO.Compression.ZipFile]::OpenRead($aar)
-  try {[IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry("classes.jar"),"$base\relinker.jar",$true)}
-  finally {$zip.Dispose()}
+  Assert-Sha256 $aar 'B03B4D113A9FEF79400AE854C17757C2915725E6FFD1D61116EADAEB5613374A' 'ReLinker artifact'
+  Extract-Entry $aar 'classes.jar' "$base\relinker.jar" 'ReLinker AAR'
+  # Original Backdrop Android runtime from Maven Central. The Flutter host supplies
+  # layout and input, so keep only the shader runtime and its unmodified programs.
+  $kyant="$base\backdrop-android-2.0.2.aar"
+  Ensure-Aar $kyant 'https://repo.maven.apache.org/maven2/io/github/kyant0/backdrop-android/2.0.2/backdrop-android-2.0.2.aar' 'D4A83E9A5303345321BA7C2C09BF1CABED611F17726532BFACB7CD890733B095' 'Kyant Backdrop 2.0.2'
+  $runtime="$base\kyant-runtime.jar"
+  Extract-Entry $kyant 'classes.jar' $runtime 'Kyant Backdrop'
+  $classes=@('AndroidRuntimeShader','RuntimeShader','RuntimeShaderKt','RuntimeShaderCache','RuntimeShaderCacheImpl','internal/ShadersKt') |
+    ForEach-Object { "com/kyant/backdrop/$_.class" }
+  $kyantJar=[IO.Compression.ZipFile]::Open($runtime,'Update')
+  try {
+    foreach($entry in @($kyantJar.Entries)){
+      if($entry.FullName -cnotin $classes){$entry.Delete()}
+    }
+    foreach($entry in $classes){
+      if(!$kyantJar.GetEntry($entry)){throw "Missing Kyant runtime class $entry"}
+    }
+  } finally {$kyantJar.Dispose()}
   # Match the Gradle release packaging step. Strip only SDK copies in build/host.
   $strip=Get-ChildItem "$env:ANDROID_HOME\ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\llvm-strip.exe" -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
   foreach ($a in $architectures) {
@@ -43,6 +98,70 @@ try {
     if($strip){
       & $strip.FullName --strip-unneeded "$lib\$platform\libflutter.so"
       if($LASTEXITCODE){throw "Strip failed for $platform"}
+    }
+  }
+  $armDir="$lib\arm64-v8a"
+  if($bundleNpu){
+    New-Item -ItemType Directory -Force -Path $armDir | Out-Null
+    # Do not run llvm-strip on any third-party/vendor prebuilt or signed DSP .so binaries.
+    $ortAar="$base\onnxruntime-android-1.32.0.aar"
+    Ensure-Aar $ortAar 'https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.32.0/onnxruntime-android-1.32.0.aar' '8E8DBB412ED4939675A157702F0C1E3621B436A645AF7F7244536AC20BFAD628' 'ONNX Runtime Android 1.32.0 AAR'
+    Extract-Entry $ortAar 'jni/arm64-v8a/libonnxruntime.so' "$armDir\libonnxruntime.so" 'ORT 1.32.0 AAR'
+
+    $qtiEpAar="$base\qti-onnxruntime-android-qnn-2.9.0.aar"
+    Ensure-Aar $qtiEpAar 'https://repo1.maven.org/maven2/com/qualcomm/qti/onnxruntime-android-qnn/2.9.0/onnxruntime-android-qnn-2.9.0.aar' 'A232F448629C0207532193D72D16640C6F46EB5712CC5CDCFB63681278B2133A' 'QTI ORT-QNN EP 2.9.0 AAR'
+    Extract-Entry $qtiEpAar 'jni/arm64-v8a/libonnxruntime_providers_qnn.so' "$armDir\libonnxruntime_providers_qnn.so" 'QTI ORT-QNN EP 2.9.0 AAR'
+
+    $qnnAar="$base\qnn-runtime-2.53.0.aar"
+    Ensure-Aar $qnnAar 'https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/2.53.0/qnn-runtime-2.53.0.aar' '19145BE81C2A0D9D067A8B9570DBDA29686946757F482337CFF25FD8126BCCB7' 'QNN Runtime 2.53.0 AAR'
+    $qz=[IO.Compression.ZipFile]::OpenRead($qnnAar)
+    try {
+      foreach($so in $qnnLibs){
+        $entry=$qz.GetEntry("jni/arm64-v8a/$so")
+        if(!$entry){throw "qnn-runtime 2.53.0 AAR missing $so"}
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,"$armDir\$so",$true)
+        [IO.File]::SetLastWriteTimeUtc("$armDir\$so",[DateTime]::UtcNow)
+      }
+    } finally {$qz.Dispose()}
+
+    $lrtAar="$base\litert-2.5.0.aar"
+    Ensure-Aar $lrtAar 'https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert/2.5.0/litert-2.5.0.aar' 'C78466C9DA615542E4CC81E785F3F89392F464BD9093E94F8E2D66F6BE8A96A8' 'LiteRT 2.5.0 AAR'
+    Extract-Entry $lrtAar 'jni/arm64-v8a/libLiteRt.so' "$armDir\libLiteRt.so" 'LiteRT 2.5.0 AAR'
+
+    $mtkAar="$base\litert-npu-runtime-mediatek-2.5.0.aar"
+    Ensure-Aar $mtkAar 'https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert-npu-runtime-mediatek/2.5.0/litert-npu-runtime-mediatek-2.5.0.aar' 'C448BF7296BE1F1C227F2366171442C014FB9C33AF41C4E48729C33C481CE3DF' 'LiteRT MediaTek NPU 2.5.0 AAR'
+    Extract-Entry $mtkAar 'jni/arm64-v8a/libLiteRtCompilerPlugin_MediaTek.so' "$armDir\libLiteRtCompilerPlugin_MediaTek.so" 'LiteRT MediaTek AAR'
+    Extract-Entry $mtkAar 'jni/arm64-v8a/libLiteRtDispatch_MediaTek.so' "$armDir\libLiteRtDispatch_MediaTek.so" 'LiteRT MediaTek AAR'
+
+    $gtAar="$base\litert-npu-runtime-google-tensor-2.5.0.aar"
+    Ensure-Aar $gtAar 'https://dl.google.com/dl/android/maven2/com/google/ai/edge/litert/litert-npu-runtime-google-tensor/2.5.0/litert-npu-runtime-google-tensor-2.5.0.aar' '59D8D5CA02987F7B593085F4796626ED3FB3DFF72FFF93322B928ECA937C519C' 'LiteRT Google Tensor NPU 2.5.0 AAR'
+    Extract-Entry $gtAar 'jni/arm64-v8a/libLiteRtCompilerPlugin_google_tensor.so' "$armDir\libLiteRtCompilerPlugin_google_tensor.so" 'LiteRT Google Tensor AAR'
+    Extract-Entry $gtAar 'jni/arm64-v8a/libLiteRtDispatch_GoogleTensor.so' "$armDir\libLiteRtDispatch_GoogleTensor.so" 'LiteRT Google Tensor AAR'
+  } elseif (Test-Path -LiteralPath $armDir) {
+    foreach($so in $npuArmLibs){
+      $stale=Join-Path $armDir $so
+      if(Test-Path -LiteralPath $stale){ Remove-Item -LiteralPath $stale -Force }
+    }
+  }
+  # Extract the notices from the same verified artifacts as the ARM64 libraries.
+  $runtimeNotices=@(
+    @('qnn-runtime-2.53.0', 'LICENSE.pdf', 'QNN-LICENSE.pdf'),
+    @('qnn-runtime-2.53.0', 'NOTICE.txt', 'QNN-NOTICE.txt'),
+    @('litert-2.5.0', 'LICENSE', 'LiteRT-LICENSE.txt'),
+    @('litert-2.5.0', 'THIRD_PARTY_NOTICE.txt', 'LiteRT-NOTICE.txt'),
+    @('litert-npu-runtime-mediatek-2.5.0', 'LICENSE', 'MediaTek-LICENSE.txt'),
+    @('litert-npu-runtime-mediatek-2.5.0', 'THIRD_PARTY_NOTICE.txt', 'MediaTek-NOTICE.txt'),
+    @('litert-npu-runtime-google-tensor-2.5.0', 'LICENSE', 'GoogleTensor-LICENSE.txt'),
+    @('litert-npu-runtime-google-tensor-2.5.0', 'THIRD_PARTY_NOTICE.txt', 'GoogleTensor-NOTICE.txt')
+  )
+  foreach($item in $runtimeNotices){
+    $artifact,$entry,$file = $item
+    $dest = "$PSScriptRoot\assets\legal\$file"
+    if ($bundleNpu) {
+      Extract-Entry "$base\$artifact.aar" $entry $dest $artifact
+      $notices += $dest
+    } elseif (Test-Path -LiteralPath $dest) {
+      Remove-Item -LiteralPath $dest
     }
   }
   $jar=[IO.Compression.ZipFile]::Open("$base\embedding.jar",'Update')
@@ -69,12 +188,48 @@ try {
   try {
     foreach ($source in $notices) {
       $noticeName = [IO.Path]::GetFileName($source)
-      if (!$zip.GetEntry("assets/flutter_assets/assets/legal/$noticeName")) { throw "Missing license $noticeName" }
+      $packed = $zip.GetEntry("assets/flutter_assets/assets/legal/$noticeName")
+      if (!$packed -or $packed.Length -ne (Get-Item -LiteralPath $source).Length) { throw "Missing or outdated license $noticeName" }
     }
+    # Runtime classes must reach DEX, not just the intermediate Java classpath.
+    $expectedTypes = @('Lcom/kyant/backdrop/RuntimeShaderCacheImpl;', 'Lcom/kyant/backdrop/AndroidRuntimeShader;', 'Lcom/kyant/backdrop/internal/ShadersKt;', 'Lcom/alhhh/alhpro/KyantDock;')
+    foreach ($dex in $zip.Entries | Where-Object FullName -Match '^classes[0-9]*\.dex$') {
+      $reader = [IO.StreamReader]::new($dex.Open(), [Text.Encoding]::ASCII)
+      try { $types = $reader.ReadToEnd() } finally { $reader.Dispose() }
+      $expectedTypes = @($expectedTypes | Where-Object { !$types.Contains($_) })
+      if (!$expectedTypes.Count) {break}
+    }
+    if ($expectedTypes.Count) {throw "Missing Backdrop runtime in APK: $expectedTypes"}
     foreach($a in $architectures){
      $platform=$abi[$a]
-     foreach($entry in @("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","lib/$platform/libalhpix.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_glass.frag","assets/models/upx/lsdir_compact_r3_video_x2.ncnn.param","assets/models/upx/lsdir_compact_r3_video_x3.ncnn.param","assets/models/upx/realesr_general_x4v3_video_x3.ncnn.param","assets/models/upx/realesr_animevideov3_x3.ncnn.param","assets/models/upx/realesr_cugan_up2x_denoise3x.ncnn.param","assets/models/upx/realesr_cugan_up2x_denoise3x.ncnn.bin","assets/models/upx/realesr_cugan_up3x_denoise3x.ncnn.param","assets/models/upx/realesr_cugan_up3x_denoise3x.ncnn.bin","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.bin","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.bin","assets/models/upx/nomosuni_span_x2.ncnn.param","assets/models/upx/nomosuni_span_x2.ncnn.bin","assets/models/upx/nomosuni_span_x4.ncnn.param","assets/models/upx/nomosuni_span_x4.ncnn.bin","assets/models/upx/nomosuni_compact_x2.ncnn.param","assets/models/upx/nomosuni_compact_x2.ncnn.bin","assets/flutter_assets/assets/legal/ArtCNN.txt","assets/models/upx/realesrgan-x4plus.param","assets/models/upx/realesrgan-x4plus.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")){
+     $checks=@("lib/$platform/libapp.so","lib/$platform/libflutter.so","lib/$platform/libncnn.so","lib/$platform/libalhhevc.so","lib/$platform/libalhpix.so","lib/$platform/libalhnpu.so","assets/Kvazaar-LICENSE.txt","assets/flutter_assets/AssetManifest.bin","assets/flutter_assets/shaders/dock_glass.frag","assets/flutter_assets/shaders/dock_surface.frag","assets/models/upx/lsdir_compact_r3_video_x2.ncnn.param","assets/models/upx/lsdir_compact_r3_video_x3.ncnn.param","assets/models/upx/realesr_general_x4v3_video_x3.ncnn.param","assets/models/upx/realesr_animevideov3_x3.ncnn.param","assets/models/upx/realesr_cugan_up2x_denoise3x.ncnn.param","assets/models/upx/realesr_cugan_up2x_denoise3x.ncnn.bin","assets/models/upx/realesr_cugan_up3x_denoise3x.ncnn.param","assets/models/upx/realesr_cugan_up3x_denoise3x.ncnn.bin","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x2.ncnn.bin","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.param","assets/models/upx/artcnn_c4f32_ds_x4.ncnn.bin","assets/models/upx/nomosuni_span_x2.ncnn.param","assets/models/upx/nomosuni_span_x2.ncnn.bin","assets/models/upx/nomosuni_span_x4.ncnn.param","assets/models/upx/nomosuni_span_x4.ncnn.bin","assets/models/upx/nomosuni_compact_x2.ncnn.param","assets/models/upx/nomosuni_compact_x2.ncnn.bin","assets/flutter_assets/assets/legal/ArtCNN.txt","assets/models/upx/realesrgan-x4plus.param","assets/models/upx/realesrgan-x4plus.bin","assets/flutter_assets/assets/logo.png","assets/flutter_assets/assets/qrcode_qq.png")
+     if($bundleNpu -and $a -eq 'arm64'){
+       $checks += @(
+         "lib/arm64-v8a/libonnxruntime.so",
+         "lib/arm64-v8a/libonnxruntime_providers_qnn.so",
+         "lib/arm64-v8a/libQnnHtp.so",
+         "lib/arm64-v8a/libQnnHtpPrepare.so",
+         "lib/arm64-v8a/libQnnSystem.so",
+         "lib/arm64-v8a/libQnnHtpV81Skel.so",
+         "lib/arm64-v8a/libQnnHtpV85Skel.so",
+         "lib/arm64-v8a/libLiteRt.so",
+         "lib/arm64-v8a/libLiteRtCompilerPlugin_MediaTek.so",
+         "lib/arm64-v8a/libLiteRtDispatch_MediaTek.so",
+         "lib/arm64-v8a/libLiteRtCompilerPlugin_google_tensor.so",
+         "lib/arm64-v8a/libLiteRtDispatch_GoogleTensor.so"
+       )
+     }
+     foreach($entry in $checks){
       if(!$zip.GetEntry($entry)){throw "APK missing $entry"}
+     }
+     if($bundleNpu -and $a -eq 'arm64'){
+       foreach($so in $npuArmLibs){
+         $apkEntry=$zip.GetEntry("lib/arm64-v8a/$so")
+         $expectedLen=(Get-Item (Join-Path $armDir $so)).Length
+         if(!$apkEntry -or $apkEntry.Length -ne $expectedLen){
+           throw "APK stale or mismatched lib/arm64-v8a/$so (apk=$($apkEntry.Length), expected=$expectedLen)"
+         }
+       }
      }
     }
   } finally {$zip.Dispose()}
@@ -84,5 +239,6 @@ try {
   $tree=& $aapt dump xmltree $apk.FullName AndroidManifest.xml
   if($LASTEXITCODE -or ($tree -match 'com\.alhhh\.alhpro\.ClassicActivity')){throw 'Invalid manifest or classic UI still packaged'}
   Copy-Item -LiteralPath $apk.FullName -Destination "build\ALHPro-Flutter-$Arch.apk"
-  Get-FileHash "build\ALHPro-Flutter-$Arch.apk"
+  $apkHash=(certutil -hashfile "build\ALHPro-Flutter-$Arch.apk" SHA256 | Select-Object -Skip 1 -First 1).Replace(' ','').ToUpperInvariant()
+  Write-Output "APK=build\ALHPro-Flutter-$Arch.apk SIZE=$((Get-Item "build\ALHPro-Flutter-$Arch.apk").Length) SHA256=$apkHash"
 } finally {Pop-Location}

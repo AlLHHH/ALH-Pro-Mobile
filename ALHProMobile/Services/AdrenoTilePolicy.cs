@@ -41,8 +41,36 @@ internal sealed class AdrenoTilePolicy
     // the middle of a frame where reused and feathered rectangles already exist.
     internal int Limit { get; private set; } = int.MaxValue;
     int slowCalls;
+    private int fastCalls, previousEdge;
+    private long healthySince = -1;
+
+    // A hot device can recover during a long export. Only reconsider the cap
+    // between canvases, following several fast, nearly full tiles. Never raise
+    // it above the last tested edge; all device and memory bounds still apply.
+    internal bool Recover(long now, bool healthy)
+    {
+        if (!healthy || Limit == int.MaxValue || fastCalls < 12)
+        {
+            healthySince = -1;
+            if (!healthy) fastCalls = 0;
+            return false;
+        }
+        if (healthySince < 0) healthySince = now;
+        if (now - healthySince < 8000) return false;
+        Limit = Math.Min(previousEdge, Limit + 32);
+        if (Limit >= previousEdge) Limit = int.MaxValue;
+        healthySince = -1;
+        fastCalls = slowCalls = 0;
+        return true;
+    }
+
     internal bool Observe(int edge, double milliseconds)
     {
+        if (Limit != int.MaxValue && edge <= Limit && edge >= Limit * 3 / 4)
+        {
+            if (milliseconds is > 0 and <= 650) fastCalls = Math.Min(fastCalls + 1, 12);
+            else { fastCalls = 0; healthySince = -1; }
+        }
         if (edge <= 192 || edge > Limit || !double.IsFinite(milliseconds) || milliseconds < 1500)
         {
             slowCalls = 0;
@@ -50,8 +78,22 @@ internal sealed class AdrenoTilePolicy
         }
         if (++slowCalls < 2 && milliseconds < 4000) return false;
         slowCalls = 0;
+        previousEdge = Math.Max(previousEdge, edge);
+        fastCalls = 0;
+        healthySince = -1;
         Limit = Math.Max(192, (edge * 3 / 4) & ~15);
         return true;
+    }
+
+    internal bool Observe(int edge, double milliseconds, bool backgroundOrPaused)
+    {
+        if (backgroundOrPaused)
+        {
+            slowCalls = fastCalls = 0;
+            healthySince = -1;
+            return false;
+        }
+        return Observe(edge, milliseconds);
     }
 
     internal static bool Interrupted(long since, long now) =>

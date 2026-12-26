@@ -78,6 +78,12 @@ internal static class InferenceMemoryPolicy
         !Constrained(available, trim) && extraTileBytes > 0 && extraTileBytes <= 32 * MiB &&
         available.GetValueOrDefault() >= 960 * MiB + extraTileBytes * 2;
 
+    internal static bool AllowAsyncTileComposite(long? available, bool trim, long extraTileBytes, bool npuOrPadded) =>
+        npuOrPadded
+            ? !Constrained(available, trim) && extraTileBytes > 0 && extraTileBytes <= 48 * MiB &&
+              available.GetValueOrDefault() >= 1024 * MiB + extraTileBytes * 2
+            : AllowGpuDoubleBuffer(available, trim, extraTileBytes);
+
     // Reserve at most one output canvas. The encoder owns its own RGB/YUV frame.
     internal static int ReuseLimit(long canvas, long? available, bool trim) =>
         Constrained(available, trim) ? 0 : (int)Math.Min(canvas, Math.Min(96 * MiB, available.GetValueOrDefault() / 16));
@@ -101,6 +107,10 @@ internal static class InferenceMemoryPolicy
 // affinity or mutate an active network. Test one alternative per video.
 internal static class UpscaleCpuPolicy
 {
+    internal static bool ContinueProbe(double elapsedMs, int initialGear, int gear,
+        InferenceTiming start, InferenceTiming now) =>
+        elapsedMs is >= 0 and < 4500 && initialGear == gear && start.Eligible && start == now;
+
     internal static int Candidate(int current, int cores, int gear, bool foreground, long pixels)
     {
         if (gear < 2 || !foreground || pixels < 960L * 540 || cores < 6 ||

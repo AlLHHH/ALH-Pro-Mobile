@@ -80,36 +80,12 @@ public static class VideoJobRunner
 		{
 			await VideoService.ProcessAsync(spec.InputPath, outputPath, videoOptions, progress, ct).ConfigureAwait(continueOnCapturedContext: false);
 		}
-		catch (OperationCanceledException)
-		{
-			TryDeletePartialOutput(outputPath);
-			throw;
-		}
-		catch
-		{
-			TryDeletePartialOutput(outputPath);
-			throw;
-		}
 		finally
 		{
 			AppDebug.LogD("[优化命中] " + PerfCounters.SnapshotText());
 		}
-		ct.ThrowIfCancellationRequested();
-		long length = 0L;
-		try
-		{
-			if (File.Exists(outputPath))
-			{
-				length = new FileInfo(outputPath).Length;
-			}
-		}
-		catch
-		{
-		}
-		if (length <= 0)
-		{
-			throw new InvalidOperationException("处理结束但没有生成输出文件(编码器可能中途失败)");
-		}
+		// ProcessAsync commits by renaming a validated temporary output.
+		long length = new FileInfo(outputPath).Length;
 		long num = MediaFrameIO.ProbeDurationMs(outputPath);
 		AppDebug.Log($"{spec.KindName}作业完成 · {AppDebug.SizeText(length)}" + ((num > 0) ? $" · {num / 1000.0:0.###} 秒" : ""));
 	}
@@ -133,7 +109,7 @@ public static class VideoJobRunner
 		}
 		catch (Exception ex)
 		{
-			AppDebug.LogD("清理未完成输出失败: " + ex.Message.Split('\n')[0]);
+			AppDebug.LogD("清理未完成输出失败: " + ex.GetType().Name);
 		}
 	}
 }

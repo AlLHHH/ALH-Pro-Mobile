@@ -15,6 +15,13 @@ using SkiaSharp;
 
 namespace ALHProMobile.Services;
 
+internal sealed partial class VideoTileBuffer
+{
+	internal long GpuCompletedAt;
+	internal double GpuCallMs;
+	internal UpscaleService.UpscaleRunner? SelectedRunner;
+}
+
 public static class UpscaleService
 {
 	public sealed class UpscaleModel
@@ -93,6 +100,17 @@ public static class UpscaleService
 
 		public bool UseGpu { get; set; }
 
+		public bool UseNpu { get; set; }
+
+		public int NpuTileSide { get; set; }
+
+		public double ProbeMsPerMPix { get; set; }
+		internal double AuxReferenceMs { get; set; }
+		internal string TimingKey = "";
+		internal InferenceCosts Costs;
+		internal bool QualifiedFp16, QualifiedMixed;
+		internal InferenceDevice Device => UseNpu ? InferenceDevice.Npu : UseGpu ? InferenceDevice.Gpu : InferenceDevice.Cpu;
+
 		public bool GpuFp16 { get; set; } = true;
 
 		public bool GpuMixed { get; set; }
@@ -101,6 +119,38 @@ public static class UpscaleService
 	}
 
 	private static readonly object _lock = new object();
+
+	private static readonly InferenceHistory History = new(() =>
+		Path.Combine(FileSystem.AppDataDirectory, "upscale_runtime_v1.txt"));
+
+	// Pin the decision in the clip's scratch buffer. No frame-by-frame model
+	// changes, redundant cache lookups, or CPU/GPU output mixing within a clip.
+	private static UpscaleRunner SelectForInput(UpscaleRunner runner, VideoTileBuffer buffer,
+		int w, int h, int gear, int scale)
+	{
+		if (runner.TimingKey.Length == 0 || AppSettings.InferenceBackend != InferenceBackendMode.Auto)
+			return runner;
+		var costs = runner.Costs.ForInput(w, h, runner.NpuTileSide, runner.Prepad, runner.Align);
+		if (_gpuGateDead || _gateDead.ContainsKey(GateKey(runner.Model))) costs = costs with { Gpu = 0 };
+		string key = InferenceHistory.Key(runner.TimingKey, w, h, gear, scale);
+		buffer.Trial = History.Begin(key, runner.Device, costs);
+		var choice = buffer.Trial.Device;
+		JobMetrics.SetDevice(choice.ToString().ToUpperInvariant());
+		if (choice == runner.Device) return runner;
+		AppDebug.Log($"[自动优选] {runner.Model.Label} {w}×{h}，按实际尺寸和历史耗时由 {runner.Device} 调整为 {choice}");
+		bool gpu = choice == InferenceDevice.Gpu;
+		// A qualified graph may only run in its tested precision. Never mutate
+		// the primary (which can also be leased by a parallel photo worker).
+		return NewRunner(runner.Model, runner.NcnnParam, runner.NcnnBin, gpu, runner.QualifiedFp16,
+			"按实帧表现选择", runner.NativeScale, runner.Prepad, runner.Align, runner.ResidualAdd,
+			gpu && runner.QualifiedMixed, gpu ? runner.Costs.Gpu : runner.Costs.Cpu);
+	}
+
+	internal static void SaveTiming(VideoTileBuffer? buffer)
+	{
+		if (buffer?.Trial is { Count: > 0 } trial && History.Commit(trial))
+			AppDebug.LogD($"[超分实测] {trial.Device}，有效样本 {trial.Count}，近期中位 {trial.Median():0.#} ms/MPix");
+	}
 
 	public static readonly UpscaleModel[] ModelList = new UpscaleModel[]
 	{
@@ -207,19 +257,40 @@ public static class UpscaleService
 
 	private static string _runnerX3Key = "";
 
+	private static UpscaleRunner? _gpuAuxRunner;
+
+	private static UpscaleRunner? _gpuAuxRunnerX2;
+
+	private static UpscaleRunner? _gpuAuxRunnerX3;
+
+	private static string _gpuAuxRunnerKey = "";
+
+	private static string _gpuAuxRunnerX2Key = "";
+
+	private static string _gpuAuxRunnerX3Key = "";
+
 	private static readonly SemaphoreSlim _runnerGate = new SemaphoreSlim(1, 1);
 
 	private static readonly List<NcnnNet> _retired = new List<NcnnNet>();
 
+	private static readonly List<NpuNet> _retiredNpu = new List<NpuNet>();
+
 	private static readonly Queue<(int backend, string model, int w, int h)> _netOrder = new Queue<(int, string, int, int)>();
 
+	private static readonly Queue<(string model, int w, int h, int gear)> _npuNetOrder = new Queue<(string, int, int, int)>();
+
 	private const int MaxCachedNets = 4;
+	private const int MaxCachedNpuNets = 2;
 	private static bool _compactCache;
 	private static (int W, int H) _cpuPoolShape;
 
 	private static readonly Dictionary<(int backend, string model, int w, int h), NcnnNet> _ncnnNets = new Dictionary<(int, string, int, int), NcnnNet>();
 
+	private static readonly Dictionary<(string model, int w, int h, int gear), NpuNet> _npuNets = new Dictionary<(string, int, int, int), NpuNet>();
+
 	private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _gateDead = new();
+
+	private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _npuGateDead = new();
 
 	private static volatile bool _gpuGateDead;
 
@@ -270,6 +341,13 @@ public static class UpscaleService
 	{
 		return $"{model.Key}|{Build.Hardware}|{Build.Model}|{Build.VERSION.SdkInt}";
 	}
+
+	private static string NpuGateKey(UpscaleModel model, string variant)
+	{
+		return $"{GateKey(model)}|{variant}";
+	}
+
+	public static bool HasNpuFailure => !_npuGateDead.IsEmpty;
 	internal const double GpuSpeedupThreshold = 1.08;
 
 	internal const double VideoGpuSpeedupThreshold = 0.98;
@@ -317,9 +395,16 @@ public static class UpscaleService
 
 	private sealed class BackendCacheEntry
 	{
+		public bool GpuTested { get; set; }
 		public string Key { get; set; } = "";
 
 		public bool UseGpu { get; set; }
+
+		public bool UseNpu { get; set; }
+
+		public int NpuTileSide { get; set; }
+
+		public double ProbeMsPerMPix { get; set; }
 
 		public bool GpuFp16 { get; set; } = true;
 
@@ -470,7 +555,7 @@ public static class UpscaleService
 		}
 	}
 
-	private static string BuildBackendCacheKey(UpscaleModel model, bool useX2, bool useX3, bool gpuEnabled, string paramPath, string binPath)
+	private static string BuildBackendCacheKey(UpscaleModel model, bool useX2, bool useX3, bool gpuEnabled, string paramFingerprint, string binFingerprint, bool forceAutoMode = false)
 	{
 		string abi = "?";
 		try
@@ -516,9 +601,10 @@ public static class UpscaleService
 		sb.Append("ncnn=").Append(TryGetNcnnLibFingerprint()).Append('|');
 		sb.Append("nvk=").Append(gpuEnabled ? SafeVulkanDeviceCount().ToString() : "off").Append('|');
 		sb.Append("model=").Append(model.Key).Append(useX2 ? "#x2" : useX3 ? "#x3" : "#native").Append('|');
-		sb.Append("param=").Append(ComputeFileFingerprint(paramPath)).Append('|');
-		sb.Append("bin=").Append(ComputeFileFingerprint(binPath)).Append('|');
-		InferenceBackendMode backendMode = AppSettings.InferenceBackend;
+		sb.Append("param=").Append(paramFingerprint).Append('|');
+		sb.Append("bin=").Append(binFingerprint).Append('|');
+		sb.Append("thr=").Append(DeviceCapabilities.NcnnThreads).Append('/').Append("big=").Append(DeviceCapabilities.Tier.BigCores).Append('|');
+		InferenceBackendMode backendMode = forceAutoMode ? InferenceBackendMode.Auto : AppSettings.InferenceBackend;
 		string modeName = backendMode == InferenceBackendMode.Gpu ? "gpu" : ((backendMode == InferenceBackendMode.Cpu) ? "cpu" : "auto");
 		sb.Append("mode=").Append(gpuEnabled ? modeName : "cpu");
 		return sb.ToString();
@@ -573,7 +659,8 @@ public static class UpscaleService
 				{
 					continue;
 				}
-				if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double cpuMs) || !double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out double gpuMs))
+				if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double cpuMs) || !double.TryParse(parts[4], NumberStyles.Float, CultureInfo.InvariantCulture, out double gpuMs) ||
+					!double.IsFinite(cpuMs) || !double.IsFinite(gpuMs) || cpuMs < 0 || gpuMs < 0 || (useGpu && gpuMs == 0))
 				{
 					continue;
 				}
@@ -593,6 +680,7 @@ public static class UpscaleService
 				return new BackendCacheEntry
 				{
 					Key = key,
+					GpuTested = useGpu || (parts.Length > 8 && parts[8] == "tested"),
 					UseGpu = useGpu,
 					GpuFp16 = fp16,
 					GpuMixed = mixed,
@@ -630,6 +718,8 @@ public static class UpscaleService
 				savedAt,
 				"end"
 			});
+			// Older CPU wins did not preserve the tested GPU precision.
+			if (gpuMs > 0 && cpuMs > 0) newLine += "\ttested";
 			string path = BackendCachePath();
 			List<string> oldLines = new List<string>();
 			try
@@ -687,7 +777,59 @@ public static class UpscaleService
 	}
 
 
-	private static async Task<UpscaleRunner> GetRunnerAsync(double scale, int modelIndex = -1, CancellationToken ct = default(CancellationToken), bool preferNative4x = false, bool video = false)
+	internal static async Task<UpscaleRunner> PrewarmPrimaryPhotoRunnerAsync(double scale, int modelIndex, CancellationToken ct)
+	{
+		double clampedScale = ClampModelScale(scale, modelIndex, video: false);
+		return await GetRunnerAsync(clampedScale, modelIndex, ct).ConfigureAwait(continueOnCapturedContext: false);
+	}
+
+	internal static async Task<bool> PrewarmVideoRunnerUsesNpuAsync(VideoUpscalePlan target, int modelIndex, CancellationToken ct, VideoTileBuffer buffer)
+	{
+		double runnerScale = target.UseX2 ? 2.0 : target.UseX3 ? 3.0 : 4.0;
+		var runner = await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(continueOnCapturedContext: false);
+		buffer.SelectedRunner = SelectForInput(runner, buffer, target.SourceW, target.SourceH, JobThrottle.ActiveGear,
+			(int)runnerScale);
+		return buffer.SelectedRunner.UseNpu;
+	}
+
+	internal static async Task<UpscaleRunner?> TryGetAuxGpuRunnerAsync(double scale, int modelIndex, CancellationToken ct, bool preferNative4x = false, double npuMsPerMPix = 0)
+	{
+		try
+		{
+			if (AppSettings.InferenceBackend == InferenceBackendMode.Cpu || NcnnCpu.IsEmulatorVulkanBlocked)
+			{
+				return null;
+			}
+			double clampedScale = ClampModelScale(scale, modelIndex, video: false);
+			UpscaleModel model = ModelList[Math.Clamp((modelIndex < 0) ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)];
+			if (_gateDead.ContainsKey(GateKey(model)))
+			{
+				return null;
+			}
+			UpscaleRunner candidate = await GetRunnerAsync(clampedScale, modelIndex, ct, preferNative4x: preferNative4x, video: false, gpuOnly: true).ConfigureAwait(continueOnCapturedContext: false);
+			if (!candidate.UseGpu)
+			{
+				return null;
+			}
+			if (!HybridAcceleratorPolicy.AllowAuxGpu(npuMsPerMPix, candidate.ProbeMsPerMPix))
+			{
+				AppDebug.Log($"[异构并行] GPU({candidate.ProbeMsPerMPix:0.#} ms/MPix) 与 NPU({npuMsPerMPix:0.#} ms/MPix) 测速无效或性能差距过大，采用单引擎");
+				return null;
+			}
+			return candidate;
+		}
+		catch (System.OperationCanceledException)
+		{
+			throw;
+		}
+		catch (Exception ex)
+		{
+			AppDebug.LogD($"异构并行辅助 GPU 探针跳过({ex.GetType().Name})");
+			return null;
+		}
+	}
+
+	private static async Task<UpscaleRunner> GetRunnerAsync(double scale, int modelIndex = -1, CancellationToken ct = default(CancellationToken), bool preferNative4x = false, bool video = false, bool gpuOnly = false)
 	{
 		NativeProbe.RequireNcnn();
 		await _runnerGate.WaitAsync(ct).ConfigureAwait(continueOnCapturedContext: false);
@@ -703,21 +845,41 @@ public static class UpscaleService
 			bool reduceForVideoX3 = video && model.VideoX3Param.Length > 0 && Math.Abs(scale - 3.0) < 1E-06;
 			bool useX2 = reduceForVideoX2 || (!preferNative4x && Math.Abs(scale - 2.0) < 1E-06 && model.X2Param.Length > 0);
 			bool useX3 = !useX2 && (reduceForVideoX3 || (!preferNative4x && Math.Abs(scale - 3.0) < 1E-06 && model.X3Param.Length > 0));
-			if (useX2)
+			string runnerKey = $"{model.Key}|{(video ? "video" : "photo")}|{AppSettings.InferenceBackend}|{(video ? JobThrottle.ActiveGear : AppSettings.PerfGear)}";
+			string timingBase = "";
+			BackendCacheEntry? qualified = null;
+			double npuCpuCost = 0;
+			int probeSide = 0;
+			if (gpuOnly)
 			{
-				if (_runnerX2 != null && _runnerX2Key == model.Key)
+				if (useX2)
+				{
+					if (_gpuAuxRunnerX2 != null && _gpuAuxRunnerX2Key == model.Key && _gpuAuxRunnerX2.UseGpu) return _gpuAuxRunnerX2;
+				}
+				else if (useX3)
+				{
+					if (_gpuAuxRunnerX3 != null && _gpuAuxRunnerX3Key == model.Key && _gpuAuxRunnerX3.UseGpu) return _gpuAuxRunnerX3;
+				}
+				else if (_gpuAuxRunner != null && _gpuAuxRunnerKey == model.Key && _gpuAuxRunner.UseGpu)
+				{
+					return _gpuAuxRunner;
+				}
+			}
+			else if (useX2)
+			{
+				if (_runnerX2 != null && _runnerX2Key == runnerKey)
 				{
 					return _runnerX2;
 				}
 			}
 			else if (useX3)
 			{
-				if (_runnerX3 != null && _runnerX3Key == model.Key)
+				if (_runnerX3 != null && _runnerX3Key == runnerKey)
 				{
 					return _runnerX3;
 				}
 			}
-			else if (_runner != null && _runnerKey == model.Key)
+			else if (_runner != null && _runnerKey == runnerKey)
 			{
 				return _runner;
 			}
@@ -726,23 +888,45 @@ public static class UpscaleService
 
 			UpscaleRunner Save(UpscaleRunner r)
 			{
-				JobMetrics.SetDevice(r.UseGpu ? "GPU" : "CPU");
-				string precision = !r.UseGpu ? "CPU" : r.GpuMixed ? "Vulkan FP16/FP32" : r.GpuFp16 ? "Vulkan FP16" : "Vulkan FP32";
+				if (gpuOnly)
+				{
+					if (r.UseGpu)
+					{
+						string auxPrecision = r.GpuMixed ? "Vulkan FP16/FP32" : r.GpuFp16 ? "Vulkan FP16" : "Vulkan FP32";
+						AppDebug.Log($"[超分辅助 GPU] {model.Label}，{auxPrecision}，模型倍率 {r.NativeScale}×");
+						if (useX2) { _gpuAuxRunnerX2 = r; _gpuAuxRunnerX2Key = model.Key; }
+						else if (useX3) { _gpuAuxRunnerX3 = r; _gpuAuxRunnerX3Key = model.Key; }
+						else { _gpuAuxRunner = r; _gpuAuxRunnerKey = model.Key; }
+					}
+					return r;
+				}
+				if (timingBase.Length > 0)
+				{
+					bool validGpu = qualified is { GpuTested: true, GpuMs: > 0 } && !_gpuGateDead;
+					double cpu = qualified is { CpuMs: > 0 } ? BackendProbePolicy.MsPerMPix(qualified.CpuMs, probeSide) : npuCpuCost;
+					double vulkan = validGpu ? BackendProbePolicy.MsPerMPix(qualified.GpuMs, probeSide) : 0;
+					r.Costs = new InferenceCosts(cpu, vulkan, r.UseNpu ? r.ProbeMsPerMPix : 0);
+					r.QualifiedFp16 = validGpu && qualified.GpuFp16;
+					r.QualifiedMixed = validGpu && qualified.GpuMixed;
+					r.TimingKey = $"{timingBase}|gpu={validGpu}/{r.QualifiedFp16}/{r.QualifiedMixed}";
+				}
+				JobMetrics.SetDevice(r.UseNpu ? "NPU" : r.UseGpu ? "GPU" : "CPU");
+				string precision = r.UseNpu ? $"{NativeProbe.ActiveNpuLabel}({r.NpuTileSide}×{r.NpuTileSide})" : !r.UseGpu ? "CPU" : r.GpuMixed ? "Vulkan FP16/FP32" : r.GpuFp16 ? "Vulkan FP16" : "Vulkan FP32";
 				AppDebug.Log($"[超分] {model.Label}，{precision}，模型倍率 {r.NativeScale}×");
 				if (useX2)
 				{
 					_runnerX2 = r;
-					_runnerX2Key = model.Key;
+					_runnerX2Key = runnerKey;
 				}
 				else if (useX3)
 				{
 					_runnerX3 = r;
-					_runnerX3Key = model.Key;
+					_runnerX3Key = runnerKey;
 				}
 				else
 				{
 					_runner = r;
-					_runnerKey = model.Key;
+					_runnerKey = runnerKey;
 				}
 				return r;
 			}
@@ -750,20 +934,40 @@ public static class UpscaleService
 			async Task<UpscaleRunner> BuildRunnerAsync()
 			{
 				InferenceBackendMode backendMode = AppSettings.InferenceBackend;
+				bool manualNpu = !gpuOnly && backendMode == InferenceBackendMode.Npu;
+				bool tryNpu = !gpuOnly && (backendMode == InferenceBackendMode.Auto || manualNpu);
 				bool gpu = backendMode != InferenceBackendMode.Cpu;
-				bool manualGpu = backendMode == InferenceBackendMode.Gpu;
-				bool emulatorBlocked = gpu && NcnnCpu.IsEmulatorVulkanBlocked;
+				bool manualGpu = !gpuOnly && backendMode == InferenceBackendMode.Gpu;
+				bool emulatorBlocked = (gpu || tryNpu) && NcnnCpu.IsEmulatorVulkanBlocked;
 				if (emulatorBlocked)
 				{
 					AppDebug.LogD("[推理环境] Android 模拟器，使用 CPU");
 				}
 				bool gateForcedCpu = false;
+				bool fallbackFromManualNpu = false;
 				bool adreno = !emulatorBlocked && DeviceCapabilities.Adreno != AdrenoClass.Other;
+				string npuVariant = useX2 ? "#x2" : useX3 ? "#x3" : "#native";
+				string npuGateKey = NpuGateKey(model, npuVariant);
+				if (tryNpu && !emulatorBlocked && !manualNpu && UpscaleNpuWatch.Recover(model.Key))
+				{
+					tryNpu = false;
+					_npuGateDead[npuGateKey] = "上次 NPU 编译/推理中断";
+					AppDebug.Log("上次超分在等待 NPU 时中断，本次自动模式跳过 NPU，改用 GPU/CPU。");
+				}
+				if (tryNpu && _npuGateDead.TryGetValue(npuGateKey, out string npuDeadWhy))
+				{
+					tryNpu = false;
+					if (manualNpu) fallbackFromManualNpu = true;
+					AppDebug.LogD($"超分 NPU 本会话已停用({model.Key}{npuVariant}: {npuDeadWhy})，改走 GPU/CPU");
+				}
 				if (gpu && adreno && !manualGpu && UpscaleGpuWatch.Recover(model.Key))
 				{
-					gateForcedCpu = true;
-					gpu = false;
-					AppDebug.Log("上次超分在长时间等待 GPU 时中断，本次自动模式改用 CPU，不改动推理设备设置。");
+					if (!manualNpu)
+					{
+						gateForcedCpu = true;
+						gpu = false;
+						AppDebug.Log("上次超分在长时间等待 GPU 时中断，本次自动模式改用 CPU，不改动推理设备设置。");
+					}
 				}
 				if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
 				{
@@ -771,6 +975,17 @@ public static class UpscaleService
 					gpu = false;
 					gateForcedCpu = true;
 				}
+				NcnnNet? reusedCpuNet = null;
+				int reusedCpuSide = 0;
+				float[]? reusedCpuOut = null;
+				NpuNet? pendingNpuNet = null;
+				UpscaleRunner? pendingNpuRunner = null;
+				string pendingNpuCacheKey = "";
+				string pendingNpuNote = "";
+				double pendingNpuCpuMs = 0.0;
+				double pendingNpuAvgMs = 0.0;
+				int pendingNpuSide = 0;
+				int pendingNpuGear = 2;
 				try
 				{
 					string paramAsset = reduceForVideoX2 ? model.VideoX2Param : useX2 ? model.X2Param
@@ -785,35 +1000,7 @@ public static class UpscaleService
 					int variantAlign = Math.Max(1, useX2 ? model.X2Align : useX3 ? model.X3Align : model.Align);
 					bool variantResidual = useX2 ? model.X2ResidualAdd : useX3 ? model.X3ResidualAdd : model.ResidualAdd;
 					AppDebug.LogModelFiles("超分 " + model.Label + "(ncnn)", ncnnParam, text);
-					string cacheKey = "";
-					if (!gateForcedCpu)
-					{
-						try
-						{
-							using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
-							cacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, ncnnParam, text);
-						}
-						catch (Exception exCacheKey)
-						{
-							AppDebug.LogD("超分后端缓存 key 生成失败(忽略): " + exCacheKey.GetType().Name);
-						}
-						if (cacheKey.Length > 0)
-						{
-							BackendCacheEntry cached = LoadBackendCache(cacheKey);
-							if (cached != null && (!cached.UseGpu || gpu) &&
-								!(gpu && !cached.UseGpu && RetryFailedGpuProbe(cached, DateTime.UtcNow, manualGpu)))
-							{
-								string cachedBackend = cached.UseGpu ? "GPU" : "CPU";
-								AppDebug.Log($"超分后端缓存命中: {model.Label} · 推理后端 {AppSettings.InferenceBackendName(backendMode)} · {cachedBackend} · {cached.Note}");
-								return Save(NewRunner(model, ncnnParam, text, cached.UseGpu, cached.UseGpu ? cached.GpuFp16 : true, cached.Note, nativeScale, variantPrepad, variantAlign, variantResidual, cached.GpuMixed));
-							}
-							if (cached != null && gpu && !cached.UseGpu && RetryFailedGpuProbe(cached, DateTime.UtcNow, manualGpu))
-							{
-								AppDebug.LogD($"超分后端缓存: {model.Label} 上次 GPU 探针未通过，重新探测");
-							}
-						}
-					}
-					// The deep RRDB model needs a smaller first-run probe; 6GB+ 64-bit video jobs probe closer to real tile size.
+					// 预先算出 GPU 探针边长，便于在 NPU 探针阶段复用已有 ALHUPX6 测速结论并避免重复建 CPU 网。
 					long? probeFree = null;
 					try { probeFree = MemoryGuard.AvailableBytes(refresh: true); } catch { }
 					static int AlignPaddedSide(int desired, int prepad, int align)
@@ -826,8 +1013,162 @@ public static class UpscaleService
 					int num = AlignPaddedSide(
 						GpuProbeSide(model.IsPlus, model.ResidualAdd, video, scale, DeviceCapabilities.Tier.RamMB, System.Environment.Is64BitProcess, model.TileInputCap, DeviceCapabilities.Adreno, probeFree),
 						variantPrepad, variantAlign);
-					if (!gpu || emulatorBlocked)
+					bool hasVulkan = gpu && !emulatorBlocked && SafeVulkanDeviceCount() > 0;
+					if (gpuOnly && !hasVulkan) throw new InvalidOperationException("辅助 Vulkan 不可用");
+					string probeSuffix = $"|video={video}|side={num}";
+					string autoCacheKey = "";
+					// Each backend uses the same immutable model files for this
+					// selection. Hash once, including when a manual route falls back.
+					bool needFingerprint = !gateForcedCpu || tryNpu;
+					string paramFingerprint = needFingerprint ? ComputeFileFingerprint(ncnnParam) : "";
+					string binFingerprint = needFingerprint ? ComputeFileFingerprint(text) : "";
+					ct.ThrowIfCancellationRequested();
+					if (!gateForcedCpu)
 					{
+						try
+						{
+							using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
+							autoCacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: true) + probeSuffix;
+						}
+						catch (Exception exCacheKey)
+						{
+							AppDebug.LogD("超分后端缓存 key 生成失败(忽略): " + exCacheKey.GetType().Name);
+						}
+					}
+					double cachedGpuMsPerMPix = 0.0;
+					if (!gpuOnly && backendMode == InferenceBackendMode.Auto)
+					{
+						timingBase = autoCacheKey;
+						probeSide = num;
+					}
+					BackendCacheEntry? preCached = null;
+					if (autoCacheKey.Length > 0)
+					{
+						preCached = LoadBackendCache(autoCacheKey);
+						if (hasVulkan && preCached != null && preCached.GpuTested && preCached.GpuMs > 0.0)
+						{
+							qualified = preCached;
+							if (preCached.UseGpu) cachedGpuMsPerMPix = BackendProbePolicy.MsPerMPix(preCached.GpuMs, num);
+							if (!double.IsFinite(cachedGpuMsPerMPix)) cachedGpuMsPerMPix = 0.0;
+						}
+					}
+					// NPU（高通 QNN HTP / 联发科天玑 LiteRT / Google Tensor LiteRT / NNAPI 硬件加速器）探测与缓存（独立于 ALHUPX6，覆盖全部 8 款内置超分模型）
+					if (tryNpu && !emulatorBlocked && NpuPolicy.IsSupportedModel(model.Key) && NativeProbe.HasNpu)
+					{
+						long? npuFree = probeFree;
+						int npuSide = NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual, variantPrepad, variantAlign, npuFree);
+						int perfMode = NpuPolicy.EncodePerfMode(video, video ? JobThrottle.ActiveGear : AppSettings.PerfGear);
+						string npuCacheKey = BuildNpuCacheKey(model, npuVariant, npuSide, paramFingerprint, binFingerprint, manualNpu) + $"|perf={perfMode}";
+						if (timingBase.Length > 0) timingBase += "|" + npuCacheKey;
+						var npuCached = LoadNpuCache(npuCacheKey);
+						if (npuCached != null &&
+							!NpuPolicy.RetryFailedProbe(npuCached.UseNpu, npuCached.NpuMs, npuCached.SavedAt, DateTime.UtcNow, manualNpu))
+						{
+							if (npuCached.UseNpu)
+							{
+								npuCpuCost = BackendProbePolicy.MsPerMPix(npuCached.CpuMs, npuSide);
+								double npuMp = BackendProbePolicy.MsPerMPix(npuCached.NpuMs, npuSide);
+								AppDebug.Log($"超分 NPU 缓存命中: {model.Label} · {NativeProbe.ActiveNpuLabel} {npuSide}×{npuSide}");
+								var cachedRunner = NewNpuRunner(model, ncnnParam, text, npuSide, npuCached.Note, nativeScale, variantPrepad, variantAlign, variantResidual, double.IsFinite(npuMp) ? npuMp : 0.0);
+								if (cachedGpuMsPerMPix <= 0)
+									cachedRunner.AuxReferenceMs = 2 * npuCached.CpuMs * num * num / ((double)npuSide * npuSide);
+								return Save(cachedRunner);
+							}
+							if (manualNpu) fallbackFromManualNpu = true;
+							AppDebug.LogD($"超分 NPU 缓存命中(跳过): {model.Label} · {npuCached.Note}");
+						}
+						else
+						{
+							UpscaleRunner? npuCandidate = TryQualifyNpuRunner(
+								model, npuVariant, ncnnParam, text, npuSide, npuCacheKey, video, manualNpu,
+								nativeScale, variantPrepad, variantAlign, variantResidual, npuGateKey,
+								cachedGpuMsPerMPix, hasVulkan, ct,
+								out bool deferNpuDecision,
+								out NpuNet? qualNpuNet,
+								out double qualCpuMs,
+								out double qualNpuMs,
+								out string qualNote,
+								out int qualGear,
+								out reusedCpuNet,
+								out reusedCpuOut);
+							reusedCpuSide = reusedCpuNet != null ? npuSide : 0;
+							if (npuCandidate != null)
+							{
+								npuCpuCost = BackendProbePolicy.MsPerMPix(qualCpuMs, npuSide);
+								if (!deferNpuDecision)
+								{
+									if (cachedGpuMsPerMPix <= 0)
+										npuCandidate.AuxReferenceMs = 2 * qualCpuMs * num * num / ((double)npuSide * npuSide);
+									if (qualNpuNet != null) StoreNpuNet(ncnnParam, npuSide, NpuPolicy.EncodePerfMode(video, qualGear), qualNpuNet);
+									return Save(npuCandidate);
+								}
+								pendingNpuRunner = npuCandidate;
+								pendingNpuNet = qualNpuNet;
+								pendingNpuCacheKey = npuCacheKey;
+								pendingNpuNote = qualNote;
+								pendingNpuCpuMs = qualCpuMs;
+								pendingNpuAvgMs = qualNpuMs;
+								pendingNpuSide = npuSide;
+								pendingNpuGear = qualGear;
+							}
+							else if (manualNpu)
+							{
+								fallbackFromManualNpu = true;
+								AppDebug.Log("⚠ 超分:手动 NPU 本次不可用，临时回退自动评估 GPU/CPU（不修改推理设备设置）");
+							}
+						}
+					}
+					else if (manualNpu)
+					{
+						fallbackFromManualNpu = true;
+						AppDebug.Log($"⚠ 超分:推理后端手动选择了 NPU，但当前不可用({NativeProbe.NpuStatusDetail})，临时回退自动评估 GPU/CPU（不修改推理设备设置）");
+					}
+					bool useAutoKey = fallbackFromManualNpu || gpuOnly;
+					string effectiveModeLabel = useAutoKey ? "自动(回退)" : AppSettings.InferenceBackendName(backendMode);
+					string cacheKey = "";
+					if (!gateForcedCpu)
+					{
+						if ((useAutoKey || backendMode == InferenceBackendMode.Auto) && autoCacheKey.Length > 0)
+						{
+							cacheKey = autoCacheKey;
+						}
+						else
+						{
+							try
+							{
+								using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
+								cacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: useAutoKey) + probeSuffix;
+							}
+							catch (Exception exCacheKey)
+							{
+								AppDebug.LogD("超分后端缓存 key 生成失败(忽略): " + exCacheKey.GetType().Name);
+							}
+						}
+						if (pendingNpuRunner == null && cacheKey.Length > 0)
+						{
+							BackendCacheEntry cached = cacheKey == autoCacheKey ? preCached : LoadBackendCache(cacheKey);
+							if (cached != null && (!cached.UseGpu || hasVulkan) &&
+								!(gpu && !cached.UseGpu && RetryFailedGpuProbe(cached, DateTime.UtcNow, manualGpu)))
+							{
+								string cachedBackend = cached.UseGpu ? "GPU" : "CPU";
+								double cachedMp = cached.UseGpu && cached.GpuMs > 0.0 ? BackendProbePolicy.MsPerMPix(cached.GpuMs, num) : 0.0;
+								AppDebug.Log($"超分后端缓存命中: {model.Label} · 推理后端 {effectiveModeLabel} · {cachedBackend} · {cached.Note}");
+								return Save(NewRunner(model, ncnnParam, text, cached.UseGpu, cached.UseGpu ? cached.GpuFp16 : true, cached.Note, nativeScale, variantPrepad, variantAlign, variantResidual, cached.GpuMixed, double.IsFinite(cachedMp) ? cachedMp : 0.0));
+							}
+							if (cached != null && gpu && !cached.UseGpu && RetryFailedGpuProbe(cached, DateTime.UtcNow, manualGpu))
+							{
+								AppDebug.LogD($"超分后端缓存: {model.Label} 上次 GPU 探针未通过，重新探测");
+							}
+						}
+					}
+					if (!hasVulkan)
+					{
+						if (pendingNpuRunner != null)
+						{
+							SaveNpuCacheEntry(pendingNpuCacheKey, true, pendingNpuCpuMs, pendingNpuAvgMs, pendingNpuNote);
+							if (pendingNpuNet != null) { StoreNpuNet(ncnnParam, pendingNpuSide, NpuPolicy.EncodePerfMode(video, pendingNpuGear), pendingNpuNet); pendingNpuNet = null; }
+							return Save(pendingNpuRunner);
+						}
 						using (NcnnNet ncnnNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
 						{
 							ct.ThrowIfCancellationRequested();
@@ -838,7 +1179,7 @@ public static class UpscaleService
 							string cpuOnlyNote = ncnnNet.Note;
 							if (!gateForcedCpu)
 							{
-								string cpuReason = emulatorBlocked ? "模拟器禁用 Vulkan" : (backendMode == InferenceBackendMode.Cpu ? "手动选择" : "已关闭 GPU");
+								string cpuReason = emulatorBlocked ? "模拟器禁用 Vulkan" : (backendMode == InferenceBackendMode.Cpu ? "手动选择" : "Vulkan 不可用");
 								SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuOnlyNote, 0.0, 0.0, cpuReason);
 							}
 							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, cpuOnlyNote, nativeScale, variantPrepad, variantAlign, variantResidual));
@@ -849,16 +1190,27 @@ public static class UpscaleService
 					NcnnNet gpuNet = null;
 					try
 					{
-						cpuNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false);
-						ct.ThrowIfCancellationRequested();
-						float[] array = ProbeForward(cpuNet, input, num);
-						ct.ThrowIfCancellationRequested();
-						string text2 = variantResidual ? GpuQualify.InspectResidual(array) : GpuQualify.Inspect(array);
-						if (text2 != null)
+						float[] array;
+						if (reusedCpuNet != null && reusedCpuSide == num && reusedCpuOut != null)
 						{
-							throw new InvalidOperationException("ncnn CPU 参考帧校验失败，" + text2);
+							cpuNet = reusedCpuNet;
+							reusedCpuNet = null;
+							array = reusedCpuOut;
+							AppDebug.LogD($"超分基准(ncnn CPU)复用 NPU 探针会话:{num}×{num} — {cpuNet.Note}");
 						}
-						AppDebug.LogD($"超分基准(ncnn CPU)就绪:{num}×{num} → 输出 {array.Length / 3} 像素 — {cpuNet.Note}");
+						else
+						{
+							cpuNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false);
+							ct.ThrowIfCancellationRequested();
+							array = ProbeForward(cpuNet, input, num);
+							ct.ThrowIfCancellationRequested();
+							string text2 = variantResidual ? GpuQualify.InspectResidual(array) : GpuQualify.Inspect(array);
+							if (text2 != null)
+							{
+								throw new InvalidOperationException("ncnn CPU 参考帧校验失败，" + text2);
+							}
+							AppDebug.LogD($"超分基准(ncnn CPU)就绪:{num}×{num} → 输出 {array.Length / 3} 像素 — {cpuNet.Note}");
+						}
 						string cpuNote = cpuNet.Note;
 						double cpuMs = 0.0;
 						double probeFlops = 0.0;
@@ -872,6 +1224,7 @@ public static class UpscaleService
 						}
 						bool gpuFp16 = true;
 						bool gpuMixed = false;
+						double cpuMs1 = 0, cpuMs2 = 0, gpuMs1 = 0, gpuMs2 = 0;
 						using var probeWatch = adreno ? new UpscaleGpuWatch(model.Key) : null;
 						// Some drivers miscompute half-precision arithmetic. Keep the
 						// lower-bandwidth storage option only if the FP32 check passes.
@@ -909,13 +1262,20 @@ public static class UpscaleService
 								}
 								AppDebug.LogD($"[GPU 校验] {model.Label}，{text3} 通过数值校验，进入测速");
 								AppDebug.LogD($"超分判定 {text3} 通过:{detail}({num}×{num} 探针) · {DeviceCapabilities.Describe()}");
+								// A candidate must survive warmup and both timing rounds.
+								ProbeForward(ncnnNet3, input, num);
+								cpuMs1 = MeasureProbeMs(cpuNet, input, num, 1, ct);
+								gpuMs1 = MeasureProbeMs(ncnnNet3, input, num, 1, ct);
+								gpuMs2 = MeasureProbeMs(ncnnNet3, input, num, 1, ct);
+								cpuMs2 = MeasureProbeMs(cpuNet, input, num, 1, ct);
+								ct.ThrowIfCancellationRequested();
 								gpuNet = ncnnNet3;
 								ncnnNet3 = null;
 								gpuFp16 = flag;
 								gpuMixed = mixed;
 								break;
 							}
-							catch (Exception ex) when (!(ex is System.OperationCanceledException))
+							catch (Exception ex) when (ex is not System.OperationCanceledException and not OutOfMemoryException)
 							{
 								AppDebug.Log("⚠ 超分:" + text3 + " 执行失败，" + text4 + "(" + ex.GetType().Name + ": " + ex.Message.Split('\n')[0] + ")");
 							}
@@ -935,30 +1295,30 @@ public static class UpscaleService
 							string reason = "GPU 各精度探针均未通过";
 							_gateDead[GateKey(model)] = reason;
 							_gpuGateDead = true;
-							AppDebug.Log("⚠ 超分:GPU 探针不可用(" + reason + "),回退 CPU 后端");
+							AppDebug.Log("⚠ 超分:GPU 探针不可用(" + reason + "),回退 " + (pendingNpuRunner != null ? "NPU" : "CPU") + " 后端");
 							if (manualGpu)
 							{
 								AppDebug.Log("⚠ 超分:推理后端手动选择了 GPU(Vulkan)，但本机无可用 Vulkan 或数值校验失败，已回退 CPU");
 							}
 							string fallbackNote = cpuNote + " · GPU不可用回退CPU";
 							SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, fallbackNote, cpuMs, 0.0, manualGpu ? "GPU(手动)不可用回退CPU" : "GPU探针失败回退CPU");
+							if (pendingNpuRunner != null)
+							{
+								SaveNpuCacheEntry(pendingNpuCacheKey, true, pendingNpuCpuMs, pendingNpuAvgMs, pendingNpuNote);
+								if (pendingNpuNet != null) { StoreNpuNet(ncnnParam, pendingNpuSide, NpuPolicy.EncodePerfMode(video, pendingNpuGear), pendingNpuNet); pendingNpuNet = null; }
+								return Save(pendingNpuRunner);
+							}
 							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, fallbackNote, nativeScale, variantPrepad, variantAlign, variantResidual));
 						}
 						ct.ThrowIfCancellationRequested();
-						// 预热一次 GPU 让频率稳定后再交替双轮测速
-						ProbeForward(gpuNet, input, num);
-						ct.ThrowIfCancellationRequested();
-						double cpuMs1 = MeasureProbeMs(cpuNet, input, num, 1, ct);
-						double gpuMs1 = MeasureProbeMs(gpuNet, input, num, 1, ct);
-						double gpuMs2 = MeasureProbeMs(gpuNet, input, num, 1, ct);
-						double cpuMs2 = MeasureProbeMs(cpuNet, input, num, 1, ct);
-						ct.ThrowIfCancellationRequested();
 						cpuMs = (cpuMs1 + cpuMs2) / 2.0;
 						double gpuMs = (gpuMs1 + gpuMs2) / 2.0;
+						double gpuMp = BackendProbePolicy.MsPerMPix(gpuMs, num);
 						AppDebug.LogD($"后端双轮测速: CPU {cpuMs1:0.#}/{cpuMs2:0.#} ms，GPU {gpuMs1:0.#}/{gpuMs2:0.#} ms（{num}×{num} 探针）");
 						double threshold = video ? VideoGpuSpeedupThreshold : GpuSpeedupThreshold;
 						bool pickGpu = manualGpu || (video ? GpuQualify.PreferGpuVideo(cpuMs1, cpuMs2, gpuMs1, gpuMs2, threshold) : GpuQualify.PreferGpu(cpuMs1, cpuMs2, gpuMs1, gpuMs2, GpuSpeedupThreshold));
 						string speedup = (gpuMs > 0.0) ? (cpuMs / gpuMs).ToString("0.00") : "?";
+						qualified = new BackendCacheEntry { UseGpu = pickGpu, GpuTested = true, CpuMs = cpuMs, GpuMs = gpuMs, GpuFp16 = gpuFp16, GpuMixed = gpuMixed };
 						string cpuGflops = FormatGflops(probeFlops, cpuMs);
 						string gpuGflops = FormatGflops(probeFlops, gpuMs);
 						string gflopsNote = (cpuGflops.Length > 0) ? (" · CPU" + cpuGflops + " · GPU" + gpuGflops) : "";
@@ -973,12 +1333,35 @@ public static class UpscaleService
 						if (!pickGpu)
 						{
 							string cpuChosenNote = cpuNote + $" · 后端实测选CPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
-							SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuChosenNote, cpuMs, gpuMs, "GPU 加速比未达阈值");
+							SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16, cpuChosenNote, cpuMs, gpuMs, "GPU 加速比未达阈值", gpuMixed);
+						}
+						else
+						{
+							string gpuChosenNote = gpuNet.Note + $" · 后端实测选GPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
+							SaveBackendCacheEntry(cacheKey, useGpu: true, gpuFp16: gpuFp16, gpuChosenNote, cpuMs, gpuMs, manualGpu ? "GPU(手动)" : "GPU(实测更快)", gpuMixed);
+						}
+						if (pendingNpuRunner != null)
+						{
+							double pendingNpuMp = pendingNpuRunner.ProbeMsPerMPix;
+							bool pickNpuOverGpu = !pickGpu || BackendProbePolicy.PreferNpuOverGpu(pendingNpuMp, gpuMp, video);
+							if (pickNpuOverGpu)
+							{
+								string npuWinNote = pendingNpuNote + (double.IsFinite(gpuMp) ? $" · 对比 GPU {gpuMp:0.#}ms/MPix 后选 NPU" : "");
+								SaveNpuCacheEntry(pendingNpuCacheKey, true, pendingNpuCpuMs, pendingNpuAvgMs, npuWinNote);
+								AppDebug.Log($"三端对比: NPU {pendingNpuMp:0.#} vs GPU {gpuMp:0.#} ms/MPix → 选 NPU");
+								if (pendingNpuNet != null) { StoreNpuNet(ncnnParam, pendingNpuSide, NpuPolicy.EncodePerfMode(video, pendingNpuGear), pendingNpuNet); pendingNpuNet = null; }
+								return Save(pendingNpuRunner);
+							}
+							SaveNpuCacheEntry(pendingNpuCacheKey, false, pendingNpuCpuMs, pendingNpuAvgMs, $"GPU 更快({gpuMp:0.#} vs NPU {pendingNpuMp:0.#} ms/MPix)");
+							AppDebug.Log($"三端对比: NPU {pendingNpuMp:0.#} vs GPU {gpuMp:0.#} ms/MPix → 选 GPU");
+						}
+						if (!pickGpu)
+						{
+							string cpuChosenNote = cpuNote + $" · 后端实测选CPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
 							return Save(NewRunner(model, ncnnParam, text, useGpu: false, gpuFp16: true, cpuChosenNote, nativeScale, variantPrepad, variantAlign, variantResidual));
 						}
-						string gpuChosenNote = gpuNet.Note + $" · 后端实测选GPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
-						SaveBackendCacheEntry(cacheKey, useGpu: true, gpuFp16: gpuFp16, gpuChosenNote, cpuMs, gpuMs, manualGpu ? "GPU(手动)" : "GPU(实测更快)", gpuMixed);
-						return Save(NewRunner(model, ncnnParam, text, useGpu: true, gpuFp16: gpuFp16, gpuChosenNote, nativeScale, variantPrepad, variantAlign, variantResidual, gpuMixed));
+						string gpuChosenNoteFinal = gpuNet.Note + $" · 后端实测选GPU(GPU {gpuMs:0.#}ms vs CPU {cpuMs:0.#}ms)";
+						return Save(NewRunner(model, ncnnParam, text, useGpu: true, gpuFp16: gpuFp16, gpuChosenNoteFinal, nativeScale, variantPrepad, variantAlign, variantResidual, gpuMixed, double.IsFinite(gpuMp) ? gpuMp : 0.0));
 					}
 					finally
 					{
@@ -1001,8 +1384,13 @@ public static class UpscaleService
 				catch (Exception ex2) when (!(ex2 is InvalidOperationException) && !(ex2 is System.OperationCanceledException))
 				{
 					AppDebug.LogD($"超分不可用({ex2.GetType().Name}: {ex2.Message.Split('\n')[0]})");
-					RetireNets();
+					if (!gpuOnly) RetireNets();
 					throw new InvalidOperationException("超分用不了:本机 ncnn/Vulkan 建不起来(" + ex2.Message.Split('\n')[0] + ")", ex2);
+				}
+				finally
+				{
+					try { pendingNpuNet?.Dispose(); } catch { }
+					try { reusedCpuNet?.Dispose(); } catch { }
 				}
 			}
 		}
@@ -1012,7 +1400,7 @@ public static class UpscaleService
 		}
 	}
 
-	private static UpscaleRunner NewRunner(UpscaleModel model, string ncnnParam, string ncnnBin, bool useGpu, bool gpuFp16, string note, int nativeScale, int prepad, int align, bool residualAdd, bool mixed = false)
+	private static UpscaleRunner NewRunner(UpscaleModel model, string ncnnParam, string ncnnBin, bool useGpu, bool gpuFp16, string note, int nativeScale, int prepad, int align, bool residualAdd, bool mixed = false, double probeMsPerMPix = 0.0)
 	{
 		return new UpscaleRunner
 		{
@@ -1026,8 +1414,346 @@ public static class UpscaleService
 			NcnnBin = ncnnBin,
 			UseGpu = useGpu,
 			GpuFp16 = gpuFp16,
-			GpuMixed = mixed
+			GpuMixed = mixed,
+			ProbeMsPerMPix = probeMsPerMPix
 		};
+	}
+
+	private static UpscaleRunner NewNpuRunner(UpscaleModel model, string ncnnParam, string ncnnBin, int npuSide, string note, int nativeScale, int prepad, int align, bool residualAdd, double probeMsPerMPix = 0.0)
+	{
+		return new UpscaleRunner
+		{
+			Note = note + " · " + model.Label,
+			Model = model,
+			NativeScale = nativeScale,
+			Prepad = prepad,
+			Align = Math.Max(1, align),
+			ResidualAdd = residualAdd,
+			NcnnParam = ncnnParam,
+			NcnnBin = ncnnBin,
+			UseNpu = true,
+			NpuTileSide = npuSide,
+			UseGpu = false,
+			GpuFp16 = true,
+			ProbeMsPerMPix = probeMsPerMPix
+		};
+	}
+
+	private sealed class NpuCacheEntry
+	{
+		public string Key { get; set; } = "";
+		public bool UseNpu { get; set; }
+		public double CpuMs { get; set; }
+		public double NpuMs { get; set; }
+		public string Note { get; set; } = "";
+		public string SavedAt { get; set; } = "";
+	}
+
+	private static string NpuCachePath() => Path.Combine(FileSystem.AppDataDirectory, "upscale_npu_cache.txt");
+
+	private static string BuildNpuCacheKey(UpscaleModel model, string variant, int side, string paramFingerprint, string binFingerprint, bool manualNpu)
+	{
+		string soc = "";
+		try
+		{
+			if (OperatingSystem.IsAndroidVersionAtLeast(31))
+				soc = (Build.SocManufacturer ?? "") + "/" + (Build.SocModel ?? "");
+		}
+		catch { }
+		return string.Join("|", new[]
+		{
+			NpuPolicy.CacheHeader,
+			((int)NativeProbe.ActiveNpuKind).ToString(CultureInfo.InvariantCulture),
+			NpuNet.BuildTag() ?? "v4",
+			soc,
+			Build.Hardware ?? "",
+			((int)Build.VERSION.SdkInt).ToString(CultureInfo.InvariantCulture),
+			model.Key + variant,
+			side.ToString(CultureInfo.InvariantCulture),
+			$"thr={DeviceCapabilities.NcnnThreads}/big={DeviceCapabilities.Tier.BigCores}",
+			paramFingerprint,
+			binFingerprint,
+			manualNpu ? "npu" : "auto"
+		});
+	}
+
+	private static NpuCacheEntry? LoadNpuCache(string key)
+	{
+		try
+		{
+			string path = NpuCachePath();
+			if (!File.Exists(path)) return null;
+			string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+			if (lines.Length == 0 || lines[0] != NpuPolicy.CacheHeader) return null;
+			for (int i = 1; i < lines.Length; i++)
+			{
+				string[] parts = lines[i].Split('\t');
+				if (parts.Length < 7 || parts[6] != "end") continue;
+				string storedKey;
+				try { storedKey = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0])); }
+				catch { continue; }
+				if (!string.Equals(storedKey, key, StringComparison.Ordinal)) continue;
+				if (!bool.TryParse(parts[1], out bool useNpu)) continue;
+				if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double cpuMs)) continue;
+				if (!double.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out double npuMs)) continue;
+				if (!double.IsFinite(cpuMs) || !double.IsFinite(npuMs) || cpuMs < 0 || npuMs < 0 || (useNpu && npuMs == 0)) continue;
+				string note;
+				try { note = Encoding.UTF8.GetString(Convert.FromBase64String(parts[4])); }
+				catch { continue; }
+				return new NpuCacheEntry { Key = key, UseNpu = useNpu, CpuMs = cpuMs, NpuMs = npuMs, Note = note, SavedAt = parts[5] };
+			}
+		}
+		catch (Exception ex) { AppDebug.LogD("NPU 缓存读取失败(忽略): " + ex.GetType().Name); }
+		return null;
+	}
+
+	private static void SaveNpuCacheEntry(string key, bool useNpu, double cpuMs, double npuMs, string note)
+	{
+		try
+		{
+			string savedAt = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
+			string newLine = string.Join("\t", new[]
+			{
+				NpuPolicy.DescribeCacheKey(key),
+				useNpu ? "True" : "False",
+				cpuMs.ToString("R", CultureInfo.InvariantCulture),
+				npuMs.ToString("R", CultureInfo.InvariantCulture),
+				Convert.ToBase64String(Encoding.UTF8.GetBytes(note ?? "")),
+				savedAt,
+				"end"
+			});
+			var kept = new List<string> { NpuPolicy.CacheHeader, newLine };
+			string path = NpuCachePath();
+			if (File.Exists(path))
+			{
+				string[] old = File.ReadAllLines(path, Encoding.UTF8);
+				if (old.Length > 0 && old[0] == NpuPolicy.CacheHeader)
+				{
+					for (int i = 1; i < old.Length && kept.Count < 13; i++)
+					{
+						string[] parts = old[i].Split('\t');
+						if (parts.Length < 7 || parts[6] != "end") continue;
+						try
+						{
+							string k = Encoding.UTF8.GetString(Convert.FromBase64String(parts[0]));
+							if (!string.Equals(k, key, StringComparison.Ordinal)) kept.Add(old[i]);
+						}
+						catch { }
+					}
+				}
+			}
+			string? dir = Path.GetDirectoryName(path);
+			if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+			string tmp = path + ".tmp";
+			File.WriteAllLines(tmp, kept, new UTF8Encoding(false));
+			File.Move(tmp, path, overwrite: true);
+		}
+		catch (Exception ex) { AppDebug.LogD("NPU 缓存写入失败(忽略): " + ex.GetType().Name); }
+	}
+
+	private static void StoreNpuNet(string paramPath, int npuSide, int perfMode, NpuNet net)
+	{
+		lock (_lock)
+		{
+			var key = (paramPath, npuSide, npuSide, perfMode);
+			if (_npuNets.ContainsKey(key))
+			{
+				_retiredNpu.Add(net);
+				return;
+			}
+			_npuNets[key] = net;
+			_npuNetOrder.Enqueue(key);
+			while (_npuNets.Count > MaxCachedNpuNets && _npuNetOrder.Count > 0)
+			{
+				var evict = _npuNetOrder.Dequeue();
+				if (_npuNets.Remove(evict, out NpuNet? old)) _retiredNpu.Add(old);
+			}
+		}
+	}
+
+	private static UpscaleRunner? TryQualifyNpuRunner(
+		UpscaleModel model,
+		string variant,
+		string paramPath,
+		string binPath,
+		int npuSide,
+		string cacheKey,
+		bool video,
+		bool manualNpu,
+		int nativeScale,
+		int prepad,
+		int align,
+		bool residualAdd,
+		string npuGateKey,
+		double cachedGpuMsPerMPix,
+		bool hasVulkan,
+		CancellationToken ct,
+		out bool deferDecision,
+		out NpuNet? qualifiedNpuNet,
+		out double outCpuMs,
+		out double outNpuMs,
+		out string outNote,
+		out int outPerfGear,
+		out NcnnNet? reusableCpuNet,
+		out float[]? reusableCpuOut)
+	{
+		deferDecision = false;
+		qualifiedNpuNet = null;
+		outCpuMs = 0.0;
+		outNpuMs = 0.0;
+		outNote = "";
+		outPerfGear = video ? JobThrottle.ActiveGear : AppSettings.PerfGear;
+		reusableCpuNet = null;
+		reusableCpuOut = null;
+
+		NcnnNet? cpuNet = null;
+		NpuNet? npuNet = null;
+		double cpuMs = 0.0;
+		double npuMs = 0.0;
+		float[]? cpuOut = null;
+		bool cpuRefValid = false;
+		try
+		{
+			ct.ThrowIfCancellationRequested();
+			JobHost.Report(0, "正在准备 NPU 引擎…");
+			using var watch = new UpscaleNpuWatch(model.Key);
+			float[] input = GpuQualify.MakeInput(npuSide, npuSide);
+			cpuNet = NcnnNet.Create(paramPath, binPath, DeviceCapabilities.NcnnThreads, wantVulkan: false);
+			cpuOut = ProbeForward(cpuNet, input, npuSide);
+			string? cpuBad = residualAdd ? GpuQualify.InspectResidual(cpuOut) : GpuQualify.Inspect(cpuOut);
+			if (cpuBad != null)
+			{
+				AppDebug.LogD($"NPU 参考帧(CPU)异常，跳过 NPU: {cpuBad}");
+				return null;
+			}
+			cpuRefValid = true;
+			ct.ThrowIfCancellationRequested();
+			int perfGear = outPerfGear;
+			npuNet = NpuNet.Create(paramPath, binPath, npuSide, npuSide, video, model.Key + variant, perfGear, nativeScale);
+			long firstT0 = Stopwatch.GetTimestamp();
+			float[] npuOut = npuNet.Run(input, npuSide, npuSide, 3, out int ow, out int oh, out int oc);
+			double firstRunMs = Stopwatch.GetElapsedTime(firstT0).TotalMilliseconds;
+			if (ow <= 0 || oh <= 0 || oc != 3)
+				throw new InvalidOperationException($"NPU 探测输出形状异常: {ow}×{oh}×{oc}");
+			float[] npuSlice = npuOut.Length == ow * oh * oc ? npuOut : npuOut.AsSpan(0, ow * oh * oc).ToArray();
+			string? npuBad = residualAdd ? GpuQualify.InspectResidual(npuSlice) : GpuQualify.Inspect(npuSlice);
+			if (npuBad != null)
+				throw new InvalidOperationException("NPU 输出不合格: " + npuBad);
+			if (!GpuQualify.Compare(cpuOut, npuSlice, halfPrecision: true, out string detail))
+				throw new InvalidOperationException("NPU 与 CPU 参考结果偏差超限: " + detail);
+			if (BackendProbePolicy.IsNpuTooSlowForSecondRound(firstRunMs, manualNpu))
+			{
+				AppDebug.Log($"超分 NPU 首帧偏慢({firstRunMs:0.#} ms > {BackendProbePolicy.MaxSingleRunProbeMs:0} ms)，跳过双轮测速并评估 GPU/CPU");
+				SaveNpuCacheEntry(cacheKey, false, 0.0, firstRunMs, $"NPU首帧偏慢({firstRunMs:0.#}ms)");
+				reusableCpuNet = cpuNet; cpuNet = null; reusableCpuOut = cpuOut;
+				return null;
+			}
+
+			// Warm up once before alternating 2-round benchmark.
+			_ = npuNet.Run(input, npuSide, npuSide, 3, out _, out _, out _);
+			double cpu1 = MeasureProbeMs(cpuNet, input, npuSide, 1, ct);
+			double npu1 = MeasureNpuProbeMs(npuNet, input, npuSide, ct);
+			double npu2 = MeasureNpuProbeMs(npuNet, input, npuSide, ct);
+			double cpu2 = MeasureProbeMs(cpuNet, input, npuSide, 1, ct);
+			cpuMs = (cpu1 + cpu2) * 0.5;
+			npuMs = (npu1 + npu2) * 0.5;
+			outCpuMs = cpuMs;
+			outNpuMs = npuMs;
+
+			double? gpuEquivMs = null;
+			if (!manualNpu && cachedGpuMsPerMPix > 0.0)
+			{
+				double equiv = cachedGpuMsPerMPix * ((double)npuSide * npuSide / 1_000_000.0);
+				if (double.IsFinite(equiv) && equiv > 0.0) gpuEquivMs = equiv;
+			}
+
+			double threshold = video ? NpuPolicy.VideoSpeedupThreshold : NpuPolicy.SpeedupThreshold;
+			bool pickNpu = manualNpu || NpuPolicy.PreferNpu(cpu1, cpu2, npu1, npu2, gpuEquivMs, threshold);
+			string speedup = npuMs > 0 ? (cpuMs / npuMs).ToString("0.00") : "?";
+			if (manualNpu)
+			{
+				AppDebug.Log($"超分推理后端=NPU(手动): 校验通过({detail})，实测 NPU {npuMs:0.#} ms vs CPU {cpuMs:0.#} ms（NPU/CPU {speedup}×）");
+			}
+			else
+			{
+				string gpuCmp = gpuEquivMs.HasValue ? $"，GPU折算 {gpuEquivMs.Value:0.#} ms" : "";
+				AppDebug.Log($"超分 NPU 实测: NPU {npuMs:0.#} ms vs CPU {cpuMs:0.#} ms{gpuCmp} → {(pickNpu ? "采用 NPU" : "继续评估 GPU/CPU")}（加速比 {speedup}×，门槛 ≥{threshold:0.00}×）");
+			}
+			if (!pickNpu)
+			{
+				SaveNpuCacheEntry(cacheKey, false, cpuMs, npuMs, $"NPU 未达优选门槛({npuMs:0.#}ms vs CPU {cpuMs:0.#}ms)");
+				reusableCpuNet = cpuNet; cpuNet = null; reusableCpuOut = cpuOut;
+				return null;
+			}
+			string note = npuNet.Note + $" · 实测 NPU {npuMs:0.#}ms vs CPU {cpuMs:0.#}ms";
+			outNote = note;
+			double npuMp = BackendProbePolicy.MsPerMPix(npuMs, npuSide);
+			qualifiedNpuNet = npuNet;
+			npuNet = null;
+			if (!manualNpu && !gpuEquivMs.HasValue && hasVulkan && !BackendProbePolicy.ShouldSkipGpuProbeAfterNpu(cpuMs, npuMs, hasVulkan: true))
+			{
+				// NPU 仅小幅快于 CPU 且尚无 GPU 缓存：交回 cpuNet 顺手测速 GPU 公平对比，避免误选慢于 GPU 的 NPU。
+				deferDecision = true;
+				reusableCpuNet = cpuNet; cpuNet = null; reusableCpuOut = cpuOut;
+				return NewNpuRunner(model, paramPath, binPath, npuSide, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
+			}
+			SaveNpuCacheEntry(cacheKey, true, cpuMs, npuMs, note);
+			return NewNpuRunner(model, paramPath, binPath, npuSide, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
+		}
+		catch (Exception ex) when (ex is not System.OperationCanceledException)
+		{
+			string shortErr = ex.Message.Split('\n')[0];
+			_npuGateDead[npuGateKey] = shortErr;
+			AppDebug.Log($"⚠ 超分 NPU 不可用({shortErr})，回退 GPU/CPU");
+			SaveNpuCacheEntry(cacheKey, false, cpuMs, 0.0, "NPU探针失败: " + shortErr);
+			if (cpuRefValid && cpuNet != null && !ct.IsCancellationRequested)
+			{
+				reusableCpuNet = cpuNet;
+				cpuNet = null;
+				reusableCpuOut = cpuOut;
+			}
+			return null;
+		}
+		finally
+		{
+			try { npuNet?.Dispose(); } catch { }
+			try { cpuNet?.Dispose(); } catch { }
+		}
+	}
+
+	private static double MeasureNpuProbeMs(NpuNet net, float[] input, int side, CancellationToken ct)
+	{
+		ct.ThrowIfCancellationRequested();
+		long t0 = Stopwatch.GetTimestamp();
+		_ = net.Run(input, side, side, 3, out _, out _, out _);
+		return Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+	}
+
+	private static NpuNet NpuForSize(int w, int h, UpscaleRunner runner, bool video, int perfGear)
+	{
+		string variant = runner.NativeScale == 2 ? "#x2" : runner.NativeScale == 3 ? "#x3" : "#native";
+		var key = (runner.NcnnParam, w, h, NpuPolicy.EncodePerfMode(video, perfGear));
+		lock (_lock)
+		{
+			if (_npuNets.TryGetValue(key, out NpuNet? existing)) return existing;
+		}
+		NpuNet created = NpuNet.Create(runner.NcnnParam, runner.NcnnBin, w, h, video, runner.Model.Key + variant, perfGear, runner.NativeScale);
+		lock (_lock)
+		{
+			if (_npuNets.TryGetValue(key, out NpuNet? race))
+			{
+				_retiredNpu.Add(created);
+				return race;
+			}
+			_npuNets[key] = created;
+			_npuNetOrder.Enqueue(key);
+			while (_npuNets.Count > MaxCachedNpuNets && _npuNetOrder.Count > 0)
+			{
+				var evict = _npuNetOrder.Dequeue();
+				if (_npuNets.Remove(evict, out NpuNet? old)) _retiredNpu.Add(old);
+			}
+			return created;
+		}
 	}
 
 	private static float[] ProbeForward(NcnnNet probe, float[] input, int side)
@@ -1049,8 +1775,12 @@ public static class UpscaleService
 	{
 		lock (_lock)
 		{
+			// 异构双引擎并行时禁止淘汰对方正在使用的网络缓存。
+			if (_inFlight > 1) return;
 			if (_compactCache == compact && !smaller && _cpuPoolShape == cpuPoolShape) return;
-			RetireNets();
+			// Changing the ncnn workspace policy must not discard the NPU session
+			// just compiled and qualified for the first video tile.
+			RetireNets(includeNpu: smaller || MemoryGuard.Constrained);
 			_compactCache = compact;
 			_cpuPoolShape = cpuPoolShape;
 		}
@@ -1170,16 +1900,22 @@ public static class UpscaleService
 			int alignedInner = ((inner + align - 1) / align) * align;
 			side = runner.Prepad * 2 + alignedInner;
 		}
-		bool StopProbe() => !JobThrottle.Resumed || JobThrottle.ActiveGear != gear || MemoryGuard.Constrained;
 		NcnnNet referenceNet = null, trial = null;
 		int best = current;
-		bool timedOut = false;
+		var initial = JobThrottle.TimingSnapshot();
 		long probeStarted = Stopwatch.GetTimestamp();
-		try
+		bool StopProbe()
 		{
 			ct.ThrowIfCancellationRequested();
+			return !UpscaleCpuPolicy.ContinueProbe(Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds,
+				gear, JobThrottle.ActiveGear, initial, JobThrottle.TimingSnapshot());
+		}
+		try
+		{
+			if (StopProbe()) return current;
 			var input = GpuQualify.MakeInput(side, side);
 			referenceNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, current, false);
+			if (StopProbe()) return current;
 			long started = Stopwatch.GetTimestamp();
 			var reference = ProbeForward(referenceNet, input, side);
 			ct.ThrowIfCancellationRequested();
@@ -1187,32 +1923,30 @@ public static class UpscaleService
 				(runner.ResidualAdd ? GpuQualify.InspectResidual(reference) : GpuQualify.Inspect(reference)) != null) return current;
 			foreach (int alternative in candidates)
 			{
-				if (StopProbe()) break;
-				if (Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds > 4500)
-				{
-					timedOut = true;
-					AppDebug.LogD($"[线程优选] 探测超过 4.5 秒，保留当前结论 {best} 线程");
-					break;
-				}
+				if (StopProbe()) return best;
 				trial = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, alternative, false);
+				if (StopProbe()) return best;
 				var test = ProbeForward(trial, input, side);
-				ct.ThrowIfCancellationRequested();
+				if (StopProbe()) return best;
 				if (!reference.AsSpan().SequenceEqual(test))
 				{
 					AppDebug.LogD($"[线程优选] {best} 与 {alternative} 线程输出不一致，保留 {best} 线程");
 					break;
 				}
-				if (StopProbe()) break;
 				double a1 = MeasureProbeMs(referenceNet, input, side, 1, ct);
+				if (StopProbe()) return best;
 				double b1 = MeasureProbeMs(trial, input, side, 1, ct);
-				if (StopProbe() || b1 >= a1)
+				if (StopProbe()) return best;
+				if (b1 >= a1)
 				{
 					AppDebug.LogD($"[线程优选] {best} 线程 {a1:0.0} ms，{alternative} 线程 {b1:0.0} ms，保留 {best} 线程");
 					break;
 				}
 				double b2 = MeasureProbeMs(trial, input, side, 1, ct);
+				if (StopProbe()) return best;
 				double a2 = MeasureProbeMs(referenceNet, input, side, 1, ct);
-				bool accept = !StopProbe() && UpscaleCpuPolicy.PreferCandidate(a1, a2, b1, b2);
+				if (StopProbe()) return best;
+				bool accept = UpscaleCpuPolicy.PreferCandidate(a1, a2, b1, b2);
 				AppDebug.LogD($"[线程优选] {side}×{side}，{best} 线程 {a1:0.0}/{a2:0.0} ms，{alternative} 线程 {b1:0.0}/{b2:0.0} ms，采用 {(accept ? alternative : best)} 线程");
 				if (!accept) break;
 				best = alternative;
@@ -1220,7 +1954,7 @@ public static class UpscaleService
 				referenceNet = trial;
 				trial = null;
 			}
-			if (!timedOut && !StopProbe())
+			if (!StopProbe())
 			{
 				lock (_cpuThreadCacheLock)
 				{
@@ -1254,7 +1988,7 @@ public static class UpscaleService
 			// net serves every edge shape, so odd edges cannot grow the pool.
 			bool warm = _compactCache && !gpu && !runner.Model.ResidualAdd && _cpuPoolShape == (w, h);
 			tuple = (gpu ? (mixed ? 3 : BackendSlot(true, runner.GpuFp16)) : -threads,
-				runner.Model.Key + (runner.NativeScale == 2 ? "#x2" : runner.NativeScale == 3 ? "#x3" : ""),
+				runner.NcnnParam,
 				_compactCache && !warm ? 0 : w, _compactCache && !warm ? 0 : h);
 			if (_ncnnNets.TryGetValue(tuple, out NcnnNet value)) return value;
 			disablePool = !warm && (_compactCache || runner.Model.ResidualAdd) && !gpu;
@@ -1264,6 +1998,11 @@ public static class UpscaleService
 		NcnnNet ncnnNet = NcnnNet.Create(runner.NcnnParam, runner.NcnnBin, threads,
 			gpu, registerRifeWarp: false, runner.GpuFp16, useSharedPipelineCache: true,
 			disableLocalPool: disablePool, gpuMixed: mixed);
+		if (gpu && !ncnnNet.VulkanActive)
+		{
+			ncnnNet.Dispose();
+			throw new InvalidOperationException("Vulkan 实帧建网未启用 GPU");
+		}
 		lock (_lock)
 		{
 			if (_ncnnNets.TryGetValue(tuple, out NcnnNet existing))
@@ -1290,6 +2029,33 @@ public static class UpscaleService
 		}
 	}
 
+	public static int ClearBackendCaches()
+	{
+		int removed = History.Clear();
+		foreach (string path in new[] { NpuCachePath(), BackendCachePath(), CpuThreadCachePath() })
+		{
+			try
+			{
+				if (File.Exists(path))
+				{
+					File.Delete(path);
+					removed++;
+				}
+			}
+			catch
+			{
+			}
+		}
+		lock (_cpuThreadCacheLock)
+		{
+			_cpuThreadCache.Clear();
+			_cpuThreadCacheLoaded = false;
+		}
+		ResetSession();
+		AppDebug.Log($"已重置超分推理测速缓存（删除 {removed} 个文件）");
+		return removed;
+	}
+
 	public static void ResetSession()
 	{
 		lock (_lock)
@@ -1307,6 +2073,7 @@ public static class UpscaleService
 	private static void DropCachedNets()
 	{
 		_gateDead.Clear();
+		_npuGateDead.Clear();
 		_gpuGateDead = false;
 		_runner = null;
 		_runnerX2 = null;
@@ -1314,15 +2081,27 @@ public static class UpscaleService
 		_runnerKey = "";
 		_runnerX2Key = "";
 		_runnerX3Key = "";
+		_gpuAuxRunner = null;
+		_gpuAuxRunnerX2 = null;
+		_gpuAuxRunnerX3 = null;
+		_gpuAuxRunnerKey = "";
+		_gpuAuxRunnerX2Key = "";
+		_gpuAuxRunnerX3Key = "";
 		foreach (NcnnNet value in _ncnnNets.Values)
 		{
 			_retired.Add(value);
 		}
 		_ncnnNets.Clear();
 		_netOrder.Clear();
+		foreach (NpuNet value in _npuNets.Values)
+		{
+			_retiredNpu.Add(value);
+		}
+		_npuNets.Clear();
+		_npuNetOrder.Clear();
 	}
 
-	private static void RetireNets()
+	private static void RetireNets(bool includeNpu = true)
 	{
 		lock (_lock)
 		{
@@ -1332,18 +2111,41 @@ public static class UpscaleService
 			}
 			_ncnnNets.Clear();
 			_netOrder.Clear();
+			if (!includeNpu) return;
+			foreach (NpuNet value in _npuNets.Values)
+			{
+				_retiredNpu.Add(value);
+			}
+			_npuNets.Clear();
+			_npuNetOrder.Clear();
 		}
 	}
 
 	private static void FlushRetired(bool betweenTiles = false)
 	{
 		List<NcnnNet> list = null;
+		List<NpuNet> npuList = null;
 		lock (_lock)
 		{
-			if (_inFlight == (betweenTiles ? 1 : 0) && _retired.Count > 0)
+			if (_inFlight == (betweenTiles ? 1 : 0))
 			{
-				list = new List<NcnnNet>(_retired);
-				_retired.Clear();
+				if (_retired.Count > 0)
+				{
+					list = new List<NcnnNet>(_retired);
+					_retired.Clear();
+				}
+				if (_retiredNpu.Count > 0)
+				{
+					npuList = new List<NpuNet>(_retiredNpu);
+					_retiredNpu.Clear();
+				}
+			}
+		}
+		if (npuList != null)
+		{
+			foreach (NpuNet item in npuList)
+			{
+				try { item.Dispose(); } catch { }
 			}
 		}
 		if (list == null)
@@ -1385,7 +2187,7 @@ public static class UpscaleService
 		return "关";
 	}
 
-	public static async Task<(int w, int h)> UpscaleAsync(string input, string output, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, bool jpeg = false, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = ComposeBudgetBytes, BlurRepairMode blurRepairMode = BlurRepairMode.Auto)
+	public static async Task<(int w, int h)> UpscaleAsync(string input, string output, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, bool jpeg = false, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = ComposeBudgetBytes, BlurRepairMode blurRepairMode = BlurRepairMode.Auto, UpscaleRunner? runnerOverride = null)
 	{
 		lock (_lock)
 		{
@@ -1396,14 +2198,30 @@ public static class UpscaleService
 		{
 			var result = await Task.Run(async () =>
 			{
+				if (runnerOverride == null)
+				{
+					JobMetrics.SetHint("");
+					JobMetrics.Stage("准备图片模型");
+				}
 				double clampedScale = ClampModelScale(scale, modelIndex, video: false);
 				using var src = DecodeForProcessing(input, clampedScale, maxOutputSide, maxComposeBytes);
 				var plan = PlanPhoto(src, clampedScale, blurRepairMode, ct, ModelList[Math.Clamp(modelIndex < 0 ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)].NativeScale);
-				runner = await GetRunnerAsync(clampedScale, modelIndex, ct, preferNative4x: plan?.ApplyPreScale == true);
-				using var bmp = RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, maxOutputSide, blurRepairMode, plan);
-				ct.ThrowIfCancellationRequested();
+				bool canUseOverride = runnerOverride != null && (plan?.ApplyPreScale != true || runnerOverride.NativeScale >= 4);
+				runner = canUseOverride
+					? runnerOverride
+					: await GetRunnerAsync(clampedScale, modelIndex, ct, preferNative4x: plan?.ApplyPreScale == true);
+				bool trackMetrics = runnerOverride == null || runner.UseNpu;
+				// Do not mix a parallel batch worker or a two-pass repair with single-photo timings.
+				var buffer = new VideoTileBuffer();
+				if (runnerOverride == null && plan?.ApplyPreScale != true)
+					runner = SelectForInput(runner, buffer, src.Width, src.Height, AppSettings.PerfGear,
+						(int)Math.Round(clampedScale * 100));
+				using var bmp = RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, maxOutputSide, blurRepairMode, plan, trackMetrics, buffer);
+				JobPause.Wait(ct);
+				if (runnerOverride == null) JobMetrics.Stage("保存图片");
 				progress?.Report((99, "保存…"));
 				SaveBmp(bmp, output, jpeg);
+				if (!ct.IsCancellationRequested) SaveTiming(buffer);
 				return (bmp.Width, bmp.Height);
 			}, ct);
 			progress?.Report((100, "完成"));
@@ -1411,7 +2229,7 @@ public static class UpscaleService
 		}
 		finally
 		{
-			if (runner != null && runner.Model.LargeWorkspace)
+			if (runner != null && runner.Model.LargeWorkspace && Volatile.Read(ref _inFlight) <= 1)
 			{
 				// Release large RRDB and Real-CUGAN workspaces before the next image.
 				RetireNets();
@@ -1441,7 +2259,7 @@ public static class UpscaleService
 		}
 		finally
 		{
-			if (runner != null && runner.Model.LargeWorkspace)
+			if (runner != null && runner.Model.LargeWorkspace && Volatile.Read(ref _inFlight) <= 1)
 			{
 				RetireNets();
 			}
@@ -1467,7 +2285,10 @@ public static class UpscaleService
 			// Use the native 2x/3x network when available. Each tile is
 			// composited directly at the approved resolution, including 1x.
 			double runnerScale = target.UseX2 ? 2.0 : target.UseX3 ? 3.0 : 4.0;
-			var runner = await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(false);
+			tileBuffer ??= new VideoTileBuffer();
+			var runner = tileBuffer.SelectedRunner ??= SelectForInput(
+				await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(false),
+				tileBuffer, frame.Width, frame.Height, JobThrottle.ActiveGear, (int)runnerScale);
 			double factor = Math.Clamp(ClampScale(scale), 1.0, runner.NativeScale);
 			return RunCoreInner(frame, factor, runner, opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp,
 				opt.Dehaze, opt.Detail, opt.Deblur, progress, ct, videoTarget: target, tileBuffer: tileBuffer, nextFrame: nextFrame, videoTileSize: opt.UpscaleTileSize);
@@ -1610,7 +2431,7 @@ public static class UpscaleService
 	/// 自动按模糊程度选比例，固定缩放绕过检测，关闭时直接超分。
 	/// 透明图 Alpha 只在最终输出尺寸按原始 Alpha 合成一次。
 	/// </summary>
-	private static SKBitmap RunCoreOnBitmap(SKBitmap src, double requested, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int maxOutputSide, BlurRepairMode blurRepairMode, BlurPreScalePlan? plan)
+	private static SKBitmap RunCoreOnBitmap(SKBitmap src, double requested, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int maxOutputSide, BlurRepairMode blurRepairMode, BlurPreScalePlan? plan, bool trackMetrics = true, VideoTileBuffer? buffer = null)
 	{
 		int width = src.Width;
 		int height = src.Height;
@@ -1618,7 +2439,7 @@ public static class UpscaleService
 		if (plan != null) LogBlurPlan(runner, plan, blurRepairMode);
 		if (plan != null && plan.ApplyPreScale)
 		{
-			return RunBlurPlan(src, plan, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, out _, out _);
+			return RunBlurPlan(src, plan, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, out _, out _, trackMetrics);
 		}
 		double num = EffectiveScale(width, height, req, maxOutputSide);
 		(int, int) result = OutSize(width, height, num);
@@ -1627,7 +2448,7 @@ public static class UpscaleService
 			AppDebug.LogD($"输出尺寸: {result.Item1}×{result.Item2} · 模型 {runner.NativeScale}x" + ((num < req - 1E-06) ? $" · 受输出上限 {(maxOutputSide > 0 ? maxOutputSide.ToString() : "无")}px 限制" : "") + ((requested > (double)runner.NativeScale) ? " · 超出模型上限的部分是插值" : ""));
 			progress?.Report((3, $"输出 {result.Item1}×{result.Item2}"));
 		}
-		SKBitmap bmp = RunCoreInner(src, num, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct);
+		SKBitmap bmp = RunCoreInner(src, num, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, tileBuffer: buffer, trackMetrics: trackMetrics);
 		return bmp;
 	}
 
@@ -1652,7 +2473,7 @@ public static class UpscaleService
 		}
 	}
 
-	private static unsafe SKBitmap RunBlurPlan(SKBitmap originalSrc, BlurPreScalePlan plan, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, out int outW, out int outH)
+	private static unsafe SKBitmap RunBlurPlan(SKBitmap originalSrc, BlurPreScalePlan plan, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, out int outW, out int outH, bool trackMetrics = true)
 	{
 		string stepText = plan.Step2Enabled
 			? $"；Step2 {plan.Step2Scale:0.##}× → {plan.OutputWidth}×{plan.OutputHeight}"
@@ -1663,7 +2484,7 @@ public static class UpscaleService
 		{
 			ct.ThrowIfCancellationRequested();
 			return RunCoreInner(source, (double)w / source.Width, runner, denoise, clarity, sharpen,
-				unsharp, dehaze, detail, deblur, progress, ct, skipEnhance: true, imageTarget: (w, h));
+				unsharp, dehaze, detail, deblur, progress, ct, skipEnhance: true, imageTarget: (w, h), trackMetrics: trackMetrics);
 		}
 		SKBitmap step1;
 		using (var small = ResizeTo(originalSrc, plan.PreScaleInputWidth, plan.PreScaleInputHeight))
@@ -1764,7 +2585,7 @@ public static class UpscaleService
 
 	private static long _tileLayoutLogKey;
 
-	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, SKBitmap? nextFrame = null, int videoTileSize = 0)
+	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, SKBitmap? nextFrame = null, int videoTileSize = 0, bool trackMetrics = true)
 	{
 		int width = src.Width;
 		int height = src.Height;
@@ -1780,6 +2601,7 @@ public static class UpscaleService
 		long canvases = canvasBytes * (flag ? 3 : 2);
 		tileBuffer ??= new VideoTileBuffer();
 		tileBuffer.StartFrame();
+		var timing = tileBuffer.Trial != null ? JobThrottle.TimingSnapshot() : default;
 		int cap = DeviceCapabilities.TileInput;
 		if (runner.Model.TileInputCap > 0) cap = Math.Min(cap, runner.Model.TileInputCap);
 		long? available = MemoryGuard.AvailableBytes(refresh: videoTarget == null || videoTarget.SoftwareHevc);
@@ -1789,6 +2611,11 @@ public static class UpscaleService
 				videoTarget.Pixels, videoTarget.SoftwareHevc, videoTileSize);
 		}
 		var device = runner.UseGpu ? DeviceCapabilities.Adreno : AdrenoClass.Other;
+		if (runner.UseGpu && runner.Latency.Limit != int.MaxValue &&
+			runner.Latency.Recover(System.Environment.TickCount64,
+				JobThrottle.Resumed && !JobPause.Paused && !MemoryGuard.TrimRequested &&
+				available >= 1536L * InferenceMemoryPolicy.MiB && JobThrottle.CurrentThermalHeadroom() >= .45))
+			AppDebug.LogD("GPU 持续恢复，下一轮按设备与内存上限逐步恢复分块");
 		bool adreno = device != AdrenoClass.Other;
 		if (adreno)
 		{
@@ -1798,17 +2625,30 @@ public static class UpscaleService
 			cap = Math.Min(runner.Latency.Limit, AdrenoTilePolicy.Cap(device, cap, heavy,
 				!runner.GpuFp16 && !runner.GpuMixed, available));
 		}
-		bool cpuPool = videoTarget != null && !runner.UseGpu && !runner.Model.ResidualAdd &&
+		var maliDevice = runner.UseGpu && !adreno ? DeviceCapabilities.Mali : MaliClass.Other;
+		bool mali = maliDevice != MaliClass.Other;
+		if (mali)
+		{
+			bool heavy = runner.NativeScale >= 4 || runner.Model.VideoX2Param.Length > 0 ||
+				runner.Model.VideoX3Param.Length > 0 || runner.Model.Key == "animevideov3" || runner.Model.ResidualAdd;
+			cap = Math.Min(runner.Latency.Limit, MaliTilePolicy.Cap(maliDevice, cap, heavy,
+				!runner.GpuFp16 && !runner.GpuMixed, available));
+		}
+		bool cpuPool = videoTarget != null && !runner.UseGpu && !runner.UseNpu && !runner.Model.ResidualAdd &&
 			InferenceMemoryPolicy.UseCpuTilePool(available, videoTarget.RequiredBytes, System.Environment.Is64BitProcess,
 				MemoryGuard.TrimRequested, tileBuffer.PoolActive);
 		// Keep AnimeVideoV3's original tile grid. Changing the extent moves
 		// the feather seams and can alter decoded output even with the same model.
 		if (cpuPool) cap = Math.Min(InferenceMemoryPolicy.CpuPoolCap(available, videoTarget!.RequiredBytes,
 				runner.Model.Key == "general-x4v3" && runner.NativeScale == 2 && !videoTarget.SoftwareHevc, tileBuffer.PoolActive), cap);
-		int desiredTile = InferenceMemoryPolicy.Tile(cap, available, canvases,
-			runner.Model.LargeWorkspace, MemoryGuard.TrimRequested);
+		int desiredTile = runner.UseNpu && runner.NpuTileSide > 0
+			? runner.NpuTileSide
+			: InferenceMemoryPolicy.Tile(cap, available, canvases,
+				runner.Model.LargeWorkspace, MemoryGuard.TrimRequested);
 		int previous = tileBuffer.Window.Current;
-		int tileInput = tileBuffer.Window.Select(desiredTile, System.Environment.TickCount64);
+		int tileInput = runner.UseNpu && runner.NpuTileSide > 0
+			? runner.NpuTileSide
+			: tileBuffer.Window.Select(desiredTile, System.Environment.TickCount64);
 		bool smaller = previous > tileInput;
 		// The video path shares a dynamic net across all edge geometries.
 		bool compact = adreno || videoTarget != null || MemoryGuard.Constrained || tileInput <= 384;
@@ -1818,19 +2658,32 @@ public static class UpscaleService
 		// 4x). Leave additional context for chroma resampling and blending.
 		int margin = runner.Model.Key == "artcnn-c4f32-ds" ? 18 :
 			runner.Model.Key == "animevideov3" ? 24 : 32;
-		bool balance = cpuPool || (adreno && !runner.Model.ResidualAdd);
-		int tileW = balance ? InferenceMemoryPolicy.BalancedExtent(width, tileInput, margin) : tileInput;
-		int tileH = balance ? InferenceMemoryPolicy.BalancedExtent(height, tileInput, margin) : tileInput;
+		bool npuStaticPad = runner.UseNpu && runner.NpuTileSide > 0;
+		bool usePadded = runner.UsesPaddedGraph || npuStaticPad;
+		int npuRawTile = npuStaticPad
+			? Math.Max(64, runner.NpuTileSide - Math.Max(0, runner.Prepad) * 2)
+			: tileInput;
+		if (npuStaticPad)
+		{
+			margin = Math.Min(margin, Math.Max(8, npuRawTile / 4));
+		}
+		bool balance = !npuStaticPad && (cpuPool || (adreno && !runner.Model.ResidualAdd));
+		int tileW = npuStaticPad ? npuRawTile : (balance ? InferenceMemoryPolicy.BalancedExtent(width, tileInput, margin) : tileInput);
+		int tileH = npuStaticPad ? npuRawTile : (balance ? InferenceMemoryPolicy.BalancedExtent(height, tileInput, margin) : tileInput);
 		ConfigureCache(compact, smaller && !cpuPool, cpuPool ? (tileW, tileH) : default);
 		if (previous != tileInput || tileBuffer.PoolActive != cpuPool)
 			AppDebug.LogD($"自适应分块 {tileW}×{tileH} · 可用预算 {available >> 20} MiB · CPU 工作区复用 {cpuPool} · Adreno {device}");
 		tileBuffer.PoolActive = cpuPool;
-		// Real-CUGAN 的所有分块统一补到同一对「最大块预填充尺寸」再推理：
-		// ncnn 每个 Net 的本地池会保留峰值工作区，按块尺寸建 4 张不同尺寸的网会叠出数 GB 内存；
-		// 统一尺寸后整个作业只建 1 张网，小块多出的右侧/底部用 reflect101 补齐，输出仍裁左上 4w×4h。
+		// Real-CUGAN 及 NPU 静态分块统一补到同一对「最大块预填充尺寸」再推理：
+		// ncnn 每个 Net 的本地池会保留峰值工作区；NPU 则确保任意分辨率仅编译 1 个静态 QNN HTP 图。
 		int residNetW = 0;
 		int residNetH = 0;
-		if (runner.UsesPaddedGraph)
+		if (npuStaticPad)
+		{
+			residNetW = runner.NpuTileSide;
+			residNetH = runner.NpuTileSide;
+		}
+		else if (runner.UsesPaddedGraph)
 		{
 			int pad = Math.Max(0, runner.Prepad);
 			int align = Math.Max(1, runner.Align);
@@ -1847,7 +2700,7 @@ public static class UpscaleService
 		int num2 = width <= tileW ? 1 : 1 + (width - tileW + stepX - 1) / stepX;
 		int num3 = height <= tileH ? 1 : 1 + (height - tileH + stepY - 1) / stepY;
 		int num4 = num2 * num3;
-		if (!runner.UseGpu && !runner.Model.ResidualAdd && !runner.Model.IsPlus &&
+		if (!runner.UseNpu && !runner.UseGpu && !runner.Model.ResidualAdd && !runner.Model.IsPlus &&
 			tileBuffer.CpuThreads == 0 && num4 > 1 && (long)width * height >= 960L * 540)
 			tileBuffer.CpuThreads = SelectCpuThreads(runner, (long)width * height, ct);
 		var reuse = tileBuffer.Reuse;
@@ -1885,9 +2738,13 @@ public static class UpscaleService
 		SKBitmap sKBitmap3 = new SKBitmap(new SKImageInfo(item, item2, SKColorType.Bgra8888, SKAlphaType.Opaque));
 		// 所有分块(含直写)都覆盖完整目标矩形且输出不透明,无需先整幅清黑再覆盖一次。
 		int num7 = 0;
-		bool gpuDoubleBuffer = runner.UseGpu && num4 > 1 && !runner.UsesPaddedGraph && !runner.Model.ResidualAdd &&
-			InferenceMemoryPolicy.AllowGpuDoubleBuffer(available, MemoryGuard.TrimRequested,
-				(long)tileW * tileH * nativeScale * nativeScale * 3L * sizeof(float));
+		long extraTileBytes = (usePadded
+			? (long)residNetW * residNetH * nativeScale * nativeScale * 3L * sizeof(float)
+			: (long)tileW * tileH * nativeScale * nativeScale * 3L * sizeof(float))
+			+ (runner.ResidualAdd ? (long)tileW * tileH * 3L * sizeof(float) : 0L);
+		bool asyncComposite = (runner.UseGpu || runner.UseNpu) && num4 > 1 &&
+			InferenceMemoryPolicy.AllowAsyncTileComposite(available, MemoryGuard.TrimRequested, extraTileBytes, runner.UseNpu || usePadded);
+		int jobGear = videoTarget == null ? AppSettings.PerfGear : JobThrottle.ActiveGear;
 		Task? pendingComposite = null;
 		void WaitPendingComposite()
 		{
@@ -1905,6 +2762,8 @@ public static class UpscaleService
 		}
 		try
 		{
+			if (sKBitmap3.GetPixels() == 0 || sKBitmap3.RowBytes < (long)item * 4)
+				throw new InvalidOperationException("超分画布像素缓冲无效");
 			// 分块绘制共用一个光栅画布和画笔;直接写入路径不经过 Skia。
 			using SKCanvas sKCanvas3 = new SKCanvas(sKBitmap3);
 			using SKPaint sKPaint3 = new SKPaint
@@ -1912,15 +2771,24 @@ public static class UpscaleService
 				FilterQuality = SKFilterQuality.High
 			};
 			bool directNative = videoTarget != null && item == width * nativeScale && item2 == height * nativeScale;
+			bool photo = videoTarget == null;
+			double completedPhotoMs = 0;
+			bool advise = photo && trackMetrics && runner.Model.IsPlus;
+			if (photo && trackMetrics) JobMetrics.Stage("图片分块推理");
 			try
 			{
 				for (int i = 0; i < num3; i++)
 				{
 					for (int j = 0; j < num2; j++)
 					{
-						ct.ThrowIfCancellationRequested();
+						if (photo) JobPause.Wait(ct);
+						else ct.ThrowIfCancellationRequested();
 						MemoryGuard.Require(48L << 20, "超分分块", refresh: false);
-						JobMetrics.SetTile(num7 + 1, num4);
+						if (photo && trackMetrics) JobMetrics.SetTile(num7 + 1, num4, completedPhotoMs);
+						else if (trackMetrics) JobMetrics.SetTile(num7 + 1, num4);
+						tileBuffer.GpuCompletedAt = 0;
+						long pausedAtStart = photo && trackMetrics ? JobPause.TotalPausedMs : 0;
+						double inferenceAtStart = tileBuffer.InferenceMs;
 						long tileStart = Stopwatch.GetTimestamp();
 						int num8 = j * stepX;
 						int num9 = i * stepY;
@@ -1929,10 +2797,10 @@ public static class UpscaleService
 						int slot = i * num2 + j;
 						// Release optional working sets at a safe point between calls.
 						// Keep the current frame's coordinates, then shrink the next frame.
-						if (gpuDoubleBuffer && (MemoryGuard.Constrained || !runner.UseGpu))
+						if (asyncComposite && (MemoryGuard.Constrained || (!runner.UseGpu && !runner.UseNpu)))
 						{
 							WaitPendingComposite();
-							gpuDoubleBuffer = false;
+							asyncComposite = false;
 							tileBuffer.TrimAlt();
 						}
 						if (videoTarget != null && (tileBuffer.PoolActive || canCompare) && MemoryGuard.Constrained)
@@ -1952,7 +2820,6 @@ public static class UpscaleService
 							WaitPendingComposite();
 							JobPause.Wait(ct);
 						}
-						if (runner.UsesPaddedGraph) WaitPendingComposite();
 						using (SKBitmap sKBitmap4 = new SKBitmap())
 						{
 							// 共享只读源像素，沿实际行跨度读取，不再为每个块分配和绘制一份副本。
@@ -1965,13 +2832,14 @@ public static class UpscaleService
 							float[]? planes = null;
 							float[]? residual = null;
 							float[]? rawPlanes = null;
+							bool outputIsNhwc = false;
 							int outW = 0;
 							int outH = 0;
 							int tileRawW = 0;
 							int tileRawH = 0;
-							if (runner.UsesPaddedGraph)
+							if (!hit && usePadded)
 							{
-								residual = RunResidualTileInference(sKBitmap4, runner, num31, text, progress, ct, residNetW, residNetH, tileBuffer, out tileRawW, out tileRawH, out rawPlanes, out outW, out outH);
+								residual = RunResidualTileInferenceCore(sKBitmap4, runner, num31, text, progress, ct, residNetW, residNetH, tileBuffer, out tileRawW, out tileRawH, out rawPlanes, out outputIsNhwc, out outW, out outH, tightenEdges, WaitPendingComposite, asyncComposite, videoTarget != null, jobGear);
 							}
 							else if (!hit)
 							{
@@ -2019,7 +2887,8 @@ public static class UpscaleService
 							bool capturedHit = hit;
 							bool capturedKeep = keep;
 							bool capturedResidual = runner.ResidualAdd;
-							bool capturedPadded = runner.UsesPaddedGraph;
+							bool capturedPadded = usePadded;
+							bool capturedNhwc = outputIsNhwc;
 							int capturedOutW = outW;
 							int capturedOutH = outH;
 							int capturedRawW = tileRawW;
@@ -2050,16 +2919,28 @@ public static class UpscaleService
 									((capturedPadded && capturedOutW >= capturedRawW * nativeScale && capturedOutH >= capturedRawH * nativeScale) ||
 									 (!capturedPadded && capturedOutW == num10 * nativeScale && capturedOutH == num11 * nativeScale)))
 								{
-									WritePlanesRegion(capturedPadded ? capturedResid! : capturedPlanes!, capturedOutW, capturedOutH, sKBitmap3, num27, num28,
-										num23 * nativeScale, num24 * nativeScale,
-										(num25 - num23) * nativeScale, (num26 - num24) * nativeScale);
+									float[] srcBuf = capturedPadded ? capturedResid! : capturedPlanes!;
+									if (capturedNhwc)
+									{
+										WriteNhwcRegion(srcBuf, capturedOutW, capturedOutH, sKBitmap3, num27, num28,
+											num23 * nativeScale, num24 * nativeScale,
+											(num25 - num23) * nativeScale, (num26 - num24) * nativeScale);
+									}
+									else
+									{
+										WritePlanesRegion(srcBuf, capturedOutW, capturedOutH, sKBitmap3, num27, num28,
+											num23 * nativeScale, num24 * nativeScale,
+											(num25 - num23) * nativeScale, (num26 - num24) * nativeScale);
+									}
 								}
 								else if (!capturedHit)
 								{
 									using SKBitmap tile = capturedResidual
 										? ComposeCuganResidual(capturedRaw!, capturedRawW, capturedRawH, capturedResid!, capturedOutW, capturedOutH)
 										: capturedPadded
-											? BitmapFromPlanesRegion(capturedResid!, capturedOutW, capturedOutH, capturedRawW * nativeScale, capturedRawH * nativeScale)
+											? (capturedNhwc
+												? BitmapFromNhwcRegion(capturedResid!, capturedOutW, capturedOutH, capturedRawW * nativeScale, capturedRawH * nativeScale)
+												: BitmapFromPlanesRegion(capturedResid!, capturedOutW, capturedOutH, capturedRawW * nativeScale, capturedRawH * nativeScale))
 											: BitmapFromPlanes(capturedPlanes!, capturedOutW, capturedOutH);
 									sKCanvas3.DrawBitmap(tile,
 										new SKRect(num23 * nativeScale, num24 * nativeScale, num25 * nativeScale, num26 * nativeScale),
@@ -2076,7 +2957,7 @@ public static class UpscaleService
 									BlendFeather(sKBitmap3, num27, num28, num29, num30, seamX, seamY, featherOldTop, featherOldLeft);
 								}
 							}
-							if (gpuDoubleBuffer && runner.UseGpu && !hit && !runner.UsesPaddedGraph && (slot < num4 - 1))
+							if (asyncComposite && (runner.UseGpu || runner.UseNpu) && !hit && (slot < num4 - 1))
 							{
 								tileBuffer.SwapOutputSlot();
 								pendingComposite = Task.Run(Composite);
@@ -2086,9 +2967,27 @@ public static class UpscaleService
 								Composite();
 							}
 						}
-						int gear = videoTarget == null ? AppSettings.PerfGear : JobThrottle.ActiveGear;
+						if (advise && JobMetrics.SlowPhotoAdvice(runner.Model.IsPlus, num4,
+							tileBuffer.InferenceCalls, tileBuffer.InferenceMs) is { } hint)
+						{
+							JobMetrics.SetHint(hint);
+							AppDebug.LogD(hint);
+							advise = false;
+						}
+						int gear = photo ? AppSettings.PerfGear : JobThrottle.ActiveGear;
 						if (gear < 3)
-							JobThrottle.AfterTile(gear, Stopwatch.GetElapsedTime(tileStart).TotalMilliseconds, ct);
+						{
+							bool gpuGap = photo && slot + 1 < num4 && tileBuffer.GpuCompletedAt != 0;
+							JobThrottle.AfterTile(gear, Stopwatch.GetElapsedTime(tileStart).TotalMilliseconds, ct,
+								gpuGap ? tileBuffer.GpuCallMs : 0,
+								gpuGap ? Stopwatch.GetElapsedTime(tileBuffer.GpuCompletedAt).TotalMilliseconds : 0);
+						}
+						if (photo && trackMetrics)
+						{
+							double elapsed = Stopwatch.GetElapsedTime(tileStart).TotalMilliseconds;
+							completedPhotoMs += Math.Max(tileBuffer.InferenceMs - inferenceAtStart,
+								elapsed - (JobPause.TotalPausedMs - pausedAtStart));
+						}
 						num7++;
 						if (num4 > 1)
 						{
@@ -2123,8 +3022,11 @@ public static class UpscaleService
 		}
 		finally
 		{
-			JobMetrics.SetTile(0, 0);
+			if (trackMetrics) JobMetrics.SetTile(0, 0);
 		}
+		if (tileBuffer.Trial is { } trial && trial.Device == runner.Device &&
+			timing.Accept(JobThrottle.TimingSnapshot(), ct.IsCancellationRequested, tileBuffer.InferenceCalls, num4))
+			trial.Observe(tileBuffer.InferenceMs, width, height);
 		SKBitmap bmp = sKBitmap3;
 		// 目标画布就是 item×item2,这里只是兜底(理论上永远不触发);保留以防尺寸约定被后续改动破坏。
 		if (bmp.Width != item || bmp.Height != item2)
@@ -2144,55 +3046,162 @@ public static class UpscaleService
 	private static float[] InferChecked(UpscaleRunner runner, float[] input, int width, int height,
 		VideoTileBuffer buffer, CancellationToken ct, out int resultW, out int resultH,
 		int rawW = 0, int rawH = 0, Action? beforeFallback = null)
+		=> InferCheckedCore(runner, input, width, height, buffer, ct, out resultW, out resultH, out _, rawW, rawH, beforeFallback, useOutputBuffer: false, inputIsNhwc: false, video: true, perfGear: JobThrottle.ActiveGear);
+
+	private static float[] InferCheckedCore(UpscaleRunner runner, float[] input, int width, int height,
+		VideoTileBuffer buffer, CancellationToken ct, out int resultW, out int resultH, out bool outputIsNhwc,
+		int rawW = 0, int rawH = 0, Action? beforeFallback = null,
+		bool useOutputBuffer = false, bool inputIsNhwc = false, bool video = true, int perfGear = 2)
 	{
-		bool paddedGraph = runner.UsesPaddedGraph;
 		bool residual = runner.ResidualAdd;
+		outputIsNhwc = false;
 		for (int attempt = 0; ; attempt++)
 		{
 			ct.ThrowIfCancellationRequested();
-			bool gpu = runner.UseGpu;
+			bool npu = runner.UseNpu;
+			bool paddedGraph = runner.UsesPaddedGraph || npu || rawW > 0;
+			bool gpu = !npu && runner.UseGpu;
+			bool passBuffer = npu || useOutputBuffer || !paddedGraph;
 			try
 			{
+				if (npu)
+				{
+					using var npuGuard = new UpscaleNpuWatch(runner.Model.Key);
+					var net = NpuForSize(width, height, runner, video, perfGear);
+					ct.ThrowIfCancellationRequested();
+					long start = Stopwatch.GetTimestamp();
+					float[] output;
+					int channels;
+					if (inputIsNhwc && net.SupportsNhwc)
+					{
+						output = net.RunNhwc(input, width, height, 3, out resultW, out resultH, out channels, passBuffer ? buffer : null);
+						outputIsNhwc = true;
+					}
+					else
+					{
+						if (inputIsNhwc)
+						{
+							float[] nchw = buffer.AcquireInput(checked(width * height * 3));
+							NhwcPixelLayout.NhwcToNchw(input, width, height, nchw);
+							input = nchw;
+							inputIsNhwc = false;
+						}
+						output = net.Run(input, width, height, 3, out resultW, out resultH, out channels, passBuffer ? buffer : null);
+						outputIsNhwc = false;
+					}
+					ct.ThrowIfCancellationRequested();
+					double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
+					buffer.RecordTile(elapsed);
+					if (paddedGraph)
+					{
+						ValidateCuganOutput(output, resultW, resultH, channels, rawW, rawH, width, height, runner.NativeScale);
+					}
+					else if (channels != 3 || resultW != width * runner.NativeScale || resultH != height * runner.NativeScale)
+					{
+						throw new InvalidOperationException($"NPU 输出形状异常: {resultW}×{resultH}×{channels}");
+					}
+					ReadOnlySpan<float> outSlice = output.AsSpan(0, checked(resultW * resultH * channels));
+					string? npuBad = residual
+						? GpuQualify.InspectResidualTile(outSlice)
+						: GpuQualify.InspectTile(outSlice);
+					if (npuBad != null) throw new InvalidOperationException("NPU 输出不合格: " + npuBad);
+					return output;
+				}
+				// A parallel renderer may have disabled the NPU after NHWC preparation.
+				if (inputIsNhwc)
+				{
+					float[] nchw = buffer.AcquireInput(checked(width * height * 3));
+					NhwcPixelLayout.NhwcToNchw(input, width, height, nchw);
+					input = nchw;
+					inputIsNhwc = false;
+				}
 				bool watch = gpu && DeviceCapabilities.Adreno != AdrenoClass.Other;
+				bool watchMali = gpu && !watch && DeviceCapabilities.Mali != MaliClass.Other;
 				using var guard = watch ? new UpscaleGpuWatch(runner.Model.Key) : null;
-				var net = NcnnForSize(width, height, runner, buffer.CpuThreads);
+				var ncnnNet = NcnnForSize(width, height, runner, buffer.CpuThreads);
 				ct.ThrowIfCancellationRequested();
-				long start = Stopwatch.GetTimestamp();
-				float[] output = net.Run(input, width, height, 3, out resultW, out resultH,
-					out int channels, paddedGraph ? null : buffer);
+				bool wasForeground = JobThrottle.Resumed;
+				long bgEpoch = JobThrottle.BackgroundTransitions;
+				long pausedBefore = JobPause.TotalPausedMs;
+				long nStart = Stopwatch.GetTimestamp();
+				float[] nOutput = ncnnNet.Run(input, width, height, 3, out resultW, out resultH,
+					out int nChannels, passBuffer ? buffer : null);
+				outputIsNhwc = false;
 				ct.ThrowIfCancellationRequested();
-				double elapsed = Stopwatch.GetElapsedTime(start).TotalMilliseconds;
-				buffer.RecordTile(elapsed);
-				if (watch && runner.Latency.Observe(Math.Max(width, height), elapsed))
-					AppDebug.Log($"超分 GPU 单块耗时 {elapsed:0} ms，下次绘制时分块上限调整为 {runner.Latency.Limit}");
+				double nElapsed = Stopwatch.GetElapsedTime(nStart).TotalMilliseconds;
+				buffer.RecordTile(nElapsed);
+				if (gpu && nElapsed >= 250)
+				{
+					buffer.GpuCompletedAt = Stopwatch.GetTimestamp();
+					buffer.GpuCallMs = nElapsed;
+				}
+				bool disturbed = !wasForeground || !JobThrottle.Resumed
+					|| JobThrottle.BackgroundTransitions != bgEpoch
+					|| JobPause.Paused || JobPause.TotalPausedMs != pausedBefore;
+				if (watch || watchMali)
+				{
+					if (runner.Latency.Observe(Math.Max(width, height), nElapsed, disturbed))
+						AppDebug.Log($"超分 GPU 单块耗时 {nElapsed:0} ms，下次绘制时分块上限调整为 {runner.Latency.Limit}");
+					else if (disturbed && nElapsed >= 1500)
+						AppDebug.LogD($"超分 GPU 单块耗时 {nElapsed:0} ms（期间切后台或暂停，跳过分块收缩）");
+				}
 				string? bad;
+				ReadOnlySpan<float> nOutSlice = nOutput.AsSpan(0, checked(resultW * resultH * nChannels));
 				if (paddedGraph)
 				{
-					ValidateCuganOutput(output, resultW, resultH, channels, rawW, rawH, width, height, runner.NativeScale);
+					ValidateCuganOutput(nOutput, resultW, resultH, nChannels, rawW, rawH, width, height, runner.NativeScale);
 					bad = residual
-						? GpuQualify.InspectResidual(output)
-						: GpuQualify.InspectTile(output.AsSpan(0, checked(resultW * resultH * channels)));
+						? GpuQualify.InspectResidualTile(nOutSlice)
+						: GpuQualify.InspectTile(nOutSlice);
 				}
 				else
 				{
-					if (channels != 3 || resultW != width * runner.NativeScale || resultH != height * runner.NativeScale)
-						throw new InvalidOperationException($"超分输出形状异常: {resultW}×{resultH}×{channels}");
-					bad = GpuQualify.InspectTile(output.AsSpan(0, checked(resultW * resultH * channels)));
+					if (nChannels != 3 || resultW != width * runner.NativeScale || resultH != height * runner.NativeScale)
+						throw new InvalidOperationException($"超分输出形状异常: {resultW}×{resultH}×{nChannels}");
+					bad = GpuQualify.InspectTile(nOutSlice);
 				}
 				if (bad != null) throw new InvalidOperationException("超分输出不合格: " + bad);
-				return output;
+				return nOutput;
 			}
-			catch (Exception ex) when (gpu && attempt == 0 && ex is InvalidOperationException or ExternalException)
+			catch (Exception ex) when (npu && attempt == 0 && ex is InvalidOperationException or ExternalException
+				or IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException
+				or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+			{
+				ct.ThrowIfCancellationRequested();
+				beforeFallback?.Invoke();
+				runner.UseNpu = false;
+				runner.UseGpu = false;
+				runner.TimingKey = "";
+				runner.GpuMixed = false;
+				outputIsNhwc = false;
+				string runnerVariant = runner.NativeScale == 2 ? "#x2" : runner.NativeScale == 3 ? "#x3" : "#native";
+				_npuGateDead[NpuGateKey(runner.Model, runnerVariant)] = "NPU 实际分块推理失败";
+				buffer.Trial = null;
+				buffer.Reuse.Clear();
+				if (Volatile.Read(ref _inFlight) <= 1)
+				{
+					RetireNets();
+					FlushRetired(betweenTiles: true);
+				}
+				AppDebug.Log($"超分 NPU 异常（{width}×{height}，{ex.GetType().Name}），切换 CPU 重算当前块");
+			}
+			catch (Exception ex) when (gpu && ex is InvalidOperationException or ExternalException)
 			{
 				ct.ThrowIfCancellationRequested();
 				beforeFallback?.Invoke();
 				runner.UseGpu = false;
+				runner.TimingKey = "";
 				runner.GpuMixed = false;
+				outputIsNhwc = false;
 				_gateDead[GateKey(runner.Model)] = "GPU 实际分块推理失败";
+				buffer.Trial = null;
 				_gpuGateDead = true;
 				buffer.Reuse.Clear();
-				RetireNets();
-				FlushRetired(betweenTiles: true);
+				if (Volatile.Read(ref _inFlight) <= 1)
+				{
+					RetireNets();
+					FlushRetired(betweenTiles: true);
+				}
 				AppDebug.Log($"超分 GPU 异常（{width}×{height}，{ex.GetType().Name}），切换 CPU 重算当前块");
 			}
 		}
@@ -2202,7 +3211,7 @@ public static class UpscaleService
 	{
 		int width = src.Width;
 		int height = src.Height;
-		int num = 3 * height * width;
+		int num = checked(3 * height * width);
 		float[] array = tileBuffer.AcquireInput(num);
 		FillPixelArray(src, array, width, height);
 		JobPause.Wait(ct);
@@ -2216,9 +3225,9 @@ public static class UpscaleService
 		int resultW = 0;
 		int resultH = 0;
 		float[] result = null!;
-		using (new Timer(delegate
+		using (progress == null ? null : new Timer(delegate
 		{
-			progress?.Report((hbPct, hbText));
+			try { progress.Report((hbPct, hbText)); } catch (ObjectDisposedException) { }
 		}, null, 2000, 2000))
 		{
 			result = InferChecked(runner, array, width, height, tileBuffer, ct, out resultW, out resultH, beforeFallback: beforeFallback);
@@ -2239,8 +3248,11 @@ public static class UpscaleService
 			return null;
 		}
 		int stride = bmp.RowBytes;
+		if (x < 0 || y < 0 || x > bmp.Width - w || y > bmp.Height - h || stride < 4L * bmp.Width)
+			throw new InvalidOperationException("羽化区域超出画布");
 		byte[] data = buffer.Feather(horizontal, checked(w * h * 4));
 		byte* pixels = (byte*)bmp.GetPixels();
+		if (pixels == null) throw new InvalidOperationException("羽化画布不可用");
 		fixed (byte* dstBase = data)
 		{
 			for (int row = 0; row < h; row++)
@@ -2267,6 +3279,11 @@ public static class UpscaleService
 		int topH = (oldTop != null) ? (seamY - ty0) : 0;
 		int leftW = (oldLeft != null) ? (seamX - tx0) : 0;
 		int leftY0 = Math.Max(ty0, seamY);
+		if (pixels == null || tx0 < 0 || ty0 < 0 || tx1 > target.Width || ty1 > target.Height ||
+			stride < 4L * target.Width || seamX < tx0 || seamX > tx1 || seamY < ty0 || seamY > ty1 ||
+			(oldTop != null && oldTop.Length < 4L * w * topH) ||
+			(oldLeft != null && oldLeft.Length < 4L * leftW * (ty1 - leftY0)))
+			throw new InvalidOperationException("羽化区域或旧像素缓冲无效");
 		float topDen = Math.Max(1, seamY - ty0);
 		float leftDen = Math.Max(1, seamX - tx0);
 		// 只遍历真正参与混合的上/左重叠带，不再对每个块扫整幅目标矩形后逐像素跳过。
@@ -2354,11 +3371,13 @@ public static class UpscaleService
 	}
 
 	/// <summary>
-	/// Real-CUGAN up4x-denoise3x 专用块推理：
-	/// 19px Reflect101 预填充 + 奇数右/底补 1px 偶对齐；模型输出是残差 Δ，
-	/// 校验后裁取左上 4w×4h 与最近邻 4× 源图相加 clamp/half-up，绝不能直接当图像输出。
+	/// Real-CUGAN up4x-denoise3x / NPU 静态分块专用块推理：
+	/// 19px Reflect101 预填充 + 奇数右/底补 1px 偶对齐；LiteRT 路径优先直通 NHWC。
 	/// </summary>
-	private static float[] RunResidualTileInference(SKBitmap src, UpscaleRunner runner, int hbPct, string hbText, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int netW, int netH, VideoTileBuffer tileBuffer, out int w, out int h, out float[] raw, out int outW, out int outH)
+	private static float[] RunResidualTileInference(SKBitmap src, UpscaleRunner runner, int hbPct, string hbText, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int netW, int netH, VideoTileBuffer tileBuffer, out int w, out int h, out float[] raw, out int outW, out int outH, bool tightenEdges = false)
+		=> RunResidualTileInferenceCore(src, runner, hbPct, hbText, progress, ct, netW, netH, tileBuffer, out w, out h, out raw, out _, out outW, out outH, tightenEdges);
+
+	private static float[] RunResidualTileInferenceCore(SKBitmap src, UpscaleRunner runner, int hbPct, string hbText, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int netW, int netH, VideoTileBuffer tileBuffer, out int w, out int h, out float[] raw, out bool outputIsNhwc, out int outW, out int outH, bool tightenEdges = false, Action? beforeFallback = null, bool useOutputBuffer = false, bool video = true, int perfGear = 2)
 	{
 		w = src.Width;
 		h = src.Height;
@@ -2385,54 +3404,81 @@ public static class UpscaleService
 		{
 			AppDebug.LogD($"Real-CUGAN 输入块 {w}×{h} 小于 20px，按 reflect101 镜像预填充处理");
 		}
-		int rawWidth = w;
-		int rawPlane = w * h;
-		float[] rawArr = tileBuffer.AcquireInput(rawPlane * 3);
-		FillPixelArray(src, rawArr, w, h);
+
+		// LiteRT（天玑 / Google Tensor）且非 ArtCNN / 非 Real-CUGAN 4x 残差时，直接从 BGRA 一步 Reflect101 写入 NHWC，砍掉两趟 NCHW 转置。
+		bool useNhwc = runner.UseNpu && !tightenEdges && !runner.ResidualAdd && NpuPolicy.PrefersNhwc(NativeProbe.ActiveNpuKind);
 		int padPlane = checked(runW * runH);
-		float[] padded = new float[checked(padPlane * 3)];
-		int[] xmap = new int[runW];
-		int[] ymap = new int[runH];
-		for (int x = 0; x < runW; x++)
+		float[] padded = tileBuffer.AcquirePadded(checked(padPlane * 3));
+		float[] rawArr;
+		if (useNhwc)
 		{
-			xmap[x] = Reflect101Index(x - padL, w);
+			FillNhwcPadded(src, padL, padT, runW, runH, padded);
+			rawArr = Array.Empty<float>();
 		}
-		for (int y = 0; y < runH; y++)
+		else if (!runner.ResidualAdd && padL == 0 && padT == 0 && runW == w && runH == h)
 		{
-			ymap[y] = Reflect101Index(y - padT, h);
+			// Full NCHW tiles need neither reflection nor a second RGB tensor.
+			FillPixelArray(src, padded, w, h);
+			if (tightenEdges) AnimeReconstruction.PrepareEdges(padded.AsSpan(0, padPlane * 3), w, h, ct);
+			rawArr = Array.Empty<float>();
 		}
-		int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), runH);
-		Parallel.For(0, bands, delegate(int band)
+		else
 		{
-			int y0 = (int)((long)runH * band / bands);
-			int y1 = (int)((long)runH * (band + 1) / bands);
-			for (int y = y0; y < y1; y++)
+			int rawWidth = w;
+			int rawPlane = w * h;
+			rawArr = tileBuffer.AcquireInput(rawPlane * 3);
+			FillPixelArray(src, rawArr, w, h);
+			if (tightenEdges)
 			{
-				int srcRow = ymap[y] * rawWidth;
-				int dstRow = y * runW;
-				for (int x = 0; x < runW; x++)
-				{
-					int si = srcRow + xmap[x];
-					int di = dstRow + x;
-					padded[di] = rawArr[si];
-					padded[padPlane + di] = rawArr[rawPlane + si];
-					padded[padPlane * 2 + di] = rawArr[rawPlane * 2 + si];
-				}
+				AnimeReconstruction.PrepareEdges(rawArr.AsSpan(0, rawPlane * 3), w, h, ct);
 			}
-		});
+			int[] xmap = new int[runW];
+			int[] ymap = new int[runH];
+			for (int x = 0; x < runW; x++)
+			{
+				xmap[x] = Reflect101Index(x - padL, w);
+			}
+			for (int y = 0; y < runH; y++)
+			{
+				ymap[y] = Reflect101Index(y - padT, h);
+			}
+			int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), runH);
+			Parallel.For(0, bands, delegate(int band)
+			{
+				int y0 = (int)((long)runH * band / bands);
+				int y1 = (int)((long)runH * (band + 1) / bands);
+				for (int y = y0; y < y1; y++)
+				{
+					int srcRow = ymap[y] * rawWidth;
+					int dstRow = y * runW;
+					for (int x = 0; x < runW; x++)
+					{
+						int si = srcRow + xmap[x];
+						int di = dstRow + x;
+						padded[di] = rawArr[si];
+						padded[padPlane + di] = rawArr[rawPlane + si];
+						padded[padPlane * 2 + di] = rawArr[rawPlane * 2 + si];
+					}
+				}
+			});
+		}
 		JobPause.Wait(ct);
 		int resultW = 0;
 		int resultH = 0;
+		bool outNhwc = false;
 		float[] result = null!;
-		using (new Timer(delegate
+		using (progress == null ? null : new Timer(delegate
 		{
-			progress?.Report((hbPct, hbText));
+			try { progress.Report((hbPct, hbText)); } catch (ObjectDisposedException) { }
 		}, null, 2000, 2000))
 		{
-			result = InferChecked(runner, padded, runW, runH, tileBuffer, ct, out resultW, out resultH, w, h);
+			result = useNhwc || useOutputBuffer || beforeFallback != null
+				? InferCheckedCore(runner, padded, runW, runH, tileBuffer, ct, out resultW, out resultH, out outNhwc, w, h, beforeFallback, useOutputBuffer, inputIsNhwc: useNhwc, video: video, perfGear: perfGear)
+				: InferChecked(runner, padded, runW, runH, tileBuffer, ct, out resultW, out resultH, w, h);
 		}
 		outW = resultW;
 		outH = resultH;
+		outputIsNhwc = outNhwc;
 		raw = rawArr;
 		return result;
 	}
@@ -2443,7 +3489,7 @@ public static class UpscaleService
 		{
 			throw new InvalidOperationException($"Real-CUGAN 输出通道数异常: {outC}(应为 3)");
 		}
-		if (outW < w * scale || outH < h * scale || residual.Length != outW * outH * outC)
+		if (outW < w * scale || outH < h * scale || residual.Length < checked(outW * outH * outC))
 		{
 			throw new InvalidOperationException($"Real-CUGAN 输出尺寸异常: {outW}×{outH}×{outC}(输入块 {w}×{h}，预填充 {pw}×{ph}，期望至少 {w * scale}×{h * scale})");
 		}
@@ -2458,6 +3504,12 @@ public static class UpscaleService
 		int plane = outW * outH;
 		int rawPlane = w * h;
 		nint pixels = bmp.GetPixels();
+		int stride = bmp.RowBytes;
+		if (pixels == 0 || stride < ow * 4L)
+		{
+			bmp.Dispose();
+			throw new InvalidOperationException("残差画布像素缓冲无效");
+		}
 		byte* p0 = (byte*)pixels;
 		int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), oh);
 		Parallel.For(0, bands, delegate(int band)
@@ -2469,7 +3521,7 @@ public static class UpscaleService
 				int sy = y >> 2;
 				int rawRow = sy * w;
 				int resRow = y * outW;
-				byte* outRow = p0 + (long)y * (long)ow * 4L;
+				byte* outRow = p0 + (long)y * stride;
 				for (int x = 0; x < ow; x++)
 				{
 					int sx = x >> 2;
@@ -2500,6 +3552,10 @@ public static class UpscaleService
 			return;
 		}
 		int plane = checked(planeW * planeH);
+		if (dstBase == null || dstX < 0 || dstY < 0 || dstStride < ((long)dstX + copyW) * 4 ||
+			dstY > int.MaxValue - copyH || planeW <= 0 || planeH <= 0 || srcX < 0 || srcY < 0 ||
+			srcX > planeW - copyW || srcY > planeH - copyH || planes.Length < checked(plane * 3))
+			throw new InvalidOperationException("超分输出像素缓冲或区域无效");
 		int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), copyH);
 		if (PixFastNative.Available)
 		{
@@ -2561,8 +3617,51 @@ public static class UpscaleService
 		GC.KeepAlive(dst);
 	}
 
+	private unsafe static void WriteNhwcRegion(float[] nhwc, int planeW, int planeH, SKBitmap dst, int dstX, int dstY, int srcX, int srcY, int copyW, int copyH)
+	{
+		if (copyW <= 0 || copyH <= 0)
+		{
+			return;
+		}
+		if (srcX < 0 || srcY < 0 || dstX < 0 || dstY < 0 ||
+			srcX > planeW - copyW || srcY > planeH - copyH ||
+			dstX > dst.Width - copyW || dstY > dst.Height - copyH ||
+			nhwc.Length < checked(planeW * planeH * 3))
+			throw new InvalidOperationException("超分 NHWC 分块超出画布范围");
+		NhwcPixelLayout.NhwcToBgraRegion(nhwc, planeW, planeH, (byte*)dst.GetPixels(), dst.RowBytes, dstX, dstY, srcX, srcY, copyW, copyH);
+		GC.KeepAlive(dst);
+	}
+
+	private unsafe static void FillNhwcPadded(SKBitmap src, int padL, int padT, int dstW, int dstH, float[] dstNhwc)
+	{
+		bool direct = (src.ColorType == SKColorType.Bgra8888 || src.ColorType == SKColorType.Rgba8888)
+			&& src.AlphaType == SKAlphaType.Opaque;
+		using var copy = direct ? null : src.Copy(SKColorType.Bgra8888)
+			?? throw new InvalidOperationException("无法转换超分输入像素");
+		var use = copy ?? src;
+		if (direct) PerfCounters.UpscaleCopySkipped();
+		bool rgba = use.ColorType == SKColorType.Rgba8888;
+		NhwcPixelLayout.BgraToNhwcPadded((byte*)use.GetPixels(), use.RowBytes, rgba, use.Width, use.Height, padL, padT, dstW, dstH, dstNhwc);
+		GC.KeepAlive(use);
+	}
+
+	private unsafe static SKBitmap BitmapFromNhwcRegion(float[] nhwc, int planeW, int planeH, int cropW, int cropH)
+	{
+		int w = Math.Clamp(cropW, 1, planeW);
+		int h = Math.Clamp(cropH, 1, planeH);
+		SKBitmap bmp = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
+		try
+		{
+			WriteNhwcRegion(nhwc, planeW, planeH, bmp, 0, 0, 0, 0, w, h);
+			return bmp;
+		}
+		catch { bmp.Dispose(); throw; }
+	}
+
 	internal unsafe static void BgraToRgbPlanes(byte* basePtr, int stride, bool rgba, int w, int h, float[] tensor)
 	{
+		if (basePtr == null || w <= 0 || h <= 0 || stride < 4L * w || tensor.Length < checked(w * h * 3))
+			throw new InvalidOperationException("超分输入像素缓冲无效");
 		int plane = checked(w * h);
 		int bands = Math.Min(Math.Max(1, System.Environment.ProcessorCount), h);
 		if (PixFastNative.Available)
@@ -2627,19 +3726,19 @@ public static class UpscaleService
 	}
 
 	private unsafe static SKBitmap BitmapFromPlanes(float[] planes, int w, int h)
-	{
-		SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
-		RgbPlanesToBgraRegion(planes, w, h, (byte*)sKBitmap.GetPixels(), sKBitmap.RowBytes, 0, 0, 0, 0, w, h);
-		return sKBitmap;
-	}
+		=> BitmapFromPlanesRegion(planes, w, h, w, h);
 
 	private unsafe static SKBitmap BitmapFromPlanesRegion(float[] planes, int planeW, int planeH, int cropW, int cropH)
 	{
 		int w = Math.Clamp(cropW, 1, planeW);
 		int h = Math.Clamp(cropH, 1, planeH);
 		SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque));
-		RgbPlanesToBgraRegion(planes, planeW, planeH, (byte*)sKBitmap.GetPixels(), sKBitmap.RowBytes, 0, 0, 0, 0, w, h);
-		return sKBitmap;
+		try
+		{
+			WritePlanesRegion(planes, planeW, planeH, sKBitmap, 0, 0, 0, 0, w, h);
+			return sKBitmap;
+		}
+		catch { sKBitmap.Dispose(); throw; }
 	}
 
 	private static SKBitmap ResizeTo(SKBitmap src, int ow, int oh)

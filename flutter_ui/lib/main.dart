@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui' show FrameTiming;
 import 'package:flutter/foundation.dart'
     show LicenseEntryWithLineBreaks, LicenseRegistry;
 import 'package:flutter/material.dart';
@@ -10,11 +11,14 @@ import 'update_dialog.dart';
 import 'launch.dart';
 import 'widgets.dart';
 import 'dock.dart';
+import 'dock_metrics.dart';
+import 'kyant_dock.dart';
 import 'page_slide.dart';
 import 'support_panel.dart';
 import 'settings_help.dart';
+import 'render_stats.dart';
 
-const fallbackVersion = '1.1.2';
+const fallbackVersion = '1.1.3';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -25,6 +29,9 @@ void main() {
       '4xLSDIRCompactR3': 'CC-BY-4.0.txt',
       'ArtCNN C4F32_DS': 'ArtCNN.txt',
       'ReLinker': 'ReLinker.txt',
+      'Kyant Backdrop': 'Kyant-Backdrop.txt',
+      'ONNX Runtime': 'ONNXRuntime.txt',
+      'ONNX Runtime QNN EP': 'ONNXRuntime-QNN.txt',
       'Flutter SDK': 'Flutter.txt',
       'Kvazaar': 'Kvazaar-LICENSE.txt',
     };
@@ -80,6 +87,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   String? failure, cache;
   int? _pickingPage;
   bool _controlling = false;
+  int _controlEpoch = 0;
+  final _progressTick = ValueNotifier<int>(0);
+  final _logTick = ValueNotifier<int>(0);
   int _cacheReads = 0;
   int _cacheTicket = 0;
   int _cachePolls = 0;
@@ -126,6 +136,80 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       }
     }
     job = state;
+    _watchFrames(running && !paused && job['paused'] != true);
+  }
+
+  final _frames = RenderStats();
+  final _frameWindow = Stopwatch();
+
+  void _watchFrames(bool enable) {
+    if (_frameWindow.isRunning == enable) return;
+    if (enable) {
+      _frameWindow.reset();
+      _frameWindow.start();
+      WidgetsBinding.instance.addTimingsCallback(_onTimings);
+    } else {
+      WidgetsBinding.instance.removeTimingsCallback(_onTimings);
+      _frameWindow.stop();
+      _flushFrames();
+    }
+  }
+
+  void _onTimings(List<FrameTiming> batch) {
+    if (!mounted || !_frameWindow.isRunning) return;
+    final view = WidgetsBinding.instance.platformDispatcher.implicitView;
+    _frames.record(batch, view?.display.refreshRate ?? 60);
+    if (_frameWindow.elapsedMilliseconds >= 15000) {
+      _frameWindow.reset();
+      _flushFrames();
+    }
+  }
+
+  void _flushFrames() {
+    final stats = _frames.take();
+    if (stats != null) unawaited(_writeFrames(stats));
+  }
+
+  Future<void> _writeFrames(Map<String, int> stats) async {
+    try {
+      await api.call('renderStats', stats);
+    } catch (_) {
+      // Diagnostics must not block completion or surface a teardown error.
+    }
+  }
+
+  final _dockSource = DockSource();
+  Timer? _hardwareTimer;
+  int _hardwareGeneration = 0;
+  bool get _hardwarePending {
+    final hw = info['hardware'];
+    return hw is Map && (hw['npuPending'] == true || hw['gpuPending'] == true);
+  }
+
+  // 探测和任务状态分开读取，慢回包不能覆盖进度、暂停状态或结果弹窗。
+  void _refreshHardwareWhenReady({int attempt = 0}) {
+    _hardwareTimer?.cancel();
+    final generation = ++_hardwareGeneration;
+    if (paused || !_hardwarePending || (attempt >= 8 && tab != 3)) return;
+    // 慢驱动只在设置页继续低频刷新，离开页面或切后台即停止。
+    final delay = Duration(
+      milliseconds: attempt < 4 ? 500 : (attempt < 8 ? 2000 : 5000),
+    );
+    _hardwareTimer = Timer(delay, () async {
+      if (attempt >= 8 && tab != 3) return;
+      try {
+        final hw = await api.call('hardware');
+        if (!mounted || paused || generation != _hardwareGeneration) return;
+        if (hw is Map) {
+          setState(() => info = {...info, 'hardware': hw});
+        }
+      } catch (_) {
+        // 硬件信息暂时不可用，不影响本地任务。
+      }
+      if (mounted && generation == _hardwareGeneration) {
+        _refreshHardwareWhenReady(attempt: attempt + 1);
+      }
+    });
   }
 
   bool get agreement => info['agreement'] == true;
@@ -141,9 +225,14 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _watchFrames(false);
+    _dockSource.dispose();
+    _hardwareTimer?.cancel();
     _nextUpdate?.cancel();
     _retryUpdate?.cancel();
     releases.dispose();
+    _progressTick.dispose();
+    _logTick.dispose();
     timer?.cancel();
     save?.cancel();
     super.dispose();
@@ -152,6 +241,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     paused = state != AppLifecycleState.resumed;
+    _watchFrames(running && !paused && job['paused'] != true);
+    _refreshHardwareWhenReady();
     if (paused) {
       timer?.cancel();
       _retryUpdate?.cancel();
@@ -203,6 +294,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           if (mounted) poll();
         });
       }
+      _refreshHardwareWhenReady();
       readBackground();
       if (tab == 3) {
         readCache();
@@ -780,6 +872,37 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     }
   }
 
+  /// 批量更新多个表单字段并统一触发一次持久化，避免切换画质/码率时产生中间态。
+  void changeBatch(MapData updates) {
+    if (locked || updates.isEmpty) return;
+    setState(() {
+      for (final entry in updates.entries) {
+        x[entry.key] = entry.value;
+      }
+    });
+    save?.cancel();
+    save = Timer(const Duration(milliseconds: 240), flush);
+    if (running) unawaited(flush());
+  }
+
+  /// 弹出自定义目标码率面板：支持常用档位快捷点选和 0.5 ~ 250 Mbps 任意输入。
+  Future<void> _pickCustomBitrate(int page) async {
+    final current = resolvedVideoBitrateKbps(x, page);
+    final initial = current > 0
+        ? current
+        : ((x['lastBitrateKbps$page'] as int?) ?? videoBitrateDefaultCustomKbps);
+    final picked = await showPanelSheet<int>(
+      context: nav.currentContext!,
+      builder: (_) => _CustomBitrateSheet(initialKbps: initial),
+    );
+    if (!mounted || picked == null) return;
+    changeBatch({
+      'bitrateKbps$page': picked,
+      'lastBitrateKbps$page': picked,
+      'bitrate$page': 0,
+    });
+  }
+
   Future<void> flush() async {
     if (save == null) return;
     save?.cancel();
@@ -837,6 +960,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     // Selection is committed on release, even if the OS suppresses animation frames.
     setState(() => tab = i);
     if (i == 3) {
+      _refreshHardwareWhenReady();
       unawaited(readCache());
       unawaited(readBackground());
     }
@@ -874,6 +998,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   Future<void> control(bool stop) async {
     if (!running || _controlling) return;
     _controlling = true;
+    _controlEpoch++;
     final run = _runs;
     try {
       if (stop) {
@@ -887,6 +1012,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     } catch (e) {
       if (mounted) toast(e);
     } finally {
+      _controlEpoch++;
       _controlling = false;
     }
   }
@@ -912,8 +1038,14 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     if (reading || !mounted || paused) return;
     reading = true;
     try {
+      final epoch = _controlEpoch;
       final state = await api.call('status');
       if (!mounted || paused) return;
+      // A delayed pre-pause snapshot must never restore the old controls.
+      // Always consume a completion, including one racing a stop request.
+      if (state['busy'] == true && (_controlling || epoch != _controlEpoch)) {
+        return;
+      }
       if (job['page'] != state['page'] ||
           job['busy'] != state['busy'] ||
           job['pct'] != state['pct'] ||
@@ -928,15 +1060,19 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           job['paused'] != state['paused'] ||
           job['approvalId'] != state['approvalId'] ||
           job['pending'] != state['pending']) {
-        final backgroundProgress =
+        final sameTask =
             running &&
             state['busy'] == true &&
             state['page'] == job['page'] &&
-            state['paused'] == job['paused'] &&
-            tab != job['page'];
-        if (backgroundProgress) {
-          // Other pages only show the task name and pause state.
+            state['paused'] == job['paused'];
+        if (sameTask) {
+          // Only these two panels read a live task's changing measurements.
+          final logChanged = state['log'] != job['log'];
           acceptStatus(MapData.from(state));
+          if (tab == job['page']) {
+            _progressTick.value++;
+            if (logChanged) _logTick.value++;
+          }
         } else {
           setState(() => acceptStatus(MapData.from(state)));
         }
@@ -1111,13 +1247,25 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         child: Stack(
           fit: StackFit.expand,
           children: [
-            PageSlide(
-              key: const ValueKey('active-page'),
-              index: tab,
-              count: titles.length,
-              swipe: x['swipePages'] == true,
-              onSelect: go,
-              child: _activePage(tab),
+            NotificationListener<ScrollNotification>(
+              onNotification: (notice) {
+                _dockSource.invalidate();
+                return false;
+              },
+              child: DockPage(
+                source: _dockSource,
+                child: ColoredBox(
+                  color: Theme.of(c).scaffoldBackgroundColor,
+                  child: PageSlide(
+                    key: const ValueKey('active-page'),
+                    index: tab,
+                    count: titles.length,
+                    swipe: x['swipePages'] == true,
+                    onSelect: go,
+                    child: _activePage(tab),
+                  ),
+                ),
+              ),
             ),
             // Fade only the last few pixels of the scrolling page. The gesture
             // inset stays clear, and content behind the floating dock can scroll.
@@ -1145,13 +1293,16 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
               ),
             ),
             Positioned(
-              left: 14,
-              right: 14,
-              bottom: 12,
+              left: DockMetrics.margin,
+              right: DockMetrics.margin,
+              bottom: DockMetrics.bottom,
               child: Center(
                 child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 420),
+                  constraints: const BoxConstraints(
+                    maxWidth: DockMetrics.maxWidth,
+                  ),
                   child: Dock(
+                    source: _dockSource,
                     selected: tab,
                     onSelect: go,
                     glass: x['liquidGlass'] == true,
@@ -1350,6 +1501,177 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     ],
   );
 
+  Widget _progressPanel(BuildContext context, int i) {
+    final image = i == 0;
+    final device = (job['device'] as String? ?? '').trim();
+    final eta = (job['eta'] as String? ?? '').trim();
+    final rate = !image ? (job['outputRate'] as String? ?? '') : '';
+    final speed = !image && job['paused'] != true
+        ? (job['speed'] as String? ?? '')
+        : '';
+    return Panel(
+      key: ValueKey('active-job-$i'),
+      title: titles[i],
+      trailing: device.isNotEmpty || rate.isNotEmpty
+          ? Expanded(
+              flex: 2,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      if (device.isNotEmpty)
+                        DecoratedBox(
+                          key: ValueKey('job-device-$i'),
+                          decoration: BoxDecoration(
+                            color: Theme.of(
+                              context,
+                            ).colorScheme.surfaceContainerHighest,
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            child: Text(
+                              device,
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w600,
+                                color: Theme.of(
+                                  context,
+                                ).colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ),
+                      if (device.isNotEmpty && rate.isNotEmpty)
+                        const SizedBox(width: 6),
+                      if (rate.isNotEmpty)
+                        Flexible(
+                          child: Text(
+                            rate,
+                            textAlign: TextAlign.end,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (speed.isNotEmpty)
+                    Text(
+                      speed,
+                      textAlign: TextAlign.end,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        fontSize: 12,
+                      ),
+                    ),
+                ],
+              ),
+            )
+          : null,
+      children: [
+        Text(job['message'] ?? ''),
+        const SizedBox(height: 10),
+        LinearProgressIndicator(
+          value: job['pct'] == 0 ? null : (job['pct'] as num) / 100,
+          borderRadius: BorderRadius.circular(6),
+        ),
+        if (job['paused'] != true && eta.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            eta,
+            key: ValueKey('job-eta-$i'),
+            style: TextStyle(
+              fontSize: 12.5,
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+        if ((job['hint'] as String? ?? '').isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Hint(job['hint'] as String),
+        ],
+        if (battery == false && i != 0) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '未开启后台保活，切后台可能被系统冻结暂停',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              TextButton(
+                onPressed: () => openPermission('openBattery'),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  minimumSize: const Size(0, 32),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('去开启'),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 14),
+        Row(
+          children: [
+            Expanded(
+              child: OutlinedButton(
+                onPressed: () => control(false),
+                child: Text(job['paused'] ? '继续' : '暂停'),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: FilledButton(
+                onPressed: () => control(true),
+                child: const Text('停止'),
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _logPanel(BuildContext context, int i) {
+    final owner = processing(i);
+    final log = (lastJobs[i]['log'] as String? ?? '').trim();
+    return Panel(
+      key: ValueKey('run-log-$i'),
+      animate: false,
+      title: '运行日志',
+      trailing: TextButton(onPressed: viewLogs, child: const Text('查看日志')),
+      children: [
+        if (log.isEmpty)
+          Text(
+            owner ? '正在准备任务…' : '暂无运行记录',
+            style: TextStyle(
+              color: Theme.of(context).colorScheme.onSurfaceVariant,
+              fontSize: 13,
+            ),
+          )
+        else
+          SelectableText(
+            log,
+            style: const TextStyle(fontSize: 12, height: 1.55),
+          ),
+      ],
+    );
+  }
+
   List<Widget> task(int i) {
     final image = i == 0, interp = i == 1;
     const ratios = [4, 3, 5]; // Stored mode values, with 50% as the default.
@@ -1360,13 +1682,6 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     final owner = processing(i);
     final result = lastJobs[i];
     final resultOutputs = _outputsOf(result);
-    final device = (job['device'] as String? ?? '').trim();
-    final eta = (job['eta'] as String? ?? '').trim();
-    final rate = !image ? (job['outputRate'] as String? ?? '') : '';
-    final speed = !image && job['paused'] != true
-        ? (job['speed'] as String? ?? '')
-        : '';
-    final log = (result['log'] as String? ?? '').trim();
     return [
       ImportPanel(
         engine: api,
@@ -1409,6 +1724,16 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     details: photoModelDetails,
                     badges: photoModelBadges,
                   ),
+                  if (prefs['photoModel'] == 4 && !owner)
+                    Row(
+                      children: [
+                        const Expanded(child: Hint('超高清计算量大，大图可能需要数分钟。')),
+                        TextButton(
+                          onPressed: () => change('photoModel', 0),
+                          child: const Text('切换通用'),
+                        ),
+                      ],
+                    ),
                   Choice(
                     label: '模糊图智能修复',
                     items: const ['自动', '固定缩放', '关'],
@@ -1603,11 +1928,91 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                 ],
               ),
             Panel(
+              animate: image,
               children: [
                 if (image)
                   select('输出格式', 'jpeg', ['PNG', 'JPG'])
                 else
-                  select('导出质量', 'export$i', ['低', '中', '高', '极高']),
+                  Choice(
+                    key: ValueKey('export$i'),
+                    label: '视频码率 / 画质',
+                    items: videoQualityOptions,
+                    index: resolvedVideoBitrateKbps(x, i) > 0
+                        ? 4
+                        : (x['export$i'] as int),
+                    onHelp: () => showHelp(nav.currentContext!, videoEncodingHelp),
+                    onChanged: (v) {
+                      if (v < 4) {
+                        changeBatch({
+                          'export$i': v,
+                          'bitrateKbps$i': 0,
+                          'bitrate$i': 0,
+                        });
+                      } else {
+                        final saved = x['lastBitrateKbps$i'] as int?;
+                        final target =
+                            saved != null &&
+                                saved >= videoBitrateMinKbps &&
+                                saved <= videoBitrateMaxKbps
+                            ? saved
+                            : videoBitrateDefaultCustomKbps;
+                        changeBatch({
+                          'bitrateKbps$i': target,
+                          'lastBitrateKbps$i': target,
+                          'bitrate$i': 0,
+                        });
+                      }
+                    },
+                  ),
+                if (!image) ...[
+                  Reveal(
+                    show: !owner && resolvedVideoBitrateKbps(x, i) > 0,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Line(
+                          '自定义码率',
+                          value: formatBitrateMbps(
+                            resolvedVideoBitrateKbps(x, i) > 0
+                                ? resolvedVideoBitrateKbps(x, i)
+                                : ((x['lastBitrateKbps$i'] as int?) ??
+                                      videoBitrateDefaultCustomKbps),
+                          ),
+                          tap: () => _pickCustomBitrate(i),
+                        ),
+                        Reveal(
+                          show: (x['bitrateMode$i'] as int? ?? 0) == 3,
+                          child: const Padding(
+                            padding: EdgeInsets.only(bottom: 4),
+                            child: Hint('当前为画质优先 CQ 模式，将按画质等级编码，固定码率不生效'),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  Reveal(
+                    show: !owner,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        select('编码格式', 'codec$i', videoCodecOptions),
+                        ExpandableSettings(
+                          key: PageStorageKey('video-encode-$i'),
+                          title: '编码进阶',
+                          children: [
+                            select(
+                              '码率模式',
+                              'bitrateMode$i',
+                              videoBitrateModeOptions,
+                              sheet: true,
+                            ),
+                            select('关键帧间隔', 'gop$i', videoGopOptions, sheet: true),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 if (i == 2) toggle('保留音频', 'keepAudio'),
               ],
             ),
@@ -1621,146 +2026,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           label: const Text('开始处理'),
         ),
       if (owner)
-        Panel(
-          key: ValueKey('active-job-$i'),
-          title: titles[i],
-          trailing: device.isNotEmpty || rate.isNotEmpty
-              ? Expanded(
-                  flex: 2,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.end,
-                    children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          if (device.isNotEmpty)
-                            DecoratedBox(
-                              key: ValueKey('job-device-$i'),
-                              decoration: BoxDecoration(
-                                color: Theme.of(
-                                  nav.currentContext!,
-                                ).colorScheme.surfaceContainerHighest,
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 2,
-                                ),
-                                child: Text(
-                                  device,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w600,
-                                    color: Theme.of(
-                                      nav.currentContext!,
-                                    ).colorScheme.onSurfaceVariant,
-                                  ),
-                                ),
-                              ),
-                            ),
-                          if (device.isNotEmpty && rate.isNotEmpty)
-                            const SizedBox(width: 6),
-                          if (rate.isNotEmpty)
-                            Flexible(
-                              child: Text(
-                                rate,
-                                textAlign: TextAlign.end,
-                                overflow: TextOverflow.ellipsis,
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 14,
-                                ),
-                              ),
-                            ),
-                        ],
-                      ),
-                      if (speed.isNotEmpty)
-                        Text(
-                          speed,
-                          textAlign: TextAlign.end,
-                          style: TextStyle(
-                            color: Theme.of(
-                              nav.currentContext!,
-                            ).colorScheme.onSurfaceVariant,
-                            fontSize: 12,
-                          ),
-                        ),
-                    ],
-                  ),
-                )
-              : null,
-          children: [
-            Text(job['message'] ?? ''),
-            const SizedBox(height: 10),
-            LinearProgressIndicator(
-              value: job['pct'] == 0 ? null : (job['pct'] as num) / 100,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            if (job['paused'] != true && eta.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                eta,
-                key: ValueKey('job-eta-$i'),
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: Theme.of(
-                    nav.currentContext!,
-                  ).colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ],
-            if ((job['hint'] as String? ?? '').isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Hint(job['hint'] as String),
-            ],
-            if (battery == false && i != 0) ...[
-              const SizedBox(height: 8),
-              Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      '未开启后台保活，切后台可能被系统冻结暂停',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: Theme.of(nav.currentContext!)
-                            .colorScheme
-                            .onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                  TextButton(
-                    onPressed: () => openPermission('openBattery'),
-                    style: TextButton.styleFrom(
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      minimumSize: const Size(0, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    ),
-                    child: const Text('去开启'),
-                  ),
-                ],
-              ),
-            ],
-            const SizedBox(height: 14),
-            Row(
-              children: [
-                Expanded(
-                  child: OutlinedButton(
-                    onPressed: () => control(false),
-                    child: Text(job['paused'] ? '继续' : '暂停'),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: FilledButton(
-                    onPressed: () => control(true),
-                    child: const Text('停止'),
-                  ),
-                ),
-              ],
-            ),
-          ],
+        ListenableBuilder(
+          listenable: _progressTick,
+          builder: (context, _) => _progressPanel(context, i),
         ),
       if (!running && (result['message'] ?? '').isNotEmpty)
         if (resultOutputs.isEmpty)
@@ -1822,28 +2090,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           (result['message'] ?? '').isEmpty)
         const SizedBox(height: 12),
       if (prefs['logs'] == true)
-        Panel(
-          key: ValueKey('run-log-$i'),
-          animate: false,
-          title: '运行日志',
-          trailing: TextButton(onPressed: viewLogs, child: const Text('查看日志')),
-          children: [
-            if (log.isEmpty)
-              Text(
-                owner ? '正在准备任务…' : '暂无运行记录',
-                style: TextStyle(
-                  color: Theme.of(
-                    nav.currentContext!,
-                  ).colorScheme.onSurfaceVariant,
-                  fontSize: 13,
-                ),
-              )
-            else
-              SelectableText(
-                log,
-                style: const TextStyle(fontSize: 12, height: 1.55),
-              ),
-          ],
+        ListenableBuilder(
+          listenable: _logTick,
+          builder: (context, _) => _logPanel(context, i),
         ),
     ];
   }
@@ -2029,8 +2278,52 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                 offset: 1,
                 help: () => showHelp(nav.currentContext!, performanceHelp),
               ),
-              select('推理设备', 'backend', ['自动', 'GPU', 'CPU']),
-              if (running) const Hint('性能模式即时生效，推理设备从下一次任务开始生效'),
+              select(
+                '推理设备',
+                'backend',
+                ['自动', 'GPU', 'CPU', 'NPU'],
+                help: () => showHelp(nav.currentContext!, backendHelp),
+              ),
+              if (info['hardware'] case final Map hw) HardwareSummary(hw),
+              Reveal(
+                show: prefs['backend'] == 3 &&
+                    info['hardware']?['npuPending'] != true &&
+                    info['hardware']?['npuReady'] == false,
+                child: const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Hint('当前设备未检测到可用硬件 NPU，处理时将自动回退 GPU/CPU'),
+                ),
+              ),
+              Reveal(
+                show: running,
+                child: const Padding(
+                  padding: EdgeInsets.only(top: 4),
+                  child: Hint('性能模式即时生效，推理设备从下一次任务开始生效'),
+                ),
+              ),
+              Line(
+                '重置推理测速缓存',
+                value: running ? '任务结束后可用' : null,
+                tap: running
+                    ? null
+                    : () => guard(() async {
+                        if (await confirm(
+                          '重置推理测速缓存',
+                          '清除已保存的 NPU / GPU / CPU 测速结论并重新探测硬件能力，不影响模型权重、设置偏好或已导出文件。',
+                          '重置',
+                        )) {
+                          final res = await api.call('reprobeBackend');
+                          if (!mounted) return;
+                          if (res is Map && res['hardware'] is Map) {
+                            setState(
+                              () => info = {...info, 'hardware': res['hardware']},
+                            );
+                            _refreshHardwareWhenReady();
+                          }
+                          toast('已清除测速缓存，下次处理将重新优选推理设备');
+                        }
+                      }),
+              ),
               toggle('处理时保持亮屏', 'keep'),
               if (x['lockConfirmed'] == true)
                 Line('后台运行指南', tap: backgroundGuide),
@@ -2048,7 +2341,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     : () => guard(() async {
                         if (await confirm(
                           '清理缓存',
-                          '将删除临时处理文件和 GPU 编译缓存，保留原片、相册中的成品、模型和本机诊断日志。下次首次使用 GPU 时可能稍慢。',
+                          '将删除临时处理文件和 GPU/NPU 编译缓存，保留原片、相册中的成品、模型和本机诊断日志。下次首次使用 GPU/NPU 时可能稍慢。',
                           '清理',
                         )) {
                           await api.call('clean');
@@ -2147,4 +2440,394 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       ),
     ),
   ];
+}
+
+class _CustomBitrateSheet extends StatefulWidget {
+  const _CustomBitrateSheet({required this.initialKbps});
+  final int initialKbps;
+
+  @override
+  State<_CustomBitrateSheet> createState() => _CustomBitrateSheetState();
+}
+
+class _CustomBitrateSheetState extends State<_CustomBitrateSheet> {
+  late final TextEditingController _controller;
+  late int _currentKbps;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _currentKbps = widget.initialKbps.clamp(
+      videoBitrateMinKbps,
+      videoBitrateMaxKbps,
+    );
+    _controller = TextEditingController(text: bitrateMbpsText(_currentKbps));
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  static String _sceneLabel(int kbps) {
+    final mbps = kbps / 1000.0;
+    if (mbps < 5) return '轻量省体积';
+    if (mbps < 12) return '日常清晰';
+    if (mbps < 30) return '高清高画质';
+    if (mbps < 80) return '4K / 高帧率推荐';
+    return '极高码率 / 后期母带';
+  }
+
+  static String _sizePerMinute(int kbps) {
+    // 1 kbps = 1000 bit/s，每分钟字节数 = kbps * 1000 * 60 / 8，换算 MiB（1024^2）
+    final mib = (kbps * 7500.0) / (1024.0 * 1024.0);
+    if (mib >= 1000) return '约 ${(mib / 1024.0).toStringAsFixed(1)} GB / 分钟';
+    if (mib >= 10) return '约 ${mib.round()} MB / 分钟';
+    return '约 ${mib.toStringAsFixed(1)} MB / 分钟';
+  }
+
+  static int _stepKbps(int kbps, bool increase) {
+    final mbps = kbps / 1000.0;
+    if (increase) {
+      if (mbps < 2) return 500;
+      if (mbps < 10) return 1000;
+      if (mbps < 50) return 2000;
+      return 10000;
+    }
+    if (mbps <= 2) return 500;
+    if (mbps <= 10) return 1000;
+    if (mbps <= 50) return 2000;
+    return 10000;
+  }
+
+  void _applyKbps(int kbps, {bool syncText = true}) {
+    final clamped = kbps.clamp(videoBitrateMinKbps, videoBitrateMaxKbps);
+    setState(() {
+      _currentKbps = clamped;
+      _error = null;
+      if (syncText) {
+        final next = bitrateMbpsText(clamped);
+        _controller.value = TextEditingValue(
+          text: next,
+          selection: TextSelection.collapsed(offset: next.length),
+        );
+      }
+    });
+  }
+
+  void _onTextChanged(String raw) {
+    final parsed = parseBitrateMbps(raw);
+    setState(() {
+      if (parsed == null) {
+        _error = '请输入 0.5 ~ 250 之间的数值';
+      } else {
+        _currentKbps = parsed;
+        _error = null;
+      }
+    });
+  }
+
+  void _step(bool increase) {
+    final delta = _stepKbps(_currentKbps, increase);
+    _applyKbps(_currentKbps + (increase ? delta : -delta));
+  }
+
+  void _submit() {
+    final parsed = parseBitrateMbps(_controller.text);
+    if (parsed == null) {
+      setState(() => _error = '请输入 0.5 ~ 250 之间的数值');
+      return;
+    }
+    Navigator.pop(context, parsed);
+  }
+
+  Widget _stepButton({
+    required Key key,
+    required IconData icon,
+    required String tooltip,
+    required VoidCallback? onTap,
+  }) {
+    final s = Theme.of(context).colorScheme;
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        color: s.surfaceContainerHighest,
+        shape: const CircleBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          key: key,
+          onTap: onTap,
+          child: SizedBox.square(
+            dimension: 44,
+            child: Icon(
+              icon,
+              size: 20,
+              color: onTap == null
+                  ? s.onSurfaceVariant.withValues(alpha: .35)
+                  : s.onSurface,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = Theme.of(context).colorScheme;
+    final hasError = _error != null;
+    final displayNumber = bitrateMbpsText(_currentKbps);
+    final animDuration = motion(context, 180);
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * .82,
+          ),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 22),
+            children: [
+              const Padding(
+                padding: EdgeInsets.fromLTRB(4, 2, 4, 12),
+                child: Heading('自定义目标码率'),
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: s.surfaceContainerHighest.withValues(alpha: .72),
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 14,
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.baseline,
+                                textBaseline: TextBaseline.alphabetic,
+                                children: [
+                                  AnimatedSwitcher(
+                                    duration: motion(context, 160),
+                                    transitionBuilder: (child, anim) =>
+                                        FadeTransition(
+                                          opacity: anim,
+                                          child: ScaleTransition(
+                                            scale: Tween<double>(
+                                              begin: .94,
+                                              end: 1,
+                                            ).animate(anim),
+                                            child: child,
+                                          ),
+                                        ),
+                                    child: Text(
+                                      displayNumber,
+                                      key: ValueKey(displayNumber),
+                                      style: const TextStyle(
+                                        fontSize: 28,
+                                        fontWeight: FontWeight.w800,
+                                        letterSpacing: -.8,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    'Mbps',
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: s.onSurfaceVariant,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              _sceneLabel(_currentKbps),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                color: s.onSurfaceVariant,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: s.surface.withValues(alpha: .9),
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 6,
+                          ),
+                          child: Text(
+                            _sizePerMinute(_currentKbps),
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: s.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  _stepButton(
+                    key: const ValueKey('custom-bitrate-dec'),
+                    icon: Icons.remove_rounded,
+                    tooltip: '降低码率',
+                    onTap: _currentKbps > videoBitrateMinKbps
+                        ? () => _step(false)
+                        : null,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      key: const ValueKey('custom-bitrate-input'),
+                      controller: _controller,
+                      textAlign: TextAlign.center,
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
+                      textInputAction: TextInputAction.done,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                      onChanged: _onTextChanged,
+                      onSubmitted: (_) => _submit(),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        suffixText: 'Mbps',
+                        suffixStyle: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                          color: s.onSurfaceVariant,
+                        ),
+                        filled: true,
+                        fillColor: s.surfaceContainerHighest,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                          borderSide: BorderSide.none,
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 11,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  _stepButton(
+                    key: const ValueKey('custom-bitrate-inc'),
+                    icon: Icons.add_rounded,
+                    tooltip: '提高码率',
+                    onTap: _currentKbps < videoBitrateMaxKbps
+                        ? () => _step(true)
+                        : null,
+                  ),
+                ],
+              ),
+              Reveal(
+                show: hasError,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(4, 8, 4, 0),
+                  child: Text(
+                    _error ?? '',
+                    style: TextStyle(fontSize: 12.5, color: s.error),
+                  ),
+                ),
+              ),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(4, 18, 4, 10),
+                child: Hint('常用码率'),
+              ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final preset in videoBitratePresets)
+                    Builder(
+                      builder: (context) {
+                        final selected = !hasError && _currentKbps == preset;
+                        return Material(
+                          color: Colors.transparent,
+                          borderRadius: BorderRadius.circular(999),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            key: ValueKey('bitrate-preset-$preset'),
+                            borderRadius: BorderRadius.circular(999),
+                            onTap: () => _applyKbps(preset),
+                            child: AnimatedContainer(
+                              duration: animDuration,
+                              curve: settleCurve,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? s.primary
+                                    : s.surfaceContainerHighest,
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: AnimatedDefaultTextStyle(
+                                duration: animDuration,
+                                curve: settleCurve,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: selected
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                  color: selected ? s.onPrimary : s.onSurface,
+                                ),
+                                child: Text(formatBitrateMbps(preset)),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              FilledButton(
+                key: const ValueKey('custom-bitrate-apply'),
+                onPressed: hasError ? null : _submit,
+                child: Text(
+                  hasError
+                      ? '请输入有效码率'
+                      : '应用 ${formatBitrateMbps(_currentKbps)}',
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }

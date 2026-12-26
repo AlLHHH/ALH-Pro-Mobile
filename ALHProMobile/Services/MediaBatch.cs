@@ -34,23 +34,28 @@ internal static class MediaBatch
                     try
                     {
                         message += "\n" + await GallerySaver.SaveBatchAsync(result.Files, video, ct).ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        saveMs = Environment.TickCount64 - saveStart;
                         outputs = GallerySaver.TakeLastSaved();
                     }
-                    finally { saveMs = Environment.TickCount64 - saveStart; }
                 }
                 JobHost.Report(100, "完成");
                 return new BatchResult(message, done, result.Failed, result.Stopped, outputs);
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            catch (Exception) when (ct.IsCancellationRequested)
             {
                 message = title + "已停止";
-                return new BatchResult(message, 0, 0, 1);
+                if (outputs?.Count > 0) message += $"，已保存 {outputs.Count} 个";
+                return new BatchResult(message, outputs?.Count ?? 0, 0, 1, outputs);
             }
             catch (Exception ex)
             {
                 AppDebug.LogException(title + "批次", ex);
                 message = title + "失败 " + ex.Message.Split('\n')[0];
-                return new BatchResult(message, 0, 1, 0);
+                if (outputs?.Count > 0) message += $"，已保存 {outputs.Count} 个";
+                return new BatchResult(message, outputs?.Count ?? 0, 1, 0, outputs);
             }
             finally
             {

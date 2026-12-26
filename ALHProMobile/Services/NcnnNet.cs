@@ -29,6 +29,7 @@ public sealed class NcnnNet : IDisposable
 
 	private readonly object _runLock = new object();
 
+	// ncnn_net_get_option borrows Net::opt. Its owner is _net.
 	private readonly nint _opt;
 
 	private readonly string _inName;
@@ -36,6 +37,7 @@ public sealed class NcnnNet : IDisposable
 	private readonly string _outName;
 
 	private static nint _warpRegister;
+	private static readonly object WarpLoadGate = new();
 
 	private static nint _warpSetThreads;
 
@@ -151,6 +153,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				throw new InvalidOperationException($"ncnn_net_load_model 失败({num4}): {binPath}");
 			}
+			if (flag) flag = NcnnNative.ncnn_option_get_use_vulkan_compute(opt) != 0;
 			if (flag && useSharedPipelineCache)
 			{
 				try
@@ -190,6 +193,7 @@ public sealed class NcnnNet : IDisposable
 
 	internal float[] Run(float[] nchw, int w, int h, int c, out int outW, out int outH, out int outC, VideoTileBuffer? tileBuffer)
 	{
+		ValidateInput(nchw, w, h, c);
 		// 同一张 net 可能被两个用户同时用(视频作业 + 图片放大页):ncnn 的 Extractor/convert_packing
 		// 都挂在同一张 net 的 option 上,并发跑会踩原生数据。这里按 net 串行,锁很轻(只包住一次推理)。
 		lock (_runLock)
@@ -275,16 +279,31 @@ public sealed class NcnnNet : IDisposable
 
 	private static void EnsureWarpLoaded()
 	{
+		lock (WarpLoadGate) LoadWarpLocked();
+	}
+
+	private static void LoadWarpLocked()
+	{
 		if (_warpRegister != IntPtr.Zero)
 		{
 			return;
 		}
 		nint handle = NativeLibrary.Load("librifewarp.so");
-		_warpRegister = NativeLibrary.GetExport(handle, "rife_warp_register");
-		NativeLibrary.TryGetExport(handle, "rife_warp_set_threads", out _warpSetThreads);
-		NativeLibrary.TryGetExport(handle, "rife_warp_get_stats", out _warpGetStats);
-		NativeLibrary.TryGetExport(handle, "rife_warp_build_tag", out _warpBuildTag);
-		NativeLibrary.TryGetExport(handle, "rife_warp_reset_stats", out _warpReset);
+		try
+		{
+			nint register = NativeLibrary.GetExport(handle, "rife_warp_register");
+			NativeLibrary.TryGetExport(handle, "rife_warp_set_threads", out _warpSetThreads);
+			NativeLibrary.TryGetExport(handle, "rife_warp_get_stats", out _warpGetStats);
+			NativeLibrary.TryGetExport(handle, "rife_warp_build_tag", out _warpBuildTag);
+			NativeLibrary.TryGetExport(handle, "rife_warp_reset_stats", out _warpReset);
+			_warpRegister = register;
+		}
+		catch
+		{
+			_warpSetThreads = _warpGetStats = _warpBuildTag = _warpReset = 0;
+			NativeLibrary.Free(handle);
+			throw;
+		}
 	}
 
 	private static void RegisterRifeWarp(nint net, int threads)
@@ -386,6 +405,12 @@ public sealed class NcnnNet : IDisposable
 		}
 	}
 
+	private static void ValidateInput(float[] data, int w, int h, int c)
+	{
+		if (w <= 0 || h <= 0 || c <= 0 || w > data.Length / h / c)
+			throw new ArgumentException("ncnn 输入尺寸或缓冲区长度无效");
+	}
+
 	private static void WriteMat(nint mat, float[] nchw, int w, int h, int c)
 	{
 		nint num = NcnnNative.ncnn_mat_get_data(mat);
@@ -404,7 +429,7 @@ public sealed class NcnnNet : IDisposable
 		}
 		for (int i = 0; i < c; i++)
 		{
-			Marshal.Copy(nchw, i * num3, num + (nint)(i * num2 * 4), num3);
+			Marshal.Copy(nchw, i * num3, num + checked((nint)(i * num2 * 4)), num3);
 		}
 	}
 
@@ -452,7 +477,7 @@ public sealed class NcnnNet : IDisposable
 			{
 				for (int i = 0; i < oc; i++)
 				{
-					Marshal.Copy(num4 + (nint)((long)i * (long)num3 * 4), array, i * num5, num5);
+					Marshal.Copy(num4 + checked((nint)((long)i * (long)num3 * 4)), array, i * num5, num5);
 				}
 			}
 			return array;
@@ -468,6 +493,14 @@ public sealed class NcnnNet : IDisposable
 
 	public float[] RunMulti(string[] names, float[][] data, int[] w, int[] h, int[] c, out int outW, out int outH, out int outC, float[]? reuse = null)
 	{
+		if (names.Length == 0 || names.Length != data.Length || names.Length != w.Length ||
+			names.Length != h.Length || names.Length != c.Length)
+			throw new ArgumentException("ncnn 输入列表长度不匹配");
+		for (int i = 0; i < names.Length; i++)
+		{
+			if (string.IsNullOrEmpty(names[i])) throw new ArgumentException("ncnn 输入名称为空");
+			ValidateInput(data[i], w[i], h[i], c[i]);
+		}
 		lock (_runLock)
 		{
 			int width = 0, height = 0, channels = 0;
@@ -551,12 +584,15 @@ public sealed class NcnnNet : IDisposable
 				{
 					InferenceThread.Invoke(() =>
 					{
-						if (_tileInput != 0)
+						try
 						{
-							NcnnNative.ncnn_mat_destroy(_tileInput);
-							_tileInput = 0;
+							if (_tileInput != 0) NcnnNative.ncnn_mat_destroy(_tileInput);
 						}
-						NcnnNative.ncnn_net_destroy(_net);
+						finally
+						{
+							_tileInput = 0;
+							NcnnNative.ncnn_net_destroy(_net);
+						}
 						return true;
 					});
 				}

@@ -417,6 +417,7 @@ public class MainActivity : MauiAppCompatActivity
 		}
 		try
 		{
+			JobHost.NotifyControlChange();
 			AppDebug.LogD("[生命周期] 回到前台 · " + JobThrottle.PowerStateText);
 		}
 		catch

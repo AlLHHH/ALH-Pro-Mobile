@@ -195,9 +195,11 @@ public static class GpuQualify
 	/// Real-CUGAN 残差输出检查：必须有限、非全 0、范围 [-2,2]；允许整片同一非零常量
 	/// （纯色输入时残差可能近似常量）。不能把残差直接当图像用 Inspect 的“同值即坏”判定。
 	/// </summary>
-	public static string? InspectResidual(float[]? x)
+	public static string? InspectResidual(float[]? x) => InspectResidualTile(x.AsSpan());
+
+	internal static string? InspectResidualTile(ReadOnlySpan<float> x)
 	{
-		if (x == null || x.Length == 0)
+		if (x.IsEmpty)
 		{
 			return "残差没有数据";
 		}

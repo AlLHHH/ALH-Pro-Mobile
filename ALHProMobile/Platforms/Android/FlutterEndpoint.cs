@@ -33,7 +33,9 @@ public sealed class FlutterEndpoint : ContentProvider
     private const string ExtraKey = "flutter_options_v1";
     private const string PendingKey = "flutter_next_task_v1";
     private static long logStart;
-    private static bool Busy => active!=null || JobHost.Busy || VideoJobQueue.IsBusy || VideoJobQueue.PendingCount>0;
+    private static volatile Task<int> vulkanWarmup;
+    private static bool Busy => active!=null || JobHost.Busy || VideoJobQueue.HasWork || VideoService.HasActiveRun ||
+        UpscaleService.AnyInFlight || RifeService.AnyInFlight;
 
     // Model/backend setters reset native sessions. Store changes made while a
     // task is in flight separately, including across Activity/process restarts.
@@ -73,11 +75,17 @@ public sealed class FlutterEndpoint : ContentProvider
     {
         switch(method)
         {
-            case "visible": JobThrottle.Resumed = p.GetBoolean(); return true;
+            case "visible":
+                JobThrottle.Resumed = p.GetBoolean();
+                if (JobThrottle.Resumed) JobHost.NotifyControlChange();
+                return true;
             case "init":
                 lock (Gate)
                 {
                 ApplyPending();
+                // 冷启动不阻塞主线程/首帧等待 NPU 驱动与 Vulkan 初始化，通过独立的硬件快照回传。
+                NativeProbe.WarmupNpuProbeAsync();
+                WarmupVulkan();
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     announcement = Preferences.Default.Get(AnnouncementKey, ""),
@@ -86,6 +94,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     qqGroup = Agreement.OfficialGroup,
                     terms = Agreement.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
                     alh = NativeProbe.HasAlh, pro = DeviceCapabilities.CanRunAlhPro,
+                    hardware = ReadHardwareInfo(),
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status(includeHistory: true)
                 };
                 }
@@ -112,7 +121,18 @@ public sealed class FlutterEndpoint : ContentProvider
                     AppSettings.DisclaimerAccepted = AppSettings.DisclaimerStamp();
                     return true;
                 }
+            case "hardware": return ReadHardwareInfo();
             case "status": return Status(includeHistory: p.ValueKind == JsonValueKind.True);
+            case "renderStats":
+            {
+                // Keep the diagnostic local and numeric. Flutter build/raster durations
+                // do not include the final presentation of the Android surface.
+                int Metric(string key) => Math.Max(0, p.GetProperty(key).GetInt32());
+                int frames = Metric("frames"), minHz = Metric("minHz"), maxHz = Metric("maxHz");
+                string hz = minHz == maxHz ? $"{maxHz}" : $"{minHz}–{maxHz}";
+                AppDebug.LogD($"[界面渲染] Flutter {frames} 帧 · 屏幕 {hz} Hz · 构建或光栅化超过一帧预算 {Metric("over")} 次，≥50 ms {Metric("slow")} 次 · 峰值 构建 {Metric("buildUs") / 1000d:0.0} ms，光栅化 {Metric("rasterUs") / 1000d:0.0} ms，等待调度 {Metric("vsyncUs") / 1000d:0.0} ms");
+                return true;
+            }
             case "logs": return TaskLogTail.Display(AppDebug.Recent(100));
             case "writeLog":
                 var uri = AndroidUri.Parse(p.GetString());
@@ -166,6 +186,16 @@ public sealed class FlutterEndpoint : ContentProvider
             switch(method)
             {
                 case "clean": return Cleanup.CleanCache(TimeSpan.Zero);
+                case "reprobeBackend":
+                {
+                    int cleared = UpscaleService.ClearBackendCaches() + RifeService.ClearBackendCache();
+                    WarmupVulkan();
+                    NativeProbe.RefreshNpuProbe();
+                    return new {
+                        cleared,
+                        hardware = ReadHardwareInfo()
+                    };
+                }
                 case "reset":
                     AppSettings.ResetToDefaults();
                     if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("muteUpdates",out var mute) && mute.ValueKind == JsonValueKind.True)
@@ -174,9 +204,26 @@ public sealed class FlutterEndpoint : ContentProvider
                         Preferences.Default.Remove(ExtraKey);
                     return ReadSettings();
                 case "start":
-                    int kind = p.GetProperty("page").GetInt32();
-                    if(kind is <0 or >2 || p.GetProperty("files").GetArrayLength()==0)
+                    if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("page", out var pageArg) ||
+                        pageArg.ValueKind != JsonValueKind.Number || !pageArg.TryGetInt32(out int kind) || kind is <0 or >2 ||
+                        !p.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength()==0)
                         throw new ArgumentException("请选择文件");
+                    foreach (var item in files.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String ||
+                            !System.Uri.TryCreate(item.GetString(), UriKind.Absolute, out var input) ||
+                            input.Scheme != "content" || string.IsNullOrEmpty(input.Authority))
+                            throw new ArgumentException("请重新选择素材");
+                    }
+                    if (!p.TryGetProperty("spec", out var specArg) || specArg.ValueKind != JsonValueKind.Object)
+                        throw new ArgumentException("缺少任务参数");
+                    var spec = specArg.Deserialize<VideoJobSpec>()?.Normalize() ?? throw new ArgumentException("任务参数无效");
+                    if (kind == 0)
+                    {
+                        _ = p.GetProperty("jpeg").GetBoolean();
+                        _ = p.GetProperty("photoModel").GetInt32();
+                        _ = p.GetProperty("repair").GetInt32();
+                    }
                     if(!NativeProbe.Ready(out var why)) throw new InvalidOperationException(why);
                     var snapshot = p.Clone();
                     logStart = AppDebug.UiLogSequence;
@@ -184,11 +231,50 @@ public sealed class FlutterEndpoint : ContentProvider
                     page = kind;
                     last = "";
                     lastOutputs = Array.Empty<GallerySaver.SavedMedia>();
-                    _ = Task.Run(() => RunAsync(kind,snapshot,source));
-                    return Status();
+                    try
+                    {
+                        var state = Status();
+                        _ = Task.Run(() => RunAsync(kind,snapshot,spec,source));
+                        return state;
+                    }
+                    catch
+                    {
+                        active = null;
+                        source.Dispose();
+                        throw;
+                    }
                 default: throw new NotSupportedException(method);
             }
         }
+    }
+
+    // 在 Gate 中启动。失败后允许手动重试，重建 Activity 时复用未结束的探测。
+    private static void WarmupVulkan()
+    {
+        if (NcnnCpu.CachedVulkanDeviceCount < 0 && vulkanWarmup is not { IsCompleted: false })
+            vulkanWarmup = Task.Run(NcnnCpu.VulkanDeviceCount);
+    }
+
+    // 仅取缓存，不让冷启动或慢驱动阻塞任务状态和取消操作。
+    private static object ReadHardwareInfo()
+    {
+        bool probing = vulkanWarmup is { IsCompleted: false };
+        int vk = NcnnCpu.CachedVulkanDeviceCount;
+        var snap = NativeProbe.TryGetNpuSnapshot();
+        bool npuReady = snap.Ready && snap.Kind != NpuRuntimeKind.None;
+        return new {
+            soc = DeviceCapabilities.SocLabel(),
+            cpuCores = DeviceCapabilities.Tier.CpuCores,
+            cpu = DeviceCapabilities.CoresText(DeviceCapabilities.Tier) + $" · 默认 {DeviceCapabilities.NcnnThreads} 线程",
+            gpuReady = vk < 0 ? (bool?)null : vk > 0,
+            gpu = vk < 0 ? (probing ? "Vulkan 检测中" : "Vulkan 检测失败") :
+                vk > 0 ? "Vulkan 可用" : "Vulkan 不可用",
+            gpuPending = vk < 0 && probing,
+            npuPending = !snap.Ready,
+            npu = snap.Detail,
+            npuReady,
+            npuLabel = npuReady ? NpuPolicy.RuntimeLabel(snap.Kind) : ""
+        };
     }
 
     private static object ReadSettings()
@@ -212,7 +298,8 @@ public sealed class FlutterEndpoint : ContentProvider
     };
 
     private static int? DeferredLimit(string key) => key switch {
-        "backend" or "tier" or "quality" => 2,
+        "backend" => 3,
+        "tier" or "quality" => 2,
         "photoModel" => UpscaleService.MaxPhotoModelIndex, "repair" => 5,
         "videoModel" => VideoUpscalePolicy.MaxVideoModel,
         "engine" or "rife" => 1,
@@ -221,6 +308,16 @@ public sealed class FlutterEndpoint : ContentProvider
 
     private static void WriteSettings(JsonElement p, bool defer = false)
     {
+        // Validate the entire write before setters can reset any model session.
+        if (p.ValueKind != JsonValueKind.Object) throw new ArgumentException("设置参数无效");
+        foreach (var field in p.EnumerateObject())
+        {
+            if (field.Name is "keep" or "logs") _ = field.Value.GetBoolean();
+            else if (field.Name is "theme" or "gear" || DeferredLimit(field.Name) != null)
+                _ = field.Value.GetInt32();
+            else if (field.Name == "extra" && field.Value.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("选项参数无效");
+        }
         Dictionary<string,int> pending = null;
         foreach(var field in p.EnumerateObject())
         {
@@ -236,7 +333,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 case "theme": AppSettings.ThemeMode=(AppThemeMode)Value(2); break;
                 case "keep": AppSettings.KeepScreenOn=field.Value.GetBoolean(); break;
                 case "logs": AppSettings.ShowLogPanel=field.Value.GetBoolean(); break;
-                case "backend": AppSettings.InferenceBackend=(InferenceBackendMode)Value(2); break;
+                case "backend": AppSettings.InferenceBackend=(InferenceBackendMode)Value(3); break;
                 case "gear":
                     int gear=Math.Max(Value(3),1);
                     AppSettings.PerfGear=gear;
@@ -268,7 +365,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 hint = active != null ? JobMetrics.CurrentHint : "",
                 pending = active is { IsCancellationRequested:false } && approval?.Task.IsCompleted==false ? TaskLogTail.Display(question) : "",
                 approvalId,
-                pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.Msg, active.IsCancellationRequested)),
+                pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.Msg, active.IsCancellationRequested, JobPause.Paused)),
                 outputs = active == null && lastOutputs.Count > 0 ? lastOutputs.Select(o => new { uri = o.Uri, mime = o.Mime }).ToArray() : Array.Empty<object>(),
                 history = AppSettings.ShowLogPanel && (includeHistory || active == null) ? AppDebug.RecentTasks() : null,
                 log = active != null && page >= 0 && AppSettings.ShowLogPanel ? TaskLogTail.Display(AppDebug.Recent(5, logStart)) : ""
@@ -281,7 +378,7 @@ public sealed class FlutterEndpoint : ContentProvider
         public void Report((int pct,string msg) value) => update(value.pct,value.msg);
     }
 
-    private static async Task RunAsync(int kind, JsonElement p, CancellationTokenSource source)
+    private static async Task RunAsync(int kind, JsonElement p, VideoJobSpec spec, CancellationTokenSource source)
     {
         string title = new[]{"图片放大","视频补帧","视频超分"}[kind];
         string message = "已停止";
@@ -298,7 +395,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 {
                     ct.ThrowIfCancellationRequested();
                     long readStart = System.Environment.TickCount64;
-                    var uri = AndroidUri.Parse(input.GetString());
+                    using var uri = AndroidUri.Parse(input.GetString());
                     if(uri?.Scheme!="content") throw new IOException("请重新选择素材");
                     JobHost.Report(0,"正在读取素材 " + (paths.Count+1));
                     string path = Path.Combine(FileSystem.CacheDirectory, "src_"+Guid.NewGuid().ToString("N")+(kind==0?".img":".mp4"));
@@ -322,41 +419,165 @@ public sealed class FlutterEndpoint : ContentProvider
                     paths.Add(path);
                     AppDebug.LogD($"[导入] 第 {paths.Count} 项，{AppDebug.SizeText(new FileInfo(path).Length)}，耗时 {System.Environment.TickCount64 - readStart} ms");
                 }
-                var spec = JsonSerializer.Deserialize<VideoJobSpec>(p.GetProperty("spec").GetRawText()).Normalize();
                 if(kind==0)
                 {
+                    JobThrottle.ResetSamples();
                     bool jpeg = p.GetProperty("jpeg").GetBoolean();
+                    int photoModel = Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex);
+                    var repairMode = BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32());
                     var files = new List<string>();
                     JobMetrics.BeginBatch(paths.Count, System.Environment.TickCount64, JobPause.TotalPausedMs);
                     try
                     {
-                        for(int i=0;i<paths.Count;i++)
+                        // 双引擎是可选加速。只读取预热结果，单图与手动 CPU 不应等待驱动探测。
+                        var npu = NativeProbe.TryGetNpuSnapshot();
+                        bool allowDual = HybridAcceleratorPolicy.AllowPhotoDualEngine(
+                            paths.Count,
+                            (int)AppSettings.InferenceBackend,
+                            npu.Ready && npu.Kind != NpuRuntimeKind.None,
+                            NcnnCpu.CachedVulkanDeviceCount > 0,
+                            AppSettings.PerfGear,
+                            JobThrottle.CurrentThermalHeadroom(),
+                            MemoryGuard.AvailableBytes(refresh: true),
+                            MemoryGuard.TrimRequested,
+                            UpscaleService.ModelList[photoModel].LargeWorkspace);
+                        // Protect both prewarmed runners through all gaps between images.
+                        using var batchRun = allowDual ? new VideoService.InferenceRun() : null;
+                        UpscaleService.UpscaleRunner? npuRunner = null;
+                        UpscaleService.UpscaleRunner? gpuRunner = null;
+                        long[] pixels = Array.Empty<long>();
+                        if (allowDual)
                         {
-                            ct.ThrowIfCancellationRequested();
-                            JobPause.Wait(ct);
-                            int index=i;
-                            var sink = new ProgressSink((pct,msg)=>JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}"));
-                            string output=Path.Combine(FileSystem.CacheDirectory,"upx_"+Guid.NewGuid().ToString("N")+(jpeg?".jpg":".png"));
-                            scratch.Add(output);
-                            try
+                            npuRunner = await UpscaleService.PrewarmPrimaryPhotoRunnerAsync(spec.UpscaleScale, photoModel, ct);
+                            if (npuRunner.UseNpu)
                             {
-                                JobMetrics.Frame(i + 1);
-                                long imageStart = System.Environment.TickCount64;
-                                var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
-                                    spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
-                                    modelIndex:Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex),
-                                    blurRepairMode:BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32()));
-                                files.Add(output);
-                                AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                                pixels = new long[paths.Count];
+                                for (int i = 0; i < paths.Count; ++i)
+                                {
+                                    JobPause.Wait(ct);
+                                    pixels[i] = FrameTools.EstimatePhotoPixels(paths[i], spec.UpscaleScale);
+                                }
+                                if (PhotoBatchPlan.WorthColdProbe(pixels.Sum(), npuRunner.ProbeMsPerMPix, npuRunner.AuxReferenceMs))
+                                {
+                                    gpuRunner = await UpscaleService.TryGetAuxGpuRunnerAsync(spec.UpscaleScale, photoModel, ct, npuMsPerMPix: npuRunner.ProbeMsPerMPix);
+                                    if (gpuRunner != null) npuRunner.AuxReferenceMs = 0;
+                                }
+                                else AppDebug.LogD("[异构并行] 当前工作量不足以抵消辅助 GPU 测速成本，跳过探测");
                             }
-                            catch(Exception ex) when(ex is not System.OperationCanceledException)
+                        }
+
+                        if (npuRunner is { UseNpu: true } && gpuRunner is { UseGpu: true })
+                        {
+                            AppDebug.Log($"[异构并行] {paths.Count} 张图片按像素量、设备测速和运行耗时动态分配，温控或内存紧张时暂停辅助 GPU");
+                            string[] outputPaths = new string[paths.Count];
+                            for (int i = 0; i < paths.Count; i++)
                             {
-                                AppDebug.LogException("图片放大",ex);
-                                if(paths.Count==1) throw;
+                                outputPaths[i] = Path.Combine(FileSystem.CacheDirectory, "upx_" + Guid.NewGuid().ToString("N") + (jpeg ? ".jpg" : ".png"));
+                                scratch.Add(outputPaths[i]);
                             }
-                            finally
+                            string?[] orderedResults = new string?[paths.Count];
+                            int[] pctByItem = new int[paths.Count];
+                            int completedCount = 0;
+                            long totalPct = 0;
+                            object progressGate = new();
+                            int fatalSingle = 0;
+                            Exception? firstErr = null;
+                            void ReportAggregate(int idx, int pct, string msg)
                             {
-                                JobMetrics.StepBatch(i + 1);
+                                lock (progressGate)
+                                {
+                                    int next = Math.Clamp(pct, pctByItem[idx], 100);
+                                    if (next == pctByItem[idx] && next != 0) return;
+                                    totalPct += next - pctByItem[idx];
+                                    pctByItem[idx] = next;
+                                    JobHost.Report((int)Math.Min(98, totalPct / paths.Count), $"{completedCount}/{paths.Count}  {msg}");
+                                }
+                            }
+                            var plan = new PhotoBatchPlan(pixels, npuRunner.ProbeMsPerMPix, gpuRunner.ProbeMsPerMPix);
+                            var recovery = new SecondaryRecovery();
+                            int gpuCount = 0;
+                            long ActiveTime() => System.Environment.TickCount64 - JobPause.TotalPausedMs;
+                            bool CanUseGpu()
+                            {
+                                JobPause.Wait(ct);
+                                if (!gpuRunner.UseGpu || !npuRunner.UseNpu || UpscaleService.HasNpuFailure) return false;
+                                var head = JobThrottle.CurrentThermalHeadroom();
+                                var free = MemoryGuard.AvailableBytes(refresh: false);
+                                bool trim = MemoryGuard.TrimRequested;
+                                int gear = JobThrottle.ActiveGear;
+                                bool stop = HybridAcceleratorPolicy.ShouldSuspendSecondary(head, free, trim, gear);
+                                bool healthy = HybridAcceleratorPolicy.AllowPhotoDualEngine(paths.Count,
+                                    (int)AppSettings.InferenceBackend, true, true, gear, head, free, trim,
+                                    UpscaleService.ModelList[photoModel].LargeWorkspace);
+                                return recovery.Allow(stop, healthy, ActiveTime());
+                            }
+                            async Task<bool> ProcessPhoto(int idx, bool isSecondary)
+                            {
+                                JobPause.Wait(ct);
+                                var workerRunner = isSecondary ? gpuRunner : npuRunner;
+                                if (isSecondary) gpuCount++;
+                                var sink = new ProgressSink((pct, msg) => ReportAggregate(idx, pct, msg));
+                                try
+                                {
+                                    if (!isSecondary) JobMetrics.Frame(idx + 1);
+                                    long imageStart = ActiveTime();
+                                    var size = await UpscaleService.UpscaleAsync(paths[idx], outputPaths[idx], spec.UpscaleScale,
+                                        spec.Denoise, spec.Clarity, spec.Sharpen, spec.Unsharp, spec.Dehaze, spec.Detail, spec.Deblur,
+                                        jpeg, sink, ct, modelIndex: photoModel, blurRepairMode: repairMode, runnerOverride: workerRunner);
+                                    orderedResults[idx] = outputPaths[idx];
+                                    ReportAggregate(idx, 100, "图片处理完成");
+                                    AppDebug.Log($"[图片] 第 {idx + 1} 项({(isSecondary ? "GPU" : "NPU")})，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(outputPaths[idx]).Length)}，耗时 {ActiveTime() - imageStart} ms");
+                                    return isSecondary ? workerRunner.UseGpu : workerRunner.UseNpu;
+                                }
+                                catch (Exception ex) when (ex is not System.OperationCanceledException)
+                                {
+                                    AppDebug.LogException("图片放大", ex);
+                                    if (Interlocked.CompareExchange(ref firstErr, ex, null) == null) Interlocked.Exchange(ref fatalSingle, 1);
+                                    return false;
+                                }
+                                finally
+                                {
+                                    lock (progressGate) JobMetrics.StepBatch(++completedCount);
+                                }
+                            }
+                            await plan.RunAsync(ProcessPhoto, CanUseGpu, ActiveTime, ct);
+                            AppDebug.LogD($"[异构并行] 主通道分配 {paths.Count - gpuCount} 张，辅助 GPU 分配 {gpuCount} 张");
+                            for (int i = 0; i < orderedResults.Length; i++)
+                            {
+                                if (orderedResults[i] is { Length: > 0 } savedPath) files.Add(savedPath);
+                            }
+                            if (files.Count == 0 && fatalSingle != 0 && firstErr != null) throw firstErr;
+                        }
+                        else
+                        {
+                            for(int i=0;i<paths.Count;i++)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                JobPause.Wait(ct);
+                                int index=i;
+                                var sink = new ProgressSink((pct,msg)=>JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}"));
+                                string output=Path.Combine(FileSystem.CacheDirectory,"upx_"+Guid.NewGuid().ToString("N")+(jpeg?".jpg":".png"));
+                                scratch.Add(output);
+                                try
+                                {
+                                    JobMetrics.Frame(i + 1);
+                                    long imageStart = System.Environment.TickCount64;
+                                    var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
+                                        spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
+                                        modelIndex:photoModel,
+                                        blurRepairMode:repairMode);
+                                    files.Add(output);
+                                    AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                                }
+                                catch(Exception ex) when(ex is not System.OperationCanceledException)
+                                {
+                                    AppDebug.LogException("图片放大",ex);
+                                    if(paths.Count==1) throw;
+                                }
+                                finally
+                                {
+                                    JobMetrics.StepBatch(i + 1);
+                                }
                             }
                         }
                     }

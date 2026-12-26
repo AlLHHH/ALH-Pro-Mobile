@@ -9,7 +9,7 @@ internal sealed class MemoryBudgetException(string message) : InvalidOperationEx
 internal static class MemoryGuard
 {
     private static readonly object Gate = new();
-    private static long stamp, trimUntil;
+    private static long stamp, trimUntil, nextTrim;
     private static long? usable;
     private static int trimming;
 
@@ -39,9 +39,13 @@ internal static class MemoryGuard
 
     internal static void NotifyTrim(int level)
     {
-        if (!InferenceMemoryPolicy.TrimRequested(level)) return;
-        Interlocked.Exchange(ref trimUntil, Environment.TickCount64 + 15000);
-        if (Interlocked.Exchange(ref trimming, 1) != 0) return;
+        bool pressure = InferenceMemoryPolicy.TrimRequested(level);
+        // UI_HIDDEN can release idle networks without throttling a running foreground job.
+        if (!pressure && level != 20) return;
+        long now = Environment.TickCount64;
+        if (pressure) Interlocked.Exchange(ref trimUntil, now + 15000);
+        if (now < Interlocked.Read(ref nextTrim) || Interlocked.Exchange(ref trimming, 1) != 0) return;
+        Interlocked.Exchange(ref nextTrim, now + 2000);
         _ = Task.Run(() =>
         {
             try
@@ -49,6 +53,7 @@ internal static class MemoryGuard
                 AvailableBytes();
                 VideoService.TrimIdleInference();
             }
+            catch (Exception ex) { AppDebug.LogD("内存回收未完成 " + ex.GetType().Name); }
             finally { Volatile.Write(ref trimming, 0); }
         });
     }

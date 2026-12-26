@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Android.Graphics;
@@ -15,6 +17,15 @@ namespace ALHProMobile.Services;
 
 public static partial class VideoService
 {
+	private sealed record UpscaleStageItem(VideoBuffer Frame, double Duration, bool Last, VideoBuffer? Following) : IDisposable
+	{
+		public void Dispose()
+		{
+			Frame.Dispose();
+			Following?.Dispose();
+		}
+	}
+
 	public class VideoOptions
 	{
 		public bool Upscale { get; set; }
@@ -104,6 +115,11 @@ public static partial class VideoService
 		}
 
 		public int VfrMode { get; set; } = 1;
+
+		public int VideoCodec { get; set; }
+		public int VideoBitrateKbps { get; set; }
+		public int VideoBitrateMode { get; set; }
+		public int VideoKeyFrameSec { get; set; }
 
 		private int _exportQuality = VideoExportQuality.Default;
 
@@ -291,7 +307,20 @@ public static partial class VideoService
 	{
 		await Task.Run(async delegate
 		{
-			await ProcessCoreAsync(input, output, opt, progress, ct);
+			// The muxer deletes its target on failure. Publish a complete file only.
+			string destination = Path.GetFullPath(output);
+			if (File.Exists(destination) || destination == Path.GetFullPath(input))
+				throw new System.IO.IOException("输出文件已存在，请更换保存位置");
+			string partial = Path.Combine(Path.GetDirectoryName(destination)!, $"vidout_{Guid.NewGuid():N}.tmp.mp4");
+			try
+			{
+				await ProcessCoreAsync(input, partial, opt, progress, ct).ConfigureAwait(false);
+				ct.ThrowIfCancellationRequested();
+				if (new FileInfo(partial).Length <= 0)
+					throw new InvalidOperationException("处理结束但没有生成有效的输出文件");
+				File.Move(partial, destination);
+			}
+			finally { VideoJobRunner.TryDeletePartialOutput(partial); }
 		}, ct).ConfigureAwait(continueOnCapturedContext: false);
 	}
 
@@ -330,7 +359,10 @@ public static partial class VideoService
 		{
 			double a = (opt.Interpolate ? (fps * (double)Math.Max(1, opt.InterpFactor)) : fps);
 			int num2 = MediaFrameIO.TargetBitrate(outPx, (int)Math.Max(1.0, Math.Round(a)), opt.ExportQuality);
-			num = (long)(dur * Math.Max(num2, bitrateFloor) / 8.0);
+			int budget = opt.VideoBitrateKbps > 0
+				? VideoExportEncoding.ClampBitrateKbps(opt.VideoBitrateKbps) * 1000
+				: Math.Max(num2, bitrateFloor);
+			num = (long)(dur * budget / 8.0);
 		}
 		return batchFrames * perFramePeak + num + 67108864;
 	}
@@ -348,16 +380,20 @@ public static partial class VideoService
 	}
 
 	// RIFE captures its backend for the entire clip. A gap between pairs is not idle.
-	private static int _videoRuns;
-	private sealed class VideoRun : IDisposable
+	private static int _inferenceRuns;
+	internal static bool HasActiveRun => Volatile.Read(ref _inferenceRuns) != 0;
+	internal sealed class InferenceRun : IDisposable
 	{
-		internal VideoRun()
+		private int _disposed;
+
+		internal InferenceRun()
 		{
-			lock (_idleReleaseLock) _videoRuns++;
+			lock (_idleReleaseLock) _inferenceRuns++;
 		}
 		public void Dispose()
 		{
-			lock (_idleReleaseLock) _videoRuns--;
+			if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+			lock (_idleReleaseLock) _inferenceRuns--;
 			ReleaseIdleNetworks();
 		}
 	}
@@ -366,7 +402,7 @@ public static partial class VideoService
 	{
 		lock (_idleReleaseLock)
 		{
-			if (_videoRuns != 0 || UpscaleService.AnyInFlight || RifeService.AnyInFlight) return;
+			if (_inferenceRuns != 0 || UpscaleService.AnyInFlight || RifeService.AnyInFlight) return;
 			ReleaseIdleNetworksFresh("内存压力");
 		}
 	}
@@ -387,28 +423,22 @@ public static partial class VideoService
 	{
 		try
 		{
-			if (UpscaleService.AnyInFlight || RifeService.AnyInFlight)
+			lock (_idleReleaseLock)
 			{
-				AppDebug.LogD("[资源释放] 还有其它超分/补帧任务在使用同一套网络,本次不释放(由最后一个使用者收尾时释放)");
-				return;
-			}
-			if (UpscaleService.HasGpuFailure || RifeService.IsBackendDegraded)
-			{
-				// 失败/降级状态只活在本作业内：立刻重置并清掉探测结论，下一作业重新探测，绝不把硬件故障带过去。
-				ReleaseIdleNetworksFresh("上一作业出现 GPU 降级/失败");
-				return;
+				// A dual-engine batch retains runners between calls, just like RIFE between pairs.
+				if (_inferenceRuns != 0 || UpscaleService.AnyInFlight || RifeService.AnyInFlight) return;
+				if (UpscaleService.HasGpuFailure || UpscaleService.HasNpuFailure || RifeService.IsBackendDegraded)
+				{
+					ReleaseIdleNetworksFresh("上一作业出现 NPU/GPU 降级或失败");
+					return;
+				}
 			}
 			if (MemoryGuard.Constrained)
 			{
 				TrimIdleInference();
 				return;
 			}
-			int pending = VideoJobQueue.PendingCount;
-			if (pending > 0)
-			{
-				AppDebug.LogD($"[资源释放] 队列还有 {pending} 个作业待处理:保留常驻超分/RIFE 网络供下一作业直接复用(避免重复 GPU 探测/建网)");
-				return;
-			}
+			// Keep one timer even if queued jobs are canceled before they can start.
 			lock (_idleReleaseLock)
 			{
 				if (_idleReleaseScheduled)
@@ -431,7 +461,7 @@ public static partial class VideoService
 						{
 							// 窗口内又有作业接手/其它页面在用：保持“已排程”状态继续等下一个窗口，
 							// 这样新作业结束后网络仍会由本定时器按空闲窗口释放，不会因提前 return 而永久滞留。
-							bool busy = _videoRuns != 0 || UpscaleService.AnyInFlight || RifeService.AnyInFlight || VideoJobQueue.IsBusy || VideoJobQueue.PendingCount > 0;
+							bool busy = _inferenceRuns != 0 || UpscaleService.AnyInFlight || RifeService.AnyInFlight || VideoJobQueue.HasWork;
 							if (!busy)
 							{
 								_idleReleaseScheduled = false;
@@ -557,7 +587,7 @@ public static partial class VideoService
 	private static async Task ProcessCoreAsync(string input, string output, VideoOptions opt, IProgress<(int pct, string msg)>? progress, CancellationToken ct)
 	{
 		if (MemoryGuard.Constrained) TrimIdleInference();
-		using var activeRun = new VideoRun();
+		using var activeRun = new InferenceRun();
 		long tTask = Stopwatch.GetTimestamp();
 		long wallStart = Android.OS.SystemClock.ElapsedRealtime();
 		long awakeStart = Android.OS.SystemClock.UptimeMillis();
@@ -627,7 +657,7 @@ public static partial class VideoService
 			long num = FreeBytes();
 			int probeBatch = ChooseBatchFrames(px, item3, opt, num, out _);
 			totalEst = MediaFrameIO.ProbeFrameCount(input, srcFps);
-			int sourceBits = (opt.Interpolate || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
+			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
 				? MediaFrameIO.SourceBitrate(input, srcDur) : 0;
 			int bitrateFloor = opt.Interpolate
 				? VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality)
@@ -729,7 +759,9 @@ public static partial class VideoService
 				}
 				NcnnNet.ResetWarpStats();
 			}
-			bool planar = useAlh && !opt.Upscale && !opt.HasEnhance && ((srcW | srcH) & 1) == 0;
+			// Original frames never need a lossy YUV -> RGB -> YUV round trip.
+			// Reserve RGB working space for RIFE even when decoding to I420.
+			bool planar = opt.Interpolate && !opt.Upscale && !opt.HasEnhance && ((srcW | srcH) & 1) == 0;
 			bool parallel = !opt.Upscale || memoryPipe;
 			bool allowReuse = item3 * 4 <= MaxReuseBitmapBytes;
 			long reuseBudget = 0;
@@ -764,13 +796,13 @@ public static partial class VideoService
 			}
 			else
 			{
-				long extra = checked((planar ? 6L : 16L) * px + 8L * item3 + (32L << 20));
+				long extra = checked((planar && useAlh ? 6L : 16L) * px + 8L * item3 + (32L << 20));
 				if (parallel && !MemoryGuard.CanPipeline(checked(inferenceBudget + extra)))
 				{
 					parallel = false;
 					AppDebug.Log("内存余量有限，改用串行滑窗");
 				}
-				MemoryGuard.Require(checked(inferenceBudget + (planar ? 5L : 8L) * px + 4L * item3), "视频滑窗");
+				MemoryGuard.Require(checked(inferenceBudget + (planar && useAlh ? 5L : 8L) * px + 4L * item3), "视频滑窗");
 			}
 			// Allow overlapping work only while memory permits. Each completed
 			// encode returns one slot. Under pressure wait for all submitted frames
@@ -797,7 +829,22 @@ public static partial class VideoService
 			double emittedDur = 0;
 			double nominal = 1.0 / Math.Max(1, srcFps);
 			(int Std, int Trc, int Rng) tags = default;
-			AppDebug.LogD($"视频内存滑窗: {(parallel ? "解码 ∥ 推理 ∥ 编码，队列各 1 帧" : "串行")}，{(planar ? "优先 I420" : "BGRA")}，无中间文件");
+			bool dualStage = false;
+			if (opt.Interpolate && opt.Upscale && !useAlh && parallel && target != null)
+			{
+				bool upscaleUsesNpu = await UpscaleService.PrewarmVideoRunnerUsesNpuAsync(target, upModel, ct, tileBuffer!).ConfigureAwait(continueOnCapturedContext: false);
+				bool rifeUsesGpu = upscaleUsesNpu && RifeService.PrewarmForDualStage(ct);
+				dualStage = HybridAcceleratorPolicy.AllowVideoDualStage(
+					opt.Upscale, opt.Interpolate, useAlh, upscaleUsesNpu, rifeUsesGpu,
+					JobThrottle.ActiveGear, JobThrottle.CurrentThermalHeadroom(),
+					MemoryGuard.AvailableBytes(refresh: false), MemoryGuard.TrimRequested,
+					checked((long)srcW * srcH * 4L));
+				if (dualStage)
+				{
+					AppDebug.Log("[异构并行] 视频「补帧 + 超分」已启用 4 级流水线：硬解 ∥ GPU RIFE ∥ NPU 超分 ∥ 硬编");
+				}
+			}
+			AppDebug.LogD($"视频内存滑窗: {(parallel ? (dualStage ? "解码 ∥ GPU RIFE ∥ NPU 超分 ∥ 编码，队列各 1 帧" : "解码 ∥ 推理 ∥ 编码，队列各 1 帧") : "串行")}，{(planar ? "优先 I420" : "BGRA")}，无中间文件");
 			// Display the source timeline rate, including fractional rates and
 			// interpolation. Codec throughput limits do not define playback FPS.
 			long expectedOutFrames = opt.Interpolate ? Math.Max(1L, (long)totalEstSafe * Math.Max(1, opt.InterpFactor)) : totalEstSafe;
@@ -805,9 +852,21 @@ public static partial class VideoService
 			JobMetrics.Stage("解码");
 			JobHost.PushUnit(-1, -1);
 			progress?.Report((1, "开始解码"));
-			BoundedFlow.Run<VideoBuffer, VideoPacket>(
-				token => DecodeFrames(input, srcFps, totalEst, pool, planar, detector, progress, token),
-				Render, Encode, parallel, ct);
+			// A failed fourth stage must wake the outer flow, including a paused
+			// decoder or a blocked encoder send. Preserve the original error.
+			using var pipelineStop = dualStage ? CancellationTokenSource.CreateLinkedTokenSource(ct) : null;
+			ExceptionDispatchInfo? stageFailure = null;
+			try
+			{
+				BoundedFlow.Run<VideoBuffer, VideoPacket>(
+					token => DecodeFrames(input, srcFps, totalEst, pool, planar, detector, progress, token),
+					Render, Encode, parallel, pipelineStop?.Token ?? ct);
+			}
+			catch (OperationCanceledException) when (stageFailure != null && !ct.IsCancellationRequested)
+			{
+				stageFailure.Throw();
+				throw;
+			}
 			if (totalSrc < 2) throw new InvalidOperationException("视频帧太少,无法处理");
 			if (detector != null)
 			{
@@ -824,8 +883,11 @@ public static partial class VideoService
 				var frame = packet.Frame;
 				enc ??= MediaFrameIO.FrameEncodeSession.Open(null, output, encKeyFps, opt.ExportQuality, input,
 					rotDeg, token, fpsTimeline, tags, frame.Bitmap, frame.Planes, frame.W, frame.H,
-					target != null, target?.SoftwareHevc == true, bitrateFloor, keepAudio: opt.KeepAudio);
-				enc.FeedBorrowed(frame.Bitmap, frame.Planes, packet.Duration, packet.Last, token, packet.RepeatOutput);
+					target != null, target?.SoftwareHevc == true, bitrateFloor, keepAudio: opt.KeepAudio,
+					videoCodec: opt.VideoCodec, bitrateKbps: opt.VideoBitrateKbps,
+					bitrateMode: opt.VideoBitrateMode, keyFrameSec: opt.VideoKeyFrameSec);
+				enc.FeedBorrowed(frame.Bitmap, frame.Planes, packet.Duration, packet.Last, token,
+					packet.RepeatOutput, packet.CacheOutput);
 				msEncode += Ms(started);
 				encoded?.Release();
 			}
@@ -842,14 +904,29 @@ public static partial class VideoService
 				bool draining = false;
 				bool slowHintShown = false;
 				int renderedSamples = 0;
+				int trimUpscalePending = 0;
+				BlockingCollection<UpscaleStageItem>? upscaleQueue = null;
+				ManualResetEventSlim? stageDrained = null;
+				Task? upscaleWorker = null;
+				object stageLock = new();
+				int stagePending = 0;
+				var secondaryRecovery = new SecondaryRecovery();
 				try
 				{
+					if (dualStage)
+					{
+						upscaleQueue = new BlockingCollection<UpscaleStageItem>(1);
+						stageDrained = new ManualResetEventSlim(true);
+						upscaleWorker = Task.Factory.StartNew(ConsumeUpscale, CancellationToken.None,
+							TaskCreationOptions.LongRunning, TaskScheduler.Default);
+					}
 					foreach (var next in frames)
 					{
 						token.ThrowIfCancellationRequested();
 						JobPause.Wait(token);
-						totalSrc++;
-						JobMetrics.Frame(totalSrc);
+						int currentTotalSrc = Volatile.Read(ref totalSrc) + 1;
+						Volatile.Write(ref totalSrc, currentTotalSrc);
+						JobMetrics.Frame(currentTotalSrc);
 						bool pressure = MemoryGuard.Constrained;
 						if (pressure != compact)
 						{
@@ -858,19 +935,26 @@ public static partial class VideoService
 							if (compact)
 							{
 								// The encoder owns a separate retained reference to any queued frame.
-								previousInput?.Dispose();
-								previousInput = null;
-								previousOutput?.Dispose();
-								previousOutput = null;
-								allowReuse = false;
-								tileBuffer?.Trim();
+								if (dualStage)
+								{
+									Volatile.Write(ref trimUpscalePending, 1);
+								}
+								else
+								{
+									previousInput?.Dispose();
+									previousInput = null;
+									previousOutput?.Dispose();
+									previousOutput = null;
+									tileBuffer?.Trim();
+								}
+								Volatile.Write(ref allowReuse, false);
 								AppDebug.Log("可用内存下降，已缩减帧池并释放重复帧缓存");
 							}
 							else if (pairedUpscale && reuseBudget > 0)
-								allowReuse = MemoryGuard.CanPipeline(reuseBudget);
+								Volatile.Write(ref allowReuse, MemoryGuard.CanPipeline(reuseBudget));
 						}
 						MemoryGuard.Require(32L << 20, "视频运行余量", refresh: false);
-						if (totalSrc == 1)
+						if (currentTotalSrc == 1)
 						{
 							tags = next.Tags;
 							firstPts = next.Pts;
@@ -905,11 +989,12 @@ public static partial class VideoService
 							}
 							if (!span.Append(lastDelta, next.Keep, dedup?.GridStep ?? 1,
 								interpolate && lastDelta > 4 * nominal)) continue;
-							if (emitted == 0) AppDebug.LogD($"[解码] 首帧对就绪，距作业开始 {Ms(tTask)} ms");
-							if (opt.Interpolate && emitted > 0) PerfCounters.InterpDecodeReuse();
+							if (Volatile.Read(ref emitted) == 0) AppDebug.LogD($"[解码] 首帧对就绪，距作业开始 {Ms(tTask)} ms");
+							if (opt.Interpolate && Volatile.Read(ref emitted) > 0) PerfCounters.InterpDecodeReuse();
 							Pair(left, next);
 							if (!next.Keep) continue;
 						}
+						left?.ReleaseRifeBitmap();
 						left?.Dispose();
 						left = next.Retain();
 					}
@@ -921,28 +1006,114 @@ public static partial class VideoService
 						// Keep the last source picture for its true duration. Emit all
 						// factor slots here so the muxer never guesses a VFR tail length.
 						for (int i = 0; i < factor; i++)
-							Emit(left, tail / factor, i == factor - 1);
+							SubmitEmit(left, tail / factor, i == factor - 1);
 					}
+				}
+				catch
+				{
+					// Wake the worker before joining, even if the producer failed during pause.
+					pipelineStop?.Cancel();
+					throw;
 				}
 				finally
 				{
-					tileBuffer?.Trim();
-					left?.Dispose();
-					previousInput?.Dispose();
-					previousOutput?.Dispose();
+					try
+					{
+						upscaleQueue?.CompleteAdding();
+						upscaleWorker?.GetAwaiter().GetResult();
+					}
+					finally
+					{
+						while (upscaleQueue != null && upscaleQueue.TryTake(out var leftover))
+							leftover.Dispose();
+						left?.Dispose();
+						previousInput?.Dispose();
+						previousOutput?.Dispose();
+						upscaleQueue?.Dispose();
+						stageDrained?.Dispose();
+						tileBuffer?.Trim();
+					}
+				}
+
+				void ConsumeUpscale()
+				{
+					try
+					{
+						foreach (var item in upscaleQueue.GetConsumingEnumerable(token))
+						{
+							try
+							{
+								using (item) Emit(item.Frame, item.Duration, item.Last, item.Following);
+							}
+							finally
+							{
+								lock (stageLock)
+								{
+									if (--stagePending == 0) stageDrained.Set();
+								}
+							}
+						}
+					}
+					catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+					catch (System.Exception ex)
+					{
+						Interlocked.CompareExchange(ref stageFailure, ExceptionDispatchInfo.Capture(ex), null);
+						pipelineStop!.Cancel();
+					}
+				}
+
+				void SubmitEmit(VideoBuffer source, double duration, bool last, VideoBuffer following = null)
+				{
+					if (!dualStage)
+					{
+						Emit(source, duration, last, following);
+						return;
+					}
+					double head = JobThrottle.CurrentThermalHeadroom();
+					long? free = MemoryGuard.AvailableBytes(refresh: false);
+					bool trim = MemoryGuard.TrimRequested;
+					int gear = JobThrottle.ActiveGear;
+					bool stop = HybridAcceleratorPolicy.ShouldSuspendSecondary(head, free, trim, gear)
+						|| UpscaleService.HasNpuFailure || RifeService.IsBackendDegraded;
+					bool suspend = !secondaryRecovery.Allow(stop,
+						HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true,
+							gear, head, free, trim, (long)srcW * srcH * 4), Environment.TickCount64);
+					if (suspend) stageDrained!.Wait(token);
+					var staged = new UpscaleStageItem(source.Retain(), duration, last, following?.Retain());
+					lock (stageLock)
+					{
+						stagePending++;
+						stageDrained!.Reset();
+					}
+					try
+					{
+						upscaleQueue!.Add(staged, token);
+					}
+					catch
+					{
+						lock (stageLock)
+						{
+							if (--stagePending == 0) stageDrained!.Set();
+						}
+						staged.Dispose();
+						throw;
+					}
+					// After Add only the consumer or final drain owns staged. Wait outside
+					// the rollback block so the next RIFE pass cannot overlap this upscale.
+					if (suspend) stageDrained!.Wait(token);
 				}
 
 				void Pair(VideoBuffer a, VideoBuffer b)
 				{
 					int slots = span.Slots;
-					Emit(a, span.Duration(0), false, pairedUpscale ? b : null);
+					SubmitEmit(a, span.Duration(0), false, pairedUpscale ? b : null);
 					if (slots == 1) return;
 					bool cut = !span.Hold && opt.SceneCutEnabled && StreamCut(a, b, opt.SceneCut / 100.0, history);
 					if (cut) cutPairs++;
 					// Exact duplicates require no optical flow, but still own every output timestamp.
 					if (span.Hold || cut || a.SamePixels(b))
 					{
-						for (int i = 1; i < slots; i++) Emit(a, span.Duration(i), false);
+						for (int i = 1; i < slots; i++) SubmitEmit(a, span.Duration(i), false);
 						return;
 					}
 					if (useAlh && ((a.W | a.H) & 1) == 0 && AlhFlowService.CanInterpPair(a.W, a.H, slots))
@@ -955,9 +1126,9 @@ public static partial class VideoService
 						{
 							while (cursor < index)
 							{
-								Emit(got == 0 ? a : result, span.Duration(cursor++), false);
+								SubmitEmit(got == 0 ? a : result, span.Duration(cursor++), false);
 							}
-							Emit(result, span.Duration(cursor++), false);
+							SubmitEmit(result, span.Duration(cursor++), false);
 							got++;
 						}
 						long start = Stopwatch.GetTimestamp();
@@ -981,7 +1152,7 @@ public static partial class VideoService
 						token.ThrowIfCancellationRequested();
 						interpMadeAll += got;
 						interpDegradedAll += slots - 1 - got;
-						while (cursor < slots) Emit(got == 0 ? a : b, span.Duration(cursor++), false);
+						while (cursor < slots) SubmitEmit(got == 0 ? a : b, span.Duration(cursor++), false);
 						if (!slowHintShown && !opt.Upscale && opt.Interpolate && got > 0)
 						{
 							string? advice = JobMetrics.SlowFrameAdvice(Ms(pairStarted), ++renderedSamples, totalEstSafe, upscale: false);
@@ -1003,22 +1174,20 @@ public static partial class VideoService
 						releaseLargeRife |= RifePolicy.ReleaseAfterJob(fallback.Budget);
 					}
 					if (useAlh) AppDebug.LogD($"ALH Frame 当前尺寸单对最多 {AlhFlowService.MaxPairFrames(a.W, a.H)} 帧，超限或尺寸不符，切换至 RIFE 补帧");
-					using var rgbA = a.Planes == null ? null : ToRgb(a);
-					using var rgbB = b.Planes == null ? null : ToRgb(b);
-					// SamePixels already checked RGB buffers. Converted YUV pairs
-					// can still be identical after rounding, so check those once.
-					var rifePair = new RifeInputPair(a.RifeIdentity, b.RifeIdentity,
-						rgbA == null && rgbB == null ? false : null);
+					// The exact source-plane comparison already excluded duplicates.
+					var rgbA = a.RifeBitmap();
+					var rgbB = b.RifeBitmap();
+					var rifePair = new RifeInputPair(a.RifeIdentity, b.RifeIdentity, false);
 					long rifePairStarted = Stopwatch.GetTimestamp();
 					for (int i = 1; i < slots; i++)
 					{
 						token.ThrowIfCancellationRequested();
 						JobPause.Wait(token);
 						long started = Stopwatch.GetTimestamp();
-						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA ?? a.Bitmap, rgbB ?? b.Bitmap, span.Phase(i), token, rifePair, deferUpscale: !opt.Upscale && !opt.HasEnhance));
+						using var interpolated = new VideoBuffer(RifeService.InterpBitmap(rgbA, rgbB, span.Phase(i), token, rifePair, deferUpscale: !opt.Upscale && !opt.HasEnhance));
 						token.ThrowIfCancellationRequested();
 						msInterp += Ms(started);
-						Emit(interpolated, span.Duration(i), false);
+						SubmitEmit(interpolated, span.Duration(i), false);
 						interpMadeAll++;
 					}
 					if (!slowHintShown && !opt.Upscale && opt.Interpolate && slots > 1)
@@ -1037,6 +1206,14 @@ public static partial class VideoService
 				{
 					token.ThrowIfCancellationRequested();
 					JobPause.Wait(token);
+					if (Interlocked.Exchange(ref trimUpscalePending, 0) != 0)
+					{
+						previousInput?.Dispose();
+						previousInput = null;
+						previousOutput?.Dispose();
+						previousOutput = null;
+						tileBuffer?.Trim();
+					}
 					long paused = JobPause.TotalPausedMs;
 					JobThrottle.ReportFrameMs(emitPrev == 0 ? 0 : Ms(emitPrev) - (paused - emitPrevPaused));
 					emitPrevPaused = paused;
@@ -1045,8 +1222,10 @@ public static partial class VideoService
 					if (!opt.Upscale) JobThrottle.WaitAsync(token).GetAwaiter().GetResult();
 					// The right side is a look-ahead frame. Report the source frame
 					// being rendered, not the one already decoded for the next pair.
+					Thread.MemoryBarrier();
 					int leftIndex = emitted / factor + 1;
 					int current = Math.Min(last ? totalSrc : leftIndex, totalEstSafe);
+					int currentEmitted = Volatile.Read(ref emitted);
 					int pct = PctIn(2, 98, current, totalEstSafe);
 					string stage = opt.Upscale ? "超分" : opt.Interpolate ? "补帧" : opt.HasEnhance ? "增强" : "输出";
 					JobMetrics.Stage(stage);
@@ -1055,7 +1234,7 @@ public static partial class VideoService
 						reportedIndex = current;
 						JobHost.PushUnit(current, totalEstSafe, stage);
 					}
-					if (pct != lastPct || emitted % 30 == 0)
+					if (pct != lastPct || currentEmitted % 30 == 0)
 					{
 						lastPct = pct;
 						progress?.Report((pct, $"{stage} 第{current}帧/共{totalEstSafe}帧"));
@@ -1071,12 +1250,12 @@ public static partial class VideoService
 								draining = drain;
 								AppDebug.LogD(drain ? "可用内存下降，等待编码端释放画布" : "可用内存恢复，继续并行编码");
 							}
-							while (completed < emitted && encoded.Wait(drain ? Timeout.Infinite : 0, token))
+							while (completed < currentEmitted && encoded.Wait(drain ? Timeout.Infinite : 0, token))
 								completed++;
 						}
 						long start = Stopwatch.GetTimestamp();
 						if (previousInput != null || following != null) PerfCounters.FrameHashNoDecode();
-						bool sameNext = following != null && source.SamePixels(following);
+						bool sameNext = !compact && following != null && source.SamePixels(following);
 						bool reuse = pairedUpscale ? previousOutput != null : previousInput != null && source.SamePixels(previousInput);
 						if (reuse)
 						{
@@ -1107,7 +1286,7 @@ public static partial class VideoService
 								if (!pairedUpscale) previousInput = source.Retain();
 								previousOutput = rendered.Retain();
 							}
-							send(new VideoPacket(rendered.Retain(), duration, last));
+							send(new VideoPacket(rendered.Retain(), duration, last, CacheOutput: previousOutput != null));
 						}
 						long elapsed = Ms(start);
 						if (opt.Upscale)
@@ -1125,12 +1304,12 @@ public static partial class VideoService
 							}
 						}
 						else msEnhance += elapsed;
-						if (frameLog.ShouldLog(Environment.TickCount64, emitted + 1, totalEstSafe))
-							AppDebug.LogD(JobMetrics.FrameSample(stage, emitted + 1, elapsed, reuse, frameLog.TakeSuppressedSinceLog()) +
+						if (frameLog.ShouldLog(Environment.TickCount64, currentEmitted + 1, totalEstSafe))
+							AppDebug.LogD(JobMetrics.FrameSample(stage, currentEmitted + 1, elapsed, reuse, frameLog.TakeSuppressedSinceLog()) +
 								(reuse ? "" : tileBuffer?.FrameStats()));
 					}
 					else send(new VideoPacket(source.Retain(), duration, last));
-					emitted++;
+					Volatile.Write(ref emitted, currentEmitted + 1);
 					emittedDur += duration;
 					tailDurs.Add(duration);
 					if (tailDurs.Count > 5) tailDurs.RemoveAt(0);
@@ -1281,6 +1460,11 @@ public static partial class VideoService
 			catch
 			{
 			}
+			if (!ct.IsCancellationRequested)
+			{
+				UpscaleService.SaveTiming(tileBuffer);
+				if (opt.Interpolate && !useAlh) RifeService.SaveTiming();
+			}
 			progress?.Report((100, "完成"));
 			AppDebug.Log("全部完成");
 		}
@@ -1308,12 +1492,19 @@ public static partial class VideoService
 			}
 			JobMetrics.EndVideo();
 			if (opt.Interpolate) AlhFlowService.EndRun();
-			if (jobFailed || ct.IsCancellationRequested)
+			lock (_idleReleaseLock)
 			{
-				ReleaseIdleNetworksFresh(jobFailed ? "作业失败" : "任务已取消");
+				if (_inferenceRuns == 1 && !UpscaleService.AnyInFlight && !RifeService.AnyInFlight)
+					ReleaseAfterVideo();
 			}
-			else
+
+			void ReleaseAfterVideo()
 			{
+				if (jobFailed || ct.IsCancellationRequested)
+				{
+					ReleaseIdleNetworksFresh(jobFailed ? "作业失败" : "任务已取消");
+					return;
+				}
 				int upModelDone = opt.UpscaleModel >= 0 ? VideoUpscalePolicy.Model(opt.UpscaleModel) : UpscaleService.VideoModelIndex;
 				if (opt.UpscalePlan?.SoftwareHevc == true || (opt.Upscale && UpscaleService.VideoModel(upModelDone).LargeWorkspace))
 					UpscaleService.ResetSession();
@@ -1324,17 +1515,6 @@ public static partial class VideoService
 				}
 			}
 		}
-	}
-
-	private static SKBitmap ToRgb(VideoBuffer frame)
-	{
-		var bmp = new SKBitmap(frame.W, frame.H, SKColorType.Bgra8888, SKAlphaType.Opaque);
-		try
-		{
-			MediaFrameIO.PlanarToBgra(frame.Planes, 0, bmp, frame.W, frame.H, frame.Matrix);
-			return bmp;
-		}
-		catch { bmp.Dispose(); throw; }
 	}
 
 	private static void LogPhase(string name, long ms, int frames)
@@ -1385,7 +1565,9 @@ public static partial class VideoService
 			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o) + ")") : "关");
 			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去除重复帧 {value2}";
 			string text2 = (o.HasEnhance ? ($" · 降噪 {((o.Denoise == 0) ? "关" : ((o.Denoise == 1) ? "弱" : ((o.Denoise == 2) ? "中" : "强")))} · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
-			string text3 = "MP4 导出质量 " + VideoExportQuality.Name(o.ExportQuality);
+			string text3 = "MP4 导出质量 " + VideoExportQuality.Name(o.ExportQuality)
+				+ $" · 编码格式 {VideoExportEncoding.CodecName(o.VideoCodec)} · 目标码率 {VideoExportEncoding.BitrateName(o.VideoBitrateKbps)}"
+				+ $" · 码率模式 {VideoExportEncoding.BitrateModeName(o.VideoBitrateMode)} · 关键帧间隔 {VideoExportEncoding.KeyFrameSecName(o.VideoKeyFrameSec)}";
 			string text4 = o.VfrMode switch
 			{
 				0 => "关",
@@ -1637,76 +1819,5 @@ public static partial class VideoService
 		}
 		ar /= pixels.Length; ag /= pixels.Length; ab /= pixels.Length;
 		return gray;
-	}
-
-	private static double Median(List<double> v)
-	{
-		double[] array = new double[v.Count];
-		v.CopyTo(array);
-		Array.Sort(array);
-		int num = array.Length / 2;
-		if ((array.Length & 1) != 1)
-		{
-			return (array[num - 1] + array[num]) * 0.5;
-		}
-		return array[num];
-	}
-
-	private static double HistCorr(byte[] a, byte[] b)
-	{
-		if (a.Length != b.Length || a.Length == 0)
-		{
-			return 1.0;
-		}
-		Span<int> span = stackalloc int[32];
-		Span<int> span2 = stackalloc int[32];
-		for (int i = 0; i < a.Length; i++)
-		{
-			span[a[i] >> 3]++;
-			span2[b[i] >> 3]++;
-		}
-		double num = 0.0;
-		double num2 = 0.0;
-		for (int j = 0; j < 32; j++)
-		{
-			num += (double)span[j];
-			num2 += (double)span2[j];
-		}
-		num /= 32.0;
-		num2 /= 32.0;
-		double num3 = 0.0;
-		double num4 = 0.0;
-		double num5 = 0.0;
-		for (int k = 0; k < 32; k++)
-		{
-			double num6 = (double)span[k] - num;
-			double num7 = (double)span2[k] - num2;
-			num3 += num6 * num7;
-			num4 += num6 * num6;
-			num5 += num7 * num7;
-		}
-		if (num4 <= 0.0 || num5 <= 0.0)
-		{
-			return 1.0;
-		}
-		return num3 / Math.Sqrt(num4 * num5);
-	}
-
-	private static double MeanAbsDiff(byte[] a, byte[] b)
-	{
-		if (a.Length != b.Length)
-		{
-			return double.MaxValue;
-		}
-		long num = 0L;
-		for (int i = 0; i < a.Length; i++)
-		{
-			num += Math.Abs(a[i] - b[i]);
-		}
-		if (a.Length == 0)
-		{
-			return 0.0;
-		}
-		return (double)num / (double)a.Length;
 	}
 }

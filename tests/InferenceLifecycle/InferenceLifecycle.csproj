@@ -3,6 +3,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../../ALHProMobile/Services/Cleanup.cs" Link="Cleanup.cs" />
@@ -17,6 +18,8 @@
     <Compile Include="../../ALHProMobile/Services/AnimeReconstruction.cs" Link="AnimeReconstruction.cs" />
     <Compile Include="../../ALHProMobile/Services/InterpolationPolicy.cs" Link="InterpolationPolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/RifePolicy.cs" Link="RifePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/RifeBackendCache.cs" Link="RifeBackendCache.cs" />
+    <Compile Include="../../ALHProMobile/Services/BlurPreScalePolicy.cs" Link="BlurPreScalePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/InferenceMemoryPolicy.cs" Link="InferenceMemoryPolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/ThrottlePolicy.cs" Link="ThrottlePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/ExitReason.cs" Link="ExitReason.cs" />
@@ -32,5 +35,14 @@
     <Compile Include="../../ALHProMobile/Services/VideoUpscalePolicy.cs" Link="VideoUpscalePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/VideoTileReuse.cs" Link="VideoTileReuse.cs" />
     <Compile Include="../../ALHProMobile/Services/GpuQualify.cs" Link="GpuQualify.cs" />
+    <Compile Include="../../ALHProMobile/Services/NpuPolicy.cs" Link="NpuPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/NhwcPixelLayout.cs" Link="NhwcPixelLayout.cs" />
+    <Compile Include="../../ALHProMobile/Services/MaliTilePolicy.cs" Link="MaliTilePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/HybridAcceleratorPolicy.cs" Link="HybridAcceleratorPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/PhotoBatchPlan.cs" Link="PhotoBatchPlan.cs" />
+    <Compile Include="../../ALHProMobile/Services/BackendProbePolicy.cs" Link="BackendProbePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/InferenceHistory.cs" Link="InferenceHistory.cs" />
+    <Compile Include="../../ALHProMobile/Services/NcnnToOnnxConverter.cs" Link="NcnnToOnnxConverter.cs" />
+    <Compile Include="../../ALHProMobile/Services/NcnnToTfliteConverter.cs" Link="NcnnToTfliteConverter.cs" />
   </ItemGroup>
 </Project>

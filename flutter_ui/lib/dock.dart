@@ -5,8 +5,9 @@ import 'package:flutter/physics.dart'
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'engine.dart';
 import 'dock_lens.dart';
+import 'dock_metrics.dart';
+import 'kyant_dock.dart';
 import 'dock_glass.dart';
-import 'widgets.dart' show settleCurve;
 
 class Dock extends StatefulWidget {
   const Dock({
@@ -14,9 +15,11 @@ class Dock extends StatefulWidget {
     required this.selected,
     required this.onSelect,
     this.glass = true,
+    this.source,
   });
   final int selected;
   final bool glass;
+  final DockSource? source;
   final ValueChanged<int> onSelect;
   @override
   State<Dock> createState() => _DockState();
@@ -32,19 +35,32 @@ double filterDockSpeed(double previous, double delta, double seconds) {
 }
 
 class _DockState extends State<Dock> with TickerProviderStateMixin {
-  static const height = 64.0, inset = 5.0;
+  static const height = DockMetrics.height, inset = DockMetrics.inset;
+  static const minTapLift = .58;
   late final press = AnimationController(vsync: this);
-  late final recoil = AnimationController.unbounded(vsync: this);
   late final position = AnimationController.unbounded(
     vsync: this,
     value: widget.selected.toDouble(),
   );
   late final highlight = ValueNotifier<int>(widget.selected);
   final speed = ValueNotifier<double>(0);
+  late final motion = Listenable.merge([position, press, speed]);
 
   @override
   void initState() {
     super.initState();
+    goal = widget.selected;
+    press.addListener(() {
+      // Even a tap that ends before the first vsync gets a single lift.
+      if (pointer == null &&
+          press.value >= minTapLift &&
+          (press.status == AnimationStatus.forward || press.isCompleted)) {
+        _release();
+      }
+    });
+    press.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed) _stopFlow();
+    });
     // Text changes only at a slot boundary, never on each frame of a drag.
     position.addListener(() {
       if ((position.value - highlight.value).abs() > .53 || !dragging) {
@@ -57,10 +73,13 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   Duration _lastTime = Duration.zero;
   double _lastPlace = 0;
   bool still = false, dragging = false, glass = false;
+  bool get animateGlass => glass && !still;
   int? pointer;
   Offset origin = Offset.zero;
-  double step = 1, grip = 0;
-  late int goal = widget.selected;
+  double step = 1, dragAnchor = 0;
+  bool horizontalLocked = false;
+  // 在 initState 捕获首次选中页，避免首次外部切页才延迟读取新值。
+  late int goal;
 
   @override
   void didChangeDependencies() {
@@ -70,16 +89,12 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   }
 
   void _applyPreferences() {
-    glass = widget.glass && !still && !MediaQuery.highContrastOf(context);
-    if (!glass) {
-      flow.stop();
-      speed.value = 0;
-      recoil.value = 0;
-    }
-    if (still) {
+    glass = widget.glass && !MediaQuery.highContrastOf(context);
+    if (!animateGlass) {
+      _stopFlow();
       press.value = 0;
-      if (pointer == null) position.value = goal.toDouble();
     }
+    if (still && pointer == null) position.value = goal.toDouble();
   }
 
   @override
@@ -90,7 +105,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     if (widget.selected != old.selected &&
         pointer == null &&
         widget.selected != goal) {
-      _move(widget.selected);
+      _travel(widget.selected);
     }
   }
 
@@ -101,12 +116,21 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     position.dispose();
     highlight.dispose();
     press.dispose();
-    recoil.dispose();
     super.dispose();
   }
 
+  void _stopFlow() {
+    flow.stop();
+    speed.value = 0;
+  }
+
   void _track() {
-    if (!glass || flow.isActive) return;
+    // 只在镜面抬起时追踪速度，回到静息立即停表。
+    if (!animateGlass ||
+        flow.isActive ||
+        (pointer == null && press.isDismissed && !press.isAnimating)) {
+      return;
+    }
     _lastTime = Duration.zero;
     _lastPlace = position.value;
     flow.start();
@@ -115,13 +139,13 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   void _advance(Duration time) {
     final dt = (time - _lastTime).inMicroseconds / 1e6;
     if (dt <= 0) return;
-    final delta = position.value - _lastPlace;
+    // The snap to a slot should not stretch the lens a second time.
+    final delta = dragging ? position.value - _lastPlace : 0.0;
     _lastPlace = position.value;
     _lastTime = time;
     final value = filterDockSpeed(speed.value, delta, dt);
-    if (!position.isAnimating && delta.abs() < .0001 && value.abs() < .004) {
-      speed.value = 0;
-      flow.stop();
+    if (delta.abs() < .0001 && value.abs() < .004) {
+      _stopFlow();
     } else {
       speed.value = value;
     }
@@ -130,7 +154,15 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   double _slot(double x) =>
       ((x - inset) / step - .5).clamp(0.0, titles.length - 1.0);
 
-  void _move(int to) {
+  // 页面左右滑动或无障碍切页也让镜面短暂抬起。新按压会接管同一控制器。
+  void _travel(int to) {
+    if (animateGlass && pointer == null && (to - position.value).abs() > .01) {
+      _lift();
+    }
+    _move(to);
+  }
+
+  void _move(int to, {bool snap = false}) {
     if (goal == to && position.isAnimating) return;
     goal = to;
     final distance = (position.value - to).abs();
@@ -138,113 +170,109 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
       position.value = to.toDouble();
       return;
     }
-    _track();
     position.animateTo(
       to.toDouble(),
       duration: Duration(
-        milliseconds: (188 + 32 * distance).round().clamp(190, 280),
+        milliseconds: snap
+            ? (118 + 52 * distance).round().clamp(118, 144)
+            : (188 + 32 * distance).round().clamp(190, 280),
       ),
-      curve: settleCurve,
+      curve: snap
+          ? const Cubic(.25, .14, .27, 1)
+          : const Cubic(.23, .42, .25, 1),
     );
   }
 
   void _down(PointerDownEvent e) {
     if (pointer != null || (e.buttons != 0 && e.buttons & 1 == 0)) return;
-    if (!step.isFinite || step <= 0) return;
+    if (!step.isFinite || step <= 0 || !e.localPosition.isFinite) return;
     pointer = e.pointer;
     origin = e.localPosition;
-    if (recoil.isAnimating) {
-      recoil.animateTo(
-        0,
-        duration: const Duration(milliseconds: 72),
-        curve: Curves.easeOut,
-      );
-    }
     dragging = false;
-    final initial = _slot(origin.dx);
-    // Preserve where the finger grabbed the capsule, including off-centre presses.
-    grip = initial - initial.round();
-    _move(initial.round());
-    if (!still)
-      press.animateTo(
-        1,
-        duration: const Duration(milliseconds: 162),
-        curve: settleCurve,
-      );
+    horizontalLocked = false;
+    final target = _slot(origin.dx).round();
+    final center = inset + (position.value + .5) * step;
+    if (position.isAnimating && (origin.dx - center).abs() <= step / 2) {
+      // A second touch can catch a travelling lens between two tabs.
+      position.stop();
+      dragAnchor = position.value;
+      goal = target;
+    } else {
+      dragAnchor = target.toDouble();
+      _move(target);
+    }
+    if (animateGlass) {
+      _lift();
+      if (speed.value != 0) _track();
+    }
   }
 
-  void _drag(PointerMoveEvent e) {
-    if (e.pointer != pointer) return;
-    if (step <= 0 || !step.isFinite) return;
+  void _drag(PointerEvent e) {
+    if (!mounted || e.pointer != pointer) return;
+    if (step <= 0 || !step.isFinite || !e.localPosition.isFinite) {
+      _end(cancel: true);
+      return;
+    }
     final delta = e.localPosition - origin;
-    if (!dragging) {
-      if (delta.dy.abs() > 11 && delta.dy.abs() > delta.dx.abs()) {
+    if (!horizontalLocked) {
+      final dx = delta.dx.abs(), dy = delta.dy.abs();
+      if (dy > 11 && dy > dx) {
         _end(cancel: true);
         return;
       }
-      if (delta.dx.abs() < 6 || delta.dx.abs() < delta.dy.abs()) return;
+      // Preview the displacement immediately, while vertical scrolling can
+      // still cancel a tentative horizontal move.
+      if (!dragging && (dx < .5 || dx < dy)) return;
+      horizontalLocked = dx >= 6 && dx >= dy;
+    }
+    if (!dragging) {
+      position.stop();
       dragging = true;
     }
-    final raw = (origin.dx - inset) / step - .5;
-    final start = raw.clamp(0.0, titles.length - 1.0) - grip;
-    final to = (start + delta.dx / step).clamp(0.0, titles.length - 1.0);
-    final error = (to - position.value) * step;
-    if (error.abs() < .65) return;
+    // Absolute displacement preserves the original grip even on reversal.
+    // Only filter tiny tremors at a resting slot. Speed affects shape alone.
+    final to = (dragAnchor + delta.dx / step).clamp(0.0, titles.length - 1.0);
+    if (to == position.value) return;
+    if (e is PointerMoveEvent &&
+        position.value == position.value.roundToDouble() &&
+        (to - position.value).abs() * step < .5)
+      return;
     _track();
-    // Ignore subpixel pointer noise without adding latency to deliberate drags.
-    position.value += (to - position.value) * (error.abs() / 3).clamp(0.0, 1.0);
+    position.value = to;
   }
 
   void _end({bool cancel = false}) {
+    if (!mounted) return;
+    cancel = cancel || step <= 0;
     final index = cancel
         ? widget.selected
         : dragging
         ? position.value.round()
         : goal;
-    // Apply the spring to the shape only. The centre and hit targets never
-    // overshoot a slot, even if the previous drag is interrupted.
-    if (glass && dragging && !cancel) {
-      recoil.animateWith(
-        SpringSimulation(
-          const SpringDescription(mass: 1, stiffness: 470, damping: 19),
-          recoil.value,
-          0,
-          19 + 13 * speed.value.abs(),
-          tolerance: const Tolerance(distance: .012, velocity: .24),
-          snapToEnd: true,
-        ),
-      );
-    }
+    final snap = dragging && !cancel;
+    // Keep the last drag shape. Its stretch now decays with the same spring
+    // as the lift instead of widening vertically as soon as the finger lifts.
+    flow.stop();
     pointer = null;
     dragging = false;
-    _move(index);
-    if (!still) {
-      // A short tap and a long press share the same continuous envelope.
-      // Re-pressing cancels the old controller future and never resets to zero.
-      if (cancel || press.value >= .72) {
-        _release();
-      } else {
-        press
-            .animateTo(
-              .72,
-              duration: const Duration(milliseconds: 96),
-              curve: settleCurve,
-            )
-            .then<void>((_) => _release());
-      }
-    }
+    _move(index, snap: snap);
+    if (animateGlass && (cancel || press.value >= minTapLift)) _release();
     if (!cancel) widget.onSelect(index);
   }
 
-  void _release() {
-    if (mounted && pointer == null) {
-      press.animateBack(
-        0,
-        duration: const Duration(milliseconds: 276),
-        curve: const Cubic(.3, .03, .25, 1),
-      );
-    }
-  }
+  // Critical damping keeps the silhouette and its optical effects in phase.
+  // Retarget with the current velocity, including on a mid-return re-press.
+  SpringSimulation _spring(double target, double rate) => SpringSimulation(
+    SpringDescription(mass: 1, stiffness: rate * rate, damping: 2 * rate),
+    press.value,
+    target,
+    press.velocity,
+    tolerance: const Tolerance(distance: .002, velocity: .065),
+    snapToEnd: true,
+  );
+
+  void _lift() => press.animateWith(_spring(1, 36));
+  void _release() => press.animateBackWith(_spring(0, 21));
 
   @override
   Widget build(BuildContext context) {
@@ -262,9 +290,9 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
         child: LayoutBuilder(
           builder: (ctx, box) {
             final width = box.maxWidth;
-            if (!width.isFinite || width <= 2 * inset + titles.length * 2)
-              return const SizedBox.shrink();
-            step = (width - 2 * inset) / titles.length;
+            final visible =
+                width.isFinite && width > 2 * inset + titles.length * 2;
+            step = visible ? (width - 2 * inset) / titles.length : 0;
             Widget row(Widget Function(int) tab) => Padding(
               padding: const EdgeInsets.symmetric(horizontal: inset),
               child: Row(
@@ -275,62 +303,59 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                 ],
               ),
             );
-            return Listener(
+            // 宽度暂时归零时继续接收原指针的抬起或取消，避免下次触摸被锁住。
+            Widget listen({required Widget child}) => Listener(
               behavior: HitTestBehavior.opaque,
               onPointerDown: _down,
               onPointerMove: _drag,
               onPointerUp: (e) {
+                // A coalesced up event can carry the last part of the swipe.
+                _drag(e);
                 if (pointer == e.pointer) _end();
               },
               onPointerCancel: (e) {
                 if (pointer == e.pointer) _end(cancel: true);
               },
+              child: child,
+            );
+            if (!visible) return listen(child: const SizedBox.shrink());
+            return listen(
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   borderRadius: radius,
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withValues(alpha: dark ? .20 : .105),
-                      blurRadius: 15,
-                      spreadRadius: -2,
-                      offset: const Offset(0, 5),
-                    ),
-                  ],
+                  boxShadow: glass
+                      ? null
+                      : [
+                          BoxShadow(
+                            color: Colors.black.withValues(
+                              alpha: dark ? .20 : .105,
+                            ),
+                            blurRadius: 15,
+                            spreadRadius: -2,
+                            offset: const Offset(0, 5),
+                          ),
+                        ],
                 ),
-                // Only the frosted backdrop requires the outer clip. The
-                // moving capsule needs room for its soft, concentric shadow.
                 child: Stack(
                   clipBehavior: Clip.none,
                   fit: StackFit.expand,
                   children: [
-                    ClipRRect(
-                      borderRadius: radius,
-                      child: glass
-                          ? AnimatedBuilder(
-                              animation: press,
-                              builder: (_, _) => DockSurface(
-                                dark: dark,
-                                depth: press.value,
-                                surface: surface,
-                              ),
-                            )
-                          : ColoredBox(color: surface),
-                    ),
+                    if (!glass)
+                      ClipRRect(
+                        borderRadius: radius,
+                        child: ColoredBox(color: surface),
+                      ),
                     ExcludeSemantics(
                       child: AnimatedBuilder(
-                        animation: Listenable.merge([
-                          position,
-                          press,
-                          speed,
-                          recoil,
-                        ]),
-                        // Lay out native labels once and paint them under the
-                        // lens. Hit targets stay in the fixed semantics row.
+                        animation: motion,
+                        // 图标进入折射层，文字与命中区域始终固定。
                         child: ValueListenableBuilder<int>(
                           valueListenable: highlight,
                           builder: (_, slot, _) => row(
                             (i) => Padding(
-                              padding: const EdgeInsets.only(top: 28),
+                              padding: const EdgeInsets.only(
+                                top: 2 * DockMetrics.labelY,
+                              ),
                               child: Center(
                                 child: FittedBox(
                                   fit: BoxFit.scaleDown,
@@ -338,10 +363,14 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                                     titles[i],
                                     maxLines: 1,
                                     style: TextStyle(
-                                      fontSize: 11.5,
-                                      fontWeight: FontWeight.w600,
+                                      fontSize: DockMetrics.fontSize,
+                                      fontWeight: slot == i || !glass
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
                                       color: slot == i
-                                          ? colors.primary
+                                          ? (glass
+                                                ? DockSurface.accentLabel(dark)
+                                                : colors.primary)
                                           : secondary,
                                     ),
                                   ),
@@ -355,20 +384,18 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                           final center = inset + (position.value + .5) * step;
                           final bend = speed.value * depth;
                           final travel = bend.abs();
-                          final pulse = glass ? recoil.value : 0.0;
+                          final lift = DockMetrics.lift * depth;
                           final w = math.min(
                             math.max(
                               1.0,
-                              step - 2 + depth * 3 + travel * 24 - pulse * 10,
+                              step *
+                                  (1 +
+                                      lift / DockMetrics.lensHeight +
+                                      .13 * travel),
                             ),
-                            2.0 * math.min(center - 1.5, width - center - 1.5),
+                            2 * (math.min(center, width - center) + 10 * depth),
                           );
-                          final h =
-                              height -
-                              2 * inset +
-                              depth * 2.5 -
-                              travel * 10.5 +
-                              pulse * 3.2;
+                          final h = DockMetrics.lensHeight + lift - travel * 7;
                           final rect = Rect.fromCenter(
                             center: Offset(center, height / 2),
                             width: w,
@@ -384,16 +411,50 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                             step: step,
                             refractVectors: refractVectors,
                             secondary: secondary,
+                            glass: glass,
+                            accent: glass
+                                ? DockSurface.accent(dark)
+                                : colors.primary,
                           );
+                          if (glass && still) {
+                            // 削弱动画时保留相同的镜面和轮廓，不启动实时滤镜。
+                            return DockSurface(
+                              dark: dark,
+                              depth: 0,
+                              blur: false,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  DockCapsule(rect: rect, dark: dark),
+                                  symbols(false),
+                                  labels!,
+                                ],
+                              ),
+                            );
+                          }
                           if (glass) {
-                            return GlassSelection(
+                            final fallback = GlassSelection(
                               rect: rect,
                               dark: dark,
                               depth: depth,
                               bend: bend,
-                              solid: solid,
+                              extent: Size(width, box.maxHeight),
                               labels: labels!,
                               child: symbols,
+                            );
+                            final source = widget.source;
+                            if (source == null || !KyantDock.supportedPlatform)
+                              return fallback;
+                            final ratio = MediaQuery.devicePixelRatioOf(ctx);
+                            return KyantDock(
+                              key: ValueKey((width, box.maxHeight, ratio)),
+                              source: source,
+                              extent: Size(width, box.maxHeight),
+                              pixelRatio: ratio,
+                              rect: rect,
+                              pressure: depth,
+                              dark: dark,
+                              fallback: fallback,
                             );
                           }
                           return Stack(
@@ -422,7 +483,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                         button: true,
                         selected: i == widget.selected,
                         onTap: () {
-                          _move(i);
+                          _travel(i);
                           widget.onSelect(i);
                         },
                         child: const SizedBox.expand(),

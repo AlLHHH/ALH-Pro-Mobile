@@ -58,6 +58,12 @@ public static class VideoJobQueue
 		}
 	}
 
+	// No history I/O from trim/cleanup, and no O(n²) scan on the idle timer.
+	internal static bool HasWork
+	{
+		get { lock (_gate) return _current != null || _pending.Count > 0; }
+	}
+
 	public static bool IsPaused => JobPause.Paused;
 
 	public static int PendingCount
@@ -67,16 +73,7 @@ public static class VideoJobQueue
 			EnsureLoaded();
 			lock (_gate)
 			{
-				int num = 0;
-				foreach (string item in _pending)
-				{
-					VideoJob videoJob = _jobs.FirstOrDefault((VideoJob j) => j.Id == item);
-					if (videoJob != null && videoJob.State == VideoJobState.Queued)
-					{
-						num++;
-					}
-				}
-				return num;
+				return _jobs.Count(job => job.State == VideoJobState.Queued);
 			}
 		}
 	}
@@ -115,7 +112,7 @@ public static class VideoJobQueue
 			return null;
 		}
 		VideoJobSpec videoJobSpec = videoJob.Spec.Clone();
-		videoJobSpec.OutputPath = videoJob.OutputPath;
+		videoJobSpec.OutputPath = File.Exists(videoJob.OutputPath) ? "" : videoJob.OutputPath;
 		return EnqueueCore(videoJobSpec, videoJob.Id, videoJob.Attempt + 1);
 	}
 
@@ -142,10 +139,6 @@ public static class VideoJobQueue
 		{
 			throw new ArgumentException(error, nameof(spec));
 		}
-		if (!string.IsNullOrEmpty(videoJob.RetryOfJobId))
-		{
-			VideoJobRunner.TryDeletePartialOutput(videoJob.OutputPath);
-		}
 		return videoJob;
 	}
 
@@ -159,9 +152,9 @@ public static class VideoJobQueue
 	// Prepare every item before publishing any of them. A worker cannot see half a batch.
 	private static void Publish(VideoJob[] jobs)
 	{
-		StartWorker();
 		lock (_gate)
 		{
+			StartWorker();
 			foreach (var job in jobs)
 			{
 				_jobs.Add(job);
@@ -174,33 +167,34 @@ public static class VideoJobQueue
 		foreach (var job in jobs) Raise(job);
 	}
 
-	private static readonly Dictionary<string, TaskCompletionSource<VideoJob>> _completion = new();
-	private static CancellationToken _batchToken;
-	private static int _batchCount;
+	private sealed record BatchItem(CancellationToken Token, int Index, int Count,
+		TaskCompletionSource<VideoJob> Done);
+	private static readonly Dictionary<string, BatchItem> _completion = new();
 
 	private static void CompleteLocked(VideoJob job)
 	{
-		if (_completion.Remove(job.Id, out var done))
-			done.TrySetResult(job.Clone());
+		if (_completion.Remove(job.Id, out var batch))
+			batch.Done.TrySetResult(job.Clone());
 	}
 
 	internal static async Task<VideoJob[]> EnqueueBatchAsync(IReadOnlyList<VideoJobSpec> specs,
 		Action<VideoJob[]> prepared, CancellationToken ct)
 	{
+		if (specs.Count == 0) return Array.Empty<VideoJob>();
 		var jobs = specs.Select(spec => Prepare(spec, "", 1)).ToArray();
 		ct.ThrowIfCancellationRequested();
 		var signals = jobs.Select(_ => new TaskCompletionSource<VideoJob>(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+		var ids = jobs.Select(j => j.Id).ToHashSet();
 		var snapshot = jobs.Select(j => j.Clone()).ToArray();
 		lock (_gate)
 		{
-			_batchToken = ct;
-			_batchCount = jobs.Length;
-			for (int i = 0; i < jobs.Length; i++) _completion.Add(jobs[i].Id, signals[i]);
+			for (int i = 0; i < jobs.Length; i++)
+				_completion.Add(jobs[i].Id, new BatchItem(ct, i, jobs.Length, signals[i]));
 		}
 		try
 		{
 			Publish(jobs);
-			using var subscription = ct.Register(CancelAll);
+			using var subscription = ct.Register(() => CancelMatching(job => ids.Contains(job.Id)));
 			try { prepared(snapshot); }
 			catch (Exception e) { AppDebug.LogD("页面未挂载 " + e.Message); }
 			return await Task.WhenAll(signals.Select(signal => signal.Task)).ConfigureAwait(false);
@@ -209,8 +203,6 @@ public static class VideoJobQueue
 		{
 			lock (_gate)
 			{
-				_batchToken = default;
-				_batchCount = 0;
 				foreach (var j in jobs) _completion.Remove(j.Id);
 			}
 		}
@@ -252,30 +244,30 @@ public static class VideoJobQueue
 			}
 			SaveLocked();
 		}
+		SignalCancellation(cancellationTokenSource);
 		AppDebug.Log(videoJob.Spec.KindName + "作业取消");
 		Raise(videoJob);
-		if (cancellationTokenSource != null)
-		{
-			try
-			{
-				cancellationTokenSource.Cancel();
-			}
-			catch
-			{
-			}
-		}
 		return true;
 	}
 
-	public static void CancelAll()
+	private static void SignalCancellation(CancellationTokenSource source)
+	{
+		try { source?.Cancel(); }
+		catch (ObjectDisposedException) { } // The worker already completed.
+		catch (AggregateException ex) { AppDebug.LogException("作业取消回调失败", ex, 2); }
+	}
+
+	public static void CancelAll() => CancelMatching(_ => true);
+
+	private static void CancelMatching(Func<VideoJob, bool> matches)
 	{
 		EnsureLoaded();
 		var changed = new List<VideoJob>();
 		CancellationTokenSource current;
 		lock (_gate)
 		{
-			current = _currentCts;
-			foreach (var job in _jobs.Where(j => j.IsActive))
+			current = _current != null && matches(_current) ? _currentCts : null;
+			foreach (var job in _jobs.Where(j => j.IsActive && matches(j)))
 			{
 				if (job.State == VideoJobState.Queued)
 				{
@@ -289,7 +281,7 @@ public static class VideoJobQueue
 			}
 			if (changed.Count != 0) SaveLocked();
 		}
-		try { current?.Cancel(); } catch (ObjectDisposedException) { }
+		SignalCancellation(current);
 		foreach (var job in changed) Raise(job);
 	}
 
@@ -328,7 +320,7 @@ public static class VideoJobQueue
 				SaveLocked();
 			}
 		}
-		if (videoJob != null)
+		if (videoJob != null || JobPause.Paused)
 		{
 			JobPause.Set(paused: false);
 			Raise(videoJob);
@@ -391,28 +383,30 @@ public static class VideoJobQueue
 	{
 		lock (_gate)
 		{
-			if (_worker == null || _worker.IsCompleted)
+			if (_worker == null)
 			{
 				_worker = Task.Run(WorkerLoop);
-				_ = _worker.ContinueWith(OnWorkerFaulted, TaskContinuationOptions.OnlyOnFaulted);
+				_ = _worker.ContinueWith(OnWorkerFaulted, TaskContinuationOptions.NotOnRanToCompletion);
 			}
 		}
 	}
 
 	/// <summary>
 	/// 兜底:worker 若因未预料的异常退出,不能留下 _current(界面会永远显示"处理中"),也不能让队列
-	/// 从此不再消费。这里把当前作业判失败、清空当前指针,有排队作业就重启 worker(信号量按待处理数补回)。
+	/// 从此不再消费。故障回调独占恢复权，完成当前作业后再启动下一位消费者。
 	/// </summary>
 	private static void OnWorkerFaulted(Task t)
 	{
 		try
 		{
-			Exception ex = ((t.Exception != null && t.Exception.InnerException != null) ? t.Exception.InnerException : t.Exception);
-			AppDebug.LogException("作业队列 worker 异常退出(已自动恢复)", ex, 2);
+			Exception ex = t.Exception?.GetBaseException() ?? new TaskCanceledException(t);
 			lock (_gate)
 			{
+				if (!ReferenceEquals(_worker, t)) return;
+				_worker = null;
 				if (_current != null)
 				{
+					_currentCts?.Dispose();
 					_current.State = VideoJobState.Failed;
 					_current.Error = "队列内部异常: " + (ex?.GetType().Name ?? "unknown");
 					_current.Message = "失败: " + _current.Error;
@@ -423,23 +417,14 @@ public static class VideoJobQueue
 					_currentCts = null;
 				}
 				SaveLocked();
-			}
-			try
-			{
-				JobPause.Reset();
-			}
-			catch
-			{
-			}
-			int pending = PendingCount;
-			if (pending > 0)
-			{
-				for (int i = 0; i < pending; i++)
+				// Repair at most the signal consumed just before an unexpected failure.
+				if (_pending.Count > 0)
 				{
-					_signal.Release();
+					if (_signal.CurrentCount == 0) _signal.Release();
+					StartWorker();
 				}
-				StartWorker();
 			}
+			AppDebug.LogException("作业队列 worker 异常退出(已自动恢复)", ex, 2);
 		}
 		catch (Exception ex2)
 		{
@@ -454,6 +439,7 @@ public static class VideoJobQueue
 			await _signal.WaitAsync().ConfigureAwait(continueOnCapturedContext: false);
 			VideoJob videoJob = null;
 			CancellationTokenSource currentCts = null;
+			bool batchOwned;
 			lock (_gate)
 			{
 				while (_pending.Count > 0)
@@ -471,9 +457,12 @@ public static class VideoJobQueue
 					continue;
 				}
 				_current = videoJob;
-				currentCts = CancellationTokenSource.CreateLinkedTokenSource(_batchToken);
+				batchOwned = _completion.TryGetValue(videoJob.Id, out var batch);
+				currentCts = batchOwned
+					? CancellationTokenSource.CreateLinkedTokenSource(batch.Token)
+					: new CancellationTokenSource();
 				_currentCts = currentCts;
-				videoJob.State = VideoJobState.Running;
+				videoJob.State = JobPause.Paused ? VideoJobState.Paused : VideoJobState.Running;
 				videoJob.StartedAt = DateTime.Now;
 				videoJob.Progress = 0;
 				videoJob.Message = "准备中…";
@@ -482,13 +471,14 @@ public static class VideoJobQueue
 				SaveLocked();
 			}
 			IDisposable disposable = null;
+			bool published = false;
 			try
 			{
 				// 摘要只用于日志/历史,绝不能因为 Describe() 抛异常(设置/静态初始化异常)就把 worker 干掉。
 				// 放在 try 内 + DescribeSafe 双保险:即使这里出事,作业也只是被判失败,队列继续跑下一个。
 				videoJob.OptionsNote = DescribeSafe(videoJob.Spec);
 				Raise(videoJob);
-				disposable = JobHost.BeginQueueItem(videoJob.Spec.KindName, () => _ = Task.Run(CancelAll));
+				disposable = JobHost.BeginQueueItem(videoJob.Spec.KindName, () => _ = Task.Run(() => Cancel(videoJob.Id)), batchOwned);
 				if (disposable != null) await JobHost.RequireForegroundAsync(currentCts.Token).ConfigureAwait(false);
 				currentCts.Token.ThrowIfCancellationRequested();
 				if (JobHost.LastStartError != null)
@@ -500,8 +490,11 @@ public static class VideoJobQueue
 					OnProgress(videoJob, pct, msg);
 				});
 				await VideoJobRunner.RunAsync(videoJob.Spec, videoJob.OutputPath, progressSink, currentCts.Token).ConfigureAwait(continueOnCapturedContext: false);
+				published = true;
 				lock (_gate)
 				{
+					if (videoJob.State == VideoJobState.Canceling) throw new OperationCanceledException(currentCts.Token);
+					currentCts.Token.ThrowIfCancellationRequested();
 					videoJob.State = VideoJobState.Completed;
 					videoJob.Progress = 100;
 					videoJob.Message = "完成";
@@ -511,7 +504,7 @@ public static class VideoJobQueue
 				}
 				AppDebug.Log($"作业完成 · {videoJob.Spec.KindName} · {(double)videoJob.ElapsedMs / 1000.0:0.##} 秒");
 			}
-			catch (OperationCanceledException)
+			catch (OperationCanceledException) when (currentCts.IsCancellationRequested || videoJob.State == VideoJobState.Canceling)
 			{
 				lock (_gate)
 				{
@@ -521,7 +514,7 @@ public static class VideoJobQueue
 					videoJob.ElapsedMs = ElapsedMs(videoJob);
 					SaveLocked();
 				}
-				VideoJobRunner.TryDeletePartialOutput(videoJob.OutputPath);
+				if (published) VideoJobRunner.TryDeletePartialOutput(videoJob.OutputPath);
 				AppDebug.Log(videoJob.Spec.KindName + "作业已取消");
 			}
 			catch (Exception ex)
@@ -535,7 +528,7 @@ public static class VideoJobQueue
 					videoJob.ElapsedMs = ElapsedMs(videoJob);
 					SaveLocked();
 				}
-				VideoJobRunner.TryDeletePartialOutput(videoJob.OutputPath);
+
 				AppDebug.LogException("视频作业失败(" + videoJob.Spec.KindName + ")", ex, 3);
 			}
 			finally
@@ -547,13 +540,6 @@ public static class VideoJobQueue
 				catch (Exception ex2)
 				{
 					AppDebug.LogD("作业前台服务收尾失败: " + ex2.Message.Split('\n')[0]);
-				}
-				try
-				{
-					JobPause.Reset();
-				}
-				catch
-				{
 				}
 				CancellationTokenSource cancellationTokenSource;
 				lock (_gate)
@@ -583,13 +569,13 @@ public static class VideoJobQueue
 		long tickCount = Environment.TickCount64;
 		lock (_gate)
 		{
-			if (job.State != VideoJobState.Running && job.State != VideoJobState.Paused)
+			if (job.State != VideoJobState.Running)
 			{
 				return;
 			}
 			int num = Math.Clamp(pct, 0, 100);
-			bool flag = (num != job.Progress) || !string.IsNullOrEmpty(msg);
-			if (!flag || (num == job.Progress && msg == job.Message && tickCount - job.LastProgressTick < ProgressThrottleMs))
+			if (num <= job.Progress &&
+				(string.IsNullOrEmpty(msg) || tickCount - job.LastProgressTick < ProgressThrottleMs))
 			{
 				return;
 			}
@@ -600,8 +586,9 @@ public static class VideoJobQueue
 			}
 			job.LastProgressTick = tickCount;
 			videoJob = job.Clone();
-			total = _batchCount;
-			index = total - _completion.Count;
+			_completion.TryGetValue(job.Id, out var batch);
+			total = batch?.Count ?? 0;
+			index = batch?.Index ?? 0;
 		}
 		if (total > 0)
 			JobHost.Report(Math.Min(98, (100 * index + videoJob.Progress) / total), $"{index + 1}/{total} {videoJob.Message}");

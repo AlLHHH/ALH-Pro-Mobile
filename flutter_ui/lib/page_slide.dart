@@ -30,7 +30,8 @@ class _PageSlideState extends State<PageSlide>
   bool still = false;
   Offset? origin;
   double distance = 0;
-  int fingers = 0;
+  final fingers = <int>{};
+  int _settlement = 0;
 
   @override
   void didChangeDependencies() {
@@ -69,6 +70,7 @@ class _PageSlideState extends State<PageSlide>
   }
 
   void settle() {
+    final current = ++_settlement;
     final d = x.value.abs();
     if (still || d < .001) {
       x.value = 0;
@@ -82,7 +84,10 @@ class _PageSlideState extends State<PageSlide>
           duration: Duration(milliseconds: (145 + 165 * d).round()),
         )
         .then((_) {
-          if (mounted && leaving != null) setState(() => leaving = null);
+          // 即使上一次完成回调已入队，也只能移除它自己的离场页。
+          if (mounted && current == _settlement && leaving != null) {
+            setState(() => leaving = null);
+          }
         });
   }
 
@@ -93,18 +98,27 @@ class _PageSlideState extends State<PageSlide>
     if (leaving == null) settle();
   }
 
+  double? get _width {
+    if (!mounted) return null;
+    final box = context.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    final size = box.size;
+    return size.isFinite && !size.isEmpty ? size.width : null;
+  }
+
   void update(DragUpdateDetails e) {
     final start = origin;
     if (start == null) return;
     final delta = e.globalPosition - start;
-    if (delta.dy.abs() > 14 && delta.dy.abs() * 1.7 > delta.dx.abs()) {
+    final width = _width;
+    if (width == null ||
+        !delta.isFinite ||
+        (delta.dy.abs() > 14 && delta.dy.abs() * 1.7 > delta.dx.abs())) {
       cancel();
       return;
     }
     distance = delta.dx;
     if (still) return;
-    final width = context.size!.width;
-    if (width <= 0) return;
     final target = widget.index - distance.sign.toInt();
     final edge = target < 0 || target >= widget.count;
     final amount = distance / width;
@@ -113,12 +127,17 @@ class _PageSlideState extends State<PageSlide>
 
   void finish(DragEndDetails e) {
     if (origin == null) return;
+    final width = _width;
+    if (width == null) {
+      cancel();
+      return;
+    }
     final v = e.primaryVelocity ?? 0;
     final dx = distance;
     final next = widget.index - dx.sign.toInt();
     final deliberate =
-        dx.abs() > (context.size!.width * .22).clamp(56, 102) ||
-        (dx.abs() >= 36 && v.abs() > 650 && v.sign == dx.sign);
+        dx.abs() > (width * .22).clamp(56, 102) ||
+        (dx.abs() >= 36 && v.isFinite && v.abs() > 650 && v.sign == dx.sign);
     origin = null;
     distance = 0;
     if (deliberate && next >= 0 && next < widget.count) {
@@ -149,13 +168,13 @@ class _PageSlideState extends State<PageSlide>
 
   @override
   Widget build(BuildContext context) => Listener(
-    onPointerDown: (_) {
-      if (++fingers > 1) cancel();
+    onPointerDown: (e) {
+      fingers.add(e.pointer);
+      if (fingers.length > 1) cancel();
     },
-    onPointerUp: (_) => fingers--,
-    onPointerCancel: (_) {
-      fingers--;
-      cancel();
+    onPointerUp: (e) => fingers.remove(e.pointer),
+    onPointerCancel: (e) {
+      if (fingers.remove(e.pointer)) cancel();
     },
     child: GestureDetector(
       behavior: HitTestBehavior.translucent,
@@ -163,7 +182,10 @@ class _PageSlideState extends State<PageSlide>
       dragStartBehavior: DragStartBehavior.down,
       onHorizontalDragDown: widget.swipe
           ? (e) {
-              if (leaving == null && fingers <= 1) origin = e.globalPosition;
+              if (leaving == null && fingers.length <= 1) {
+                origin = e.globalPosition;
+                distance = 0;
+              }
             }
           : null,
       onHorizontalDragUpdate: widget.swipe ? update : null,

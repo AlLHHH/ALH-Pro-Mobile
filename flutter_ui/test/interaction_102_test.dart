@@ -34,6 +34,73 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  testWidgets('页面缩至零宽和多指取消后可再次单指滑动', (t) async {
+    final selected = <int>[];
+    Widget frame(double width) => MaterialApp(
+      home: Center(
+        child: SizedBox(
+          width: width,
+          height: 300,
+          child: PageSlide(
+            index: 0,
+            count: 2,
+            swipe: true,
+            onSelect: selected.add,
+            child: const ColoredBox(color: Colors.blue),
+          ),
+        ),
+      ),
+    );
+    await t.pumpWidget(frame(320));
+    final slide = find.byType(PageSlide);
+    final center = t.getCenter(slide);
+    final drag = await t.startGesture(center);
+    await drag.moveBy(const Offset(-120, 0));
+    await t.pumpWidget(frame(0));
+    await drag.up();
+    await t.pumpAndSettle();
+    expect(selected, isEmpty);
+    await t.pumpWidget(frame(320));
+    final first = await t.startGesture(center);
+    await first.moveBy(const Offset(-90, 0));
+    final second = await t.startGesture(center);
+    await second.cancel();
+    await first.up();
+    await t.pumpAndSettle();
+    expect(selected, isEmpty);
+    await t.dragFrom(center, const Offset(-120, 0));
+    await t.pumpAndSettle();
+    expect(selected, [1]);
+  });
+
+  testWidgets('快速反向切页只开启当前页时钟，销毁时清理过渡', (t) async {
+    Widget frame(int index) => MaterialApp(
+      home: PageSlide(
+        index: index,
+        count: 3,
+        swipe: true,
+        onSelect: (_) {},
+        child: SizedBox.expand(key: ValueKey('page$index')),
+      ),
+    );
+    await t.pumpWidget(frame(0));
+    await t.pumpWidget(frame(1));
+    await t.pump(const Duration(milliseconds: 88));
+    await t.pumpWidget(frame(0));
+    expect(
+      TickerMode.of(t.element(find.byKey(const ValueKey('page0')))),
+      isTrue,
+    );
+    expect(
+      TickerMode.of(t.element(find.byKey(const ValueKey('page1')))),
+      isFalse,
+    );
+    await t.pumpWidget(frame(2));
+    await t.pumpWidget(const SizedBox());
+    await t.pumpAndSettle();
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets(
     'the text follows the drag preview and cancel restores the original slot',
     (t) async {

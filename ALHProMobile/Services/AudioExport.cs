@@ -44,6 +44,19 @@ internal static class AudioExport
         mux.WriteSampleData(track, empty, eos);
     }
 
+    // Own each codec as soon as creation succeeds. Creating the other codec
+    // or allocating a BufferInfo can still fail before Configure.
+    private sealed class CodecOwner(MediaCodec codec) : IDisposable
+    {
+        internal MediaCodec Value { get; } = codec;
+        public void Dispose()
+        {
+            try { Value.Stop(); } catch { }
+            try { Value.Release(); } catch { }
+            finally { Value.Dispose(); }
+        }
+    }
+
     internal static int Convert(MediaMuxer mux, int track, MediaExtractor source, int sourceTrack,
         long startUs, long durationUs, CancellationToken token)
     {
@@ -54,14 +67,18 @@ internal static class AudioExport
         using var output = MediaFormat.CreateAudioFormat(Aac, rate, target);
         output.SetInteger("aac-profile", 2);
         output.SetInteger("bitrate", Math.Min(target * 96000, rate * target * 3));
-        using var decoder = MediaCodec.CreateDecoderByType(mime) ?? throw new IOException($"没有可用的 {mime} 音频解码器");
-        using var encoder = MediaCodec.CreateEncoderByType(Aac) ?? throw new IOException("没有可用的 AAC 编码器");
+        using var decoderOwner = new CodecOwner(MediaCodec.CreateDecoderByType(mime) ??
+            throw new IOException($"没有可用的 {mime} 音频解码器"));
+        using var encoderOwner = new CodecOwner(MediaCodec.CreateEncoderByType(Aac) ??
+            throw new IOException("没有可用的 AAC 编码器"));
+        var decoder = decoderOwner.Value;
+        var encoder = encoderOwner.Value;
         using var decoded = new MediaCodec.BufferInfo();
         using var encoded = new MediaCodec.BufferInfo();
         long previous = -1, last = -1, next = 0;
         int written = 0;
-        long deadline = Environment.TickCount64 + 15000;
-        void Progress() => deadline = Environment.TickCount64 + 15000;
+        long deadline = Android.OS.SystemClock.UptimeMillis() + 15000;
+        void Progress() => deadline = Android.OS.SystemClock.UptimeMillis() + 15000;
         void Check()
         {
             token.ThrowIfCancellationRequested();
@@ -70,7 +87,7 @@ internal static class AudioExport
                 JobPause.Wait(token);
                 Progress();
             }
-            if (Environment.TickCount64 > deadline) throw new TimeoutException("音频转码超时");
+            if (Android.OS.SystemClock.UptimeMillis() > deadline) throw new TimeoutException("音频转码超时");
         }
         bool Drain(long wait)
         {
@@ -79,9 +96,9 @@ internal static class AudioExport
             if (index < 0) return false;
             try
             {
-                Progress();
                 if (encoded.Size > 0 && (encoded.Flags & Config) == 0)
                 {
+                    Progress();
                     long pts = Math.Max(last + 1, encoded.PresentationTimeUs);
                     if (pts < durationUs)
                     {
@@ -112,31 +129,36 @@ internal static class AudioExport
         void Feed(ByteBuffer data, int size, long pts)
         {
             int frameBytes = channels * 2;
-            if (size % frameBytes != 0 || size > 8 * 1024 * 1024) throw new IOException("音频解码数据不完整");
+            if (size % frameBytes != 0 || size > data.Remaining() || size > 8 * 1024 * 1024) throw new IOException("音频解码数据不完整");
+            int frames = size / frameBytes;
+            // Exclude every sample whose start is before video zero. Bound
+            // timestamps before multiplying so malformed PTS cannot wrap.
+            if (pts >= durationUs || pts <= -(frames * 1000000L + rate - 1) / rate) return;
+            int skip = pts < 0 ? (int)((-pts * rate + 999999) / 1000000) : 0;
             if (scratch.Length < size) scratch = new byte[size];
             data.Get(scratch, 0, size);
-            int frames = size / frameBytes;
             if (channels > target) AudioPolicy.Downmix(scratch, frames, channels, target);
-            int skip = (int)Math.Min(frames, Math.Max(0L, -pts) * rate / 1000000);
             for (int offset = skip; offset < frames;)
             {
-                long time = Math.Max(next, pts + (long)offset * 1000000 / rate);
+                long time = Math.Max(next, checked(pts + (long)offset * 1000000 / rate));
                 if (time >= durationUs) break;
                 int index = GetInput();
                 using var dst = encoder.GetInputBuffer(index) ?? throw new IOException("缺少 AAC 输入缓冲");
                 dst.Clear();
                 int n = Math.Min(frames - offset, dst.Remaining() / (target * 2));
+                long remainingUs = durationUs - time;
+                if (remainingUs <= (long)n * 1000000 / rate)
+                    n = (int)((remainingUs * rate + 999999) / 1000000);
                 if (n <= 0) throw new IOException("AAC 输入缓冲不足");
                 dst.Put(scratch, offset * target * 2, n * target * 2);
                 encoder.QueueInputBuffer(index, 0, n * target * 2, time, MediaCodecBufferFlags.None);
-                next = time + (long)n * 1000000 / rate;
+                next = time + Math.Min(remainingUs, (long)n * 1000000 / rate);
                 offset += n;
                 Progress();
-                Drain(0);
+                if (Drain(0)) throw new IOException("AAC 编码器提前结束");
             }
         }
 
-        try
         {
             source.SelectTrack(sourceTrack);
             try { source.SeekTo(0, MediaExtractorSeekTo.PreviousSync); } catch { }
@@ -156,7 +178,7 @@ internal static class AudioExport
                         using var dst = decoder.GetInputBuffer(idx) ?? throw new IOException("缺少音频输入缓冲");
                         dst.Clear();
                         long stamp = source.SampleTime;
-                        int size = source.SampleTrackIndex < 0 || stamp - startUs >= durationUs ? -1 : source.ReadSampleData(dst, 0);
+                        int size = source.SampleTrackIndex < 0 || checked(stamp - startUs) >= durationUs ? -1 : source.ReadSampleData(dst, 0);
                         sent = size < 0;
                         decoder.QueueInputBuffer(idx, 0, Math.Max(0, size), sent ? 0 : stamp, sent ? End : MediaCodecBufferFlags.None);
                         if (!sent) source.Advance();
@@ -180,9 +202,9 @@ internal static class AudioExport
                     {
                         using var data = decoder.GetOutputBuffer(index) ?? throw new IOException("音频解码失败");
                         data.Position(decoded.Offset);
-                        Feed(data, decoded.Size, decoded.PresentationTimeUs - startUs);
+                        Feed(data, decoded.Size, checked(decoded.PresentationTimeUs - startUs));
+                        Progress();
                     }
-                    Progress();
                 }
                 finally { decoder.ReleaseOutputBuffer(index, false); }
             }
@@ -190,13 +212,6 @@ internal static class AudioExport
             while (!Drain(10000)) { }
             FinishTrack(mux, track, previous, last, durationUs);
             return written;
-        }
-        finally
-        {
-            try { decoder.Stop(); } catch { }
-            try { encoder.Stop(); } catch { }
-            try { decoder.Release(); } catch { }
-            try { encoder.Release(); } catch { }
         }
     }
 }

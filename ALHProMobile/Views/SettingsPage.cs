@@ -388,7 +388,7 @@ public class SettingsPage : ContentPage
 	{
 		var (title, text) = (((sender as Button)?.CommandParameter as string) ?? "") switch
 		{
-			"ai" => ("推理后端", "自动（默认）：超分与补帧分别在首次运行时于 320×320 探针上实测 GPU(Vulkan) 与 CPU 耗时，GPU 比 CPU 快 20% 以上才选 GPU，结果会落盘缓存；异常会自动安全回退 CPU。\n\nGPU (Vulkan)：手动优先使用 GPU，跳过“GPU 较慢自动改 CPU”的速度比门槛；仍保留半精度→全精度数值对拍，设备没有 Vulkan 设备或数值异常时会安全回退 CPU 并写入日志，驱动异常仍可能中断任务。\n\nCPU：固定使用 CPU，跳过 Vulkan 探测与驱动初始化。\n\nALH Frame 始终使用 CPU，不受这项影响。"),
+			"ai" => ("推理后端", "自动（默认）：超分在支持的高通骁龙（QNN HTP V68–V85）、联发科天玑（LiteRT NeuroPilot，含天玑 9500）、Google Tensor（G3–G6）及带硬件 NNAPI 加速器的机型上优先探测 NPU，并对比 GPU(Vulkan) 与 CPU 耗时择快缓存；补帧自动在 GPU/CPU 中实测择快，异常自动安全回退。\n\nGPU (Vulkan)：手动优先使用 GPU，跳过速度比门槛；仍保留数值对拍，不可用时回退 CPU。\n\nCPU：固定使用 CPU，跳过 NPU/Vulkan 探测。\n\nNPU：仅用于超分，覆盖全部 8 款内置超分模型，首轮端侧编译并缓存；非支持机型、算子不兼容或补帧任务会自动回退 GPU/CPU。\n\nALH Frame 始终使用 CPU，不受这项影响。"),
 			"keep" => ("处理期间保持亮屏", "应用在前台处理时防止屏幕自动熄灭。手动锁屏后，前台服务和唤醒锁会尽量维持任务运行。系统仍可能限制后台活动或因内存不足结束进程。\n\n小米 HyperOS 可将应用省电策略设为无限制。一加、OPPO 和 vivo 可检查后台活动或后台高耗电权限。如系统提供自启动和最近任务加锁，可按需开启。具体名称随系统版本变化。"),
 			"speed" => ("性能调整", "保守和均衡会根据系统报告的热状态，在超分分块或补帧之间短暂等待，降温后恢复。保守档在后台额外让出算力。全速档关闭应用温控，系统仍可降频。所有档位都保留内存保护。"),
 			_ => ("说明", "该设置项的详细说明暂缺。"),
@@ -1438,7 +1438,7 @@ public class SettingsPage : ContentPage
 			HorizontalOptions = LayoutOptions.Fill,
 			Margin = new Thickness(0.0, 0.0, 0.0, 12.0)
 		};
-		BackendPills.SetOptions(new string[3] { "自动", "GPU", "CPU" });
+		BackendPills.SetOptions(new string[4] { "自动", "GPU", "CPU", "NPU" });
 		BackendPills.SelectionChanged += BackendPills_SelectionChanged;
 		BackendBlock.Children.Add(BackendPills);
 		perfBody.Children.Add(BackendBlock);

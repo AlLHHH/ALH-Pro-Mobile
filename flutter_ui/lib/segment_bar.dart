@@ -19,6 +19,7 @@ class SegmentBar extends StatefulWidget {
   final ValueChanged<int> onChanged;
   final bool bounce;
   final Set<int> disabled;
+  bool get _hasSelection => index >= 0 && index < items.length;
 
   @override
   State<SegmentBar> createState() => _SegmentBarState();
@@ -50,6 +51,8 @@ class _SegmentBarState extends State<SegmentBar> with TickerProviderStateMixin {
   void didUpdateWidget(SegmentBar old) {
     super.didUpdateWidget(old);
     if (still ||
+        !old._hasSelection ||
+        !widget._hasSelection ||
         old.items.length != widget.items.length ||
         old.bounce != widget.bounce) {
       _settle();
@@ -181,7 +184,7 @@ class _SegmentBarState extends State<SegmentBar> with TickerProviderStateMixin {
                     clipper: _IndicatorClipper(
                       slot,
                       stretch,
-                      widget.items.length,
+                      widget._hasSelection ? widget.items.length : 0,
                       Directionality.of(context),
                       motion,
                     ),
@@ -234,7 +237,9 @@ class _IndicatorClipper extends CustomClipper<RRect> {
 
   @override
   RRect getClip(Size size) {
-    if (count == 0 || size.shortestSide <= 8) return RRect.zero;
+    if (count == 0 || !size.isFinite || size.shortestSide <= 8) {
+      return RRect.zero;
+    }
     final width = (size.width - 8) / count;
     final height = size.height - 8;
     final scale = stretch.value.clamp(-.085, .16);

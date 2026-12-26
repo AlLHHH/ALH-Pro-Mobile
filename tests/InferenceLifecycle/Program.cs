@@ -7,6 +7,8 @@ static void Check(bool ok, string message)
     if (!ok) throw new InvalidOperationException(message);
 }
 
+InferenceHistoryTests.Run(Check);
+
 {
     string diskRoot = Directory.CreateTempSubdirectory("alh-disk-test-").FullName;
     try
@@ -100,6 +102,13 @@ static void Check(bool ok, string message)
     Check(latency.Observe(352, 1900) && latency.Limit == 256, "Sustained slow tiles reduce next frame cap");
     Check(!latency.Observe(352, 9000) && latency.Limit == 256, "Ignore the remaining tiles on the old grid");
     Check(latency.Observe(256, 10000) && latency.Limit == 192 && !latency.Observe(192, 9000), "Bound emergency shrink");
+    var bgLatency = new AdrenoTilePolicy();
+    Check(!bgLatency.Observe(352, 1600, false) &&
+          !bgLatency.Observe(352, 8613, true) && bgLatency.Limit == int.MaxValue &&
+          !bgLatency.Observe(352, 10000, true) && bgLatency.Limit == int.MaxValue &&
+          !bgLatency.Observe(352, 1600, false) && bgLatency.Limit == int.MaxValue &&
+          bgLatency.Observe(352, 1900, false) && bgLatency.Limit == 256,
+          "Background or paused stalls must not shrink tile cap and must clear prior slow streak");
     Check(AdrenoTilePolicy.Interrupted(100, 110) && !AdrenoTilePolicy.Interrupted(100, 99) &&
           !AdrenoTilePolicy.Interrupted(0, 15) && !AdrenoTilePolicy.Interrupted(100, 86500), "Stale or invalid GPU stall flag");
     Console.WriteLine("PASS Adreno identification, 216 memory and model combinations, slow-call hysteresis, recovery TTL");
@@ -134,6 +143,14 @@ static void Check(bool ok, string message)
           !UpscaleCpuPolicy.PreferCandidate(100,100,10,double.NaN) &&
           !UpscaleCpuPolicy.PreferCandidate(100,100,0,0), "Require reproducible speedup, refuse invalid probes");
     int animeCap = InferenceMemoryPolicy.CpuPoolCap(4528L<<20, 500L<<20);
+    var initialProbe = new InferenceTiming(true, 3, 127);
+    Check(UpscaleCpuPolicy.ContinueProbe(4499, 2, 2, initialProbe, initialProbe) &&
+          !UpscaleCpuPolicy.ContinueProbe(4500, 2, 2, initialProbe, initialProbe) &&
+          !UpscaleCpuPolicy.ContinueProbe(12, 2, 2, initialProbe, new(true, 4, 127)) &&
+          !UpscaleCpuPolicy.ContinueProbe(12, 2, 2, initialProbe, new(true, 3, 130)) &&
+          !UpscaleCpuPolicy.ContinueProbe(12, 2, 2, initialProbe, new(false, 3, 127)) &&
+          !UpscaleCpuPolicy.ContinueProbe(12, 2, 3, initialProbe, initialProbe),
+          "Stop thread trials before starting another sample after timeout, pause, background, pressure or gear change");
     Check(InferenceMemoryPolicy.BalancedExtent(1920,animeCap,24)==360 &&
           InferenceMemoryPolicy.BalancedExtent(1080,animeCap,24)==392,
           "Preserve the original 1080p AnimeVideoV3 grid and feather locations");
@@ -208,6 +225,49 @@ Check(!SceneDetector.IsCut(.40, .30, .02, .2, -1), "Default threshold should rej
 Check(SceneDetector.IsCut(.40, .05, .02, .9, 150), "Default colour detection");
 Check(!SceneDetector.IsCut(.80, .05, .02, .9, 150), "Colour threshold insensitive");
 Check(!SceneDetector.IsCut(.20, .35, .25, .2, -1), "Continuous motion guard lost");
+{
+    var randomScene = new Random(3361);
+    var prior = new List<double>();
+    var actual = new List<double>();
+    int cuts = 0;
+    for (int n = 0; n < 1200; n++)
+    {
+        byte[] x = new byte[1024], y = new byte[1024];
+        var hx = new double[32];
+        var hy = new double[32];
+        double difference = 0;
+        for (int j = 0; j < x.Length; j++)
+        {
+            x[j] = (byte)randomScene.Next(n % 5 == 1 ? 42 : 256);
+            y[j] = n % 5 == 0 ? x[j] : (byte)randomScene.Next(n % 5 == 1 ? 208 : 0, 256);
+            hx[x[j] >> 3]++;
+            hy[y[j] >> 3]++;
+            difference += Math.Abs(x[j] - y[j]);
+        }
+        difference /= 1024 * 255;
+        double dot = 0, xx = 0, yy = 0;
+        for (int j = 0; j < 32; j++)
+        {
+            double u = hx[j] - 32, v = hy[j] - 32;
+            dot += u*v;
+            xx += u*u;
+            yy += v*v;
+        }
+        double corr = xx * yy == 0 ? 1 : dot / Math.Sqrt(xx * yy);
+        int rgb = n % 7 == 0 ? 201 : 0;
+        double limit = (n % 11) * .1;
+        var ordered = prior.Order().ToArray();
+        double med = ordered.Length < 8 ? 0 : (ordered[(ordered.Length-1)/2] + ordered[ordered.Length/2]) * .5;
+        bool expected = SceneDetector.IsCut(limit, difference, med, corr, rgb);
+        bool record = n % 3 != 0;
+        if (record) { prior.Add(difference); if (prior.Count > 30) prior.RemoveAt(0); }
+        if (expected) cuts++;
+        Check(SceneDetector.Compare(new(x, rgb, 0, 0), new(y, 0, 0, 0), limit, actual, record) == expected &&
+              prior.SequenceEqual(actual), "Scene decision and uncommitted dedup lookahead match full evaluation");
+    }
+    Check(cuts > 100 && cuts < 1000, "Scene equivalence covers cuts and motion");
+    Console.WriteLine($"PASS scene comparison against full histogram and history, 1200 pairs, {cuts} cuts");
+}
 var app = "ALHProMobile";
 var project = XDocument.Load(Path.Combine(app,"ALHProMobile.csproj"));
 string display = project.Descendants("ApplicationDisplayVersion").Single().Value;
@@ -332,6 +392,38 @@ var halfFlow = RifePolicy.Plan(512, 320, 0, true);
 Check(fastFrames.W == 256 && fastFrames.H == 160 && halfFlow.W == 512 && halfFlow.H == 320,
       "RIFE fast and half-resolution flow must keep distinct working dimensions");
 Check(RifePolicy.Plan(512, 320, 1, true) == halfFlow, "Legacy combined flags should preserve half-flow priority");
+{
+    Check(VideoColorPolicy.Standard(71, 0, 640) == 1 &&
+          VideoColorPolicy.Standard(0, 71, 1280) == 1 &&
+          VideoColorPolicy.Standard(65, 0, 640) == 1 &&
+          VideoColorPolicy.Standard(4, 1, 1920) == 4 &&
+          VideoColorPolicy.Standard(6, 2, 3840) == 6 &&
+          VideoColorPolicy.Standard(999, 2, 1280) == 2 &&
+          VideoColorPolicy.Standard(0, 0, 640) == 2 &&
+          VideoColorPolicy.Standard(0, 0, 1280) == 1, "SDR matrix-only tags and legacy fallback");
+    Console.WriteLine("PASS Android extended matrix tags, decoder fallback and untagged video");
+    var warp = RifePolicy.DetailPlan(1280, 720, 1);
+    var fast = RifePolicy.Plan(1280, 720, 1);
+    Check(!Environment.Is64BitProcess || (warp.W == 1280 && warp.H == 720 &&
+          warp.Budget <= fast.Budget && RifePolicy.PreferDetail(1280, 720, 1, 1L << 30) &&
+          !RifePolicy.PreferDetail(1280, 720, 1, 128L << 20) &&
+          RifePolicy.DetailPlan(1920, 1080, 1).W == 1280 &&
+          RifePolicy.DetailPlan(1080, 1920, 1).H == 1280 &&
+          !RifePolicy.PreferDetail(640, 360, 0, 2L << 30)), "Fast flow budget and small Standard inputs");
+    var warpSizes = new Random(1719);
+    for (int i = 0; i < 10000; ++i)
+    {
+        int w = warpSizes.Next(32, 8193), h = warpSizes.Next(32, 8193);
+        var reduced = RifePolicy.Plan(w, h, 1);
+        var detail = RifePolicy.DetailPlan(w, h, 1);
+        Check(detail.W <= w && detail.H <= h && detail.W <= 2 * reduced.W &&
+              detail.H <= 2 * reduced.H && detail.Budget <= reduced.Budget,
+              $"Fast synthesis exceeds input or flow budget {w}×{h}");
+        Check(RifePolicy.DetailPlan(w, h, 0) == RifePolicy.Plan(w, h, 0, true),
+              "Standard detail plan remains independent of fast preset");
+    }
+    Console.WriteLine("PASS 10000 RIFE full-warp shapes, low-memory fallback and model budgets");
+}
 var random = new Random(57);
 for (int i = 0; i < 100000; i++)
 {
@@ -423,7 +515,7 @@ Check(Service("UpscaleService").Contains("reference.AsSpan().SequenceEqual(test)
       Service("UpscaleService").Contains("age >= TimeSpan.FromHours(24)") &&
       Service("UpscaleService").Contains("_cpuThreadCache") &&
       Service("UpscaleService").Contains("CpuThreadCacheHeader = \"ALHTHR2\"") &&
-      Service("UpscaleService").Contains("> 4500") &&
+      Service("UpscaleService").Contains("UpscaleCpuPolicy.ContinueProbe(") &&
       Service("RifeService").Contains("GpuQualify.PreferGpu(cpuMsA, cpuMsB, gpuMs, gpuMsB, RifeBackendCache.GpuSpeedupThreshold)") &&
       Service("RifeBackendCache").Contains("Header = \"ALHRIF3\"") &&
       Service("NcnnNet").Contains("num != _tileInput") &&
@@ -488,6 +580,20 @@ Check(Service("UpscaleService").Contains("ByteToFloat01") &&
     Console.WriteLine($"PASS all {upxFiles.Length} upscale model assets present and non-empty");
 }
 Console.WriteLine("PASS core classification, 384 probe sizing, 1.08x threshold and pixel conversion contracts");
+{
+    var untested = new RifeBackendCache.Entry { CpuMs = 68.1, GpuMs = 0 };
+    Check(untested.ProbeSummary().Contains("GPU 未测速") &&
+          !untested.ProbeSummary().Contains("GPU 0ms") &&
+          new RifeBackendCache.Entry { CpuMs = 82, GpuMs = 65 }.ProbeSummary().Contains("GPU 65ms") &&
+          new RifeBackendCache.Entry { CpuMs = double.NaN, GpuMs = double.PositiveInfinity }.ProbeSummary() == "无探针耗时",
+          "cached RIFE probe uses an explicit missing measurement");
+    var portrait = BlurPreScalePolicy.Plan(1915, 3421, 2, BlurRepairMode.Auto, 0);
+    var landscape = BlurPreScalePolicy.Plan(3421, 1915, 2, BlurRepairMode.Auto, 0);
+    Check(!portrait.ApplyPreScale && portrait.OutputWidth == 2293 && portrait.OutputHeight == 4096 &&
+          portrait.Message.Contains("2293×4096") && landscape.Message.Contains("4096×2293"),
+          "direct photo dimensions agree with final rounded output on both axes");
+    Console.WriteLine("PASS photo size hints and unmeasured GPU probe reporting");
+}
 Check(GpuQualify.PreferGpu(150, 146, 100, 104, 1.2) &&
       !GpuQualify.PreferGpu(150, 90, 100, 130, 1.2) &&
       !GpuQualify.PreferGpu(100, 100, 90, 90, 1.2) &&
@@ -860,6 +966,10 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
           Service("MediaFrameIO").Contains("_software?.Dispose()"), "HEVC fallback must reuse timebase, audio, orientation and cleanup");
     Check(Service("UpscaleService").Contains("AdrenoTilePolicy.Cap(device, cap, heavy") &&
           Service("UpscaleService").Contains("runner.Latency.Observe(") &&
+          Service("UpscaleService").Contains("JobThrottle.BackgroundTransitions") &&
+          Service("UpscaleService").Contains("JobPause.TotalPausedMs") &&
+          Service("UpscaleService").Contains("runner.Latency.Observe(Math.Max(width, height), nElapsed, disturbed)") &&
+          Service("JobHost").Contains("Math.Max(0, elapsed - uptime - sleepBase)") &&
           Service("UpscaleService").Contains("buffer.Reuse.Clear()") &&
           Service("UpscaleService").Contains("InferChecked(runner, padded") &&
           Service("UpscaleService").Contains("InferChecked(runner, array") &&
@@ -995,15 +1105,33 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
     Console.WriteLine("PASS 5000 adaptive video geometries, 2160-square @60, memory, AVC, approval and disclosure");
 }
 string rife = Service("RifeService"), pipeline = Service("VideoService"), native = Service("NcnnNet");
+var videoBufferSource = Service("VideoBuffer");
+Check(pipeline.Contains("planar = opt.Interpolate && !opt.Upscale && !opt.HasEnhance") &&
+      pipeline.Contains("frame.Bitmap, frame.Planes, packet.Duration") &&
+      pipeline.Contains("var rgbA = a.RifeBitmap()") && pipeline.Contains("left?.ReleaseRifeBitmap()") &&
+      videoBufferSource.Contains("if (rifeRgb != null) return rifeRgb;") &&
+      videoBufferSource.Contains("MediaFrameIO.PlanarToBgra(Planes!, 0, rgb, W, H, Matrix)") &&
+      videoBufferSource.Contains("pool!.Return(rifeRgb)") &&
+      rife.Contains("RifePolicy.DetailPlan(width, height, quality)"),
+      "RIFE preserves source planes and reuses RGB between adjacent pairs");
+Console.WriteLine("PASS RIFE planar originals, RGB lifetime and synthesis sizing integration");
 Check(pipeline.Contains("new RifeInputPair(a.RifeIdentity, b.RifeIdentity") && rife.Contains("_prepared.CanAdvance(stamp)") && rife.Contains("(_padA, _padB) = (_padB, _padA)") &&
       pipeline.Contains("span.Phase(i), token, rifePair") && rife.Contains("RifePolicy.ProbeKey(RifeThreads(), BenchmarkSide(spec))") &&
-      rife.Contains("return _output = RunPair(net, _padA!, _padB!") &&
+      rife.Contains("_output = RunPair(net, _padA!, _padB!") &&
+      rife.Contains("inferenceMs = Stopwatch.GetElapsedTime(start).TotalMilliseconds;") &&
+      rife.Contains("return _output;") && rife.Contains("trial.Observe(inferenceMs, w, h)") &&
+      rife.Contains("stampBefore.Accept(JobThrottle.TimingSnapshot(), ct.IsCancellationRequested") &&
+      pipeline.Contains("if (opt.Interpolate && !useAlh) RifeService.SaveTiming()") &&
       pipeline.Contains("wallMs - (Android.OS.SystemClock.UptimeMillis() - awakeStart)"), "RIFE video integration and suspend accounting");
 Check(pipeline.Contains("leftIndex = emitted / factor + 1") && pipeline.Contains("last ? totalSrc : leftIndex") &&
     pipeline.Contains("if (current != reportedIndex)"), "Report active source frame instead of the decoded look-ahead");
-Check(rife.Contains("GetNcnn(fullOnly: true)") && rife.Contains("net.VulkanActive") &&
+Check(rife.Contains("GetNcnn(ct, fullOnly: true)") && rife.Contains("net.VulkanActive") &&
     rife.Contains("RifePolicy.Next(_backend)") && rife.Contains("net.Dispose()"), "Full precision path");
 int gpuTiming = rife.IndexOf("gpuMs = MeasureProbeMs(cand", StringComparison.Ordinal);
+Check(rife.Contains("ProbeForward(gpuNet, a, motionSide, ct, b, .25f)") &&
+      rife.Contains("catch (Exception exHit) when (exHit is not OperationCanceledException)") &&
+      pipeline.Contains("PrewarmForDualStage(ct)") && Service("VideoStream").Contains("if (f.Scene is { } cached)"),
+      "RIFE initialization carries cancellation into warmup and motion qualification, and scene samples belong to frames");
 Check(gpuTiming > rife.IndexOf("if (!QualifyGpu(cand", StringComparison.Ordinal)
     && gpuTiming < rife.IndexOf("gpuNet = cand", StringComparison.Ordinal)
     && rife.IndexOf("catch (Exception exProc)", gpuTiming, StringComparison.Ordinal) > gpuTiming
@@ -1545,11 +1673,15 @@ Check(RifePolicy.Plan(1920,1080,1,true).Budget - RifePolicy.Plan(1920,1080,1,fal
     && pipeline.Contains("RifeService.PlanForRun(srcW, srcH)") && pipeline.Contains("RifeService.PlanForRun(a.W, a.H)")
     && rife.Contains("RifePolicy.Plan(w, h, QualityWanted, CurrentSpec.HalfResFlow)"), "frozen budget");
 Check(Service("GallerySaver").Contains("Delete(uri2") && Service("GallerySaver").Contains("!ct.IsCancellationRequested"),"no cancellation fallback");
-Check(JobMetrics.DescribeWait("处理", false, true, 3) == "处理" &&
-      JobMetrics.DescribeWait("处理", false, false, 27) == "处理" &&
-      JobMetrics.DescribeWait("处理", true, true, 1) == "正在停止…" &&
-      JobMetrics.DescribeWait("处理", false, true, 7).Contains("7 秒") &&
-      JobMetrics.DescribeWait("处理", true, true, 23).Contains("已请求停止"), "GPU waits and cancellation remain visible");
+Check(JobMetrics.DescribeWait("处理", false, "GPU", 3) == "处理" &&
+      JobMetrics.DescribeWait("处理", false, null, 27) == "处理" &&
+      JobMetrics.DescribeWait("处理", true, "GPU", 1) == "正在停止…" &&
+      JobMetrics.DescribeWait("处理", false, "GPU", 7).Contains("7 秒") &&
+      JobMetrics.DescribeWait("处理", true, "GPU", 23, true).Contains("已请求停止") &&
+      JobMetrics.DescribeWait("处理", false, "NPU", 4).Contains("NPU") &&
+      JobMetrics.DescribeWait("处理", false, "CPU", 13, true).Contains("等待当前 CPU") &&
+      JobMetrics.DescribeWait("处理", false, null, 0, true).Contains("继续"),
+      "Pause, native calls still finishing and cancellation remain distinguishable");
 {
     JobMetrics.Reset("视频超分");
     JobMetrics.Encoded();
@@ -1778,9 +1910,36 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
     JobMetrics.Reset("SingleImageETA");
     JobMetrics.BeginBatch(1, 0, 0);
     JobMetrics.SetTile(2, 4);
-    Check(JobMetrics.EstimateEta(5000, 0) == "预计剩余 <10 秒", "Single image tile progress produces ETA");
+    Check(JobMetrics.EstimateEta(5000, 0) == "预计剩余 15 秒", "Count only completed tiles in photo ETA");
+    JobMetrics.SetTile(405, 405);
+    Check(JobMetrics.EstimateEta(500_000, 96_000) == "预计剩余 <10 秒", "No 5% ETA floor for hundreds of tiles");
+    JobMetrics.SetTile(2, 6, 16_000);
+    Check(JobMetrics.EstimateEta(22_000, 19_000) == "预计剩余 1 分 20 秒",
+          "A native call completed during pause still counts toward work time");
+    JobMetrics.SetTile(4, 405, 4500);
+    Check(JobMetrics.EstimateEta(10_500, 0) == "预计剩余 10 分 3 秒",
+          "A six-second probe does not inflate all 405 photo tiles");
     JobMetrics.EndBatch();
     Check(JobMetrics.EstimateEta(6000, 0) == "", "Ended batch clears ETA");
+    Check(JobMetrics.SlowPhotoAdvice(true, 405, 3, 4200)?.Contains("通用") == true &&
+          JobMetrics.SlowPhotoAdvice(true, 405, 2, 3000) == null &&
+          JobMetrics.SlowPhotoAdvice(true, 405, 3, 210) == null &&
+          JobMetrics.SlowPhotoAdvice(false, 405, 3, 4200) == null &&
+          JobMetrics.SlowPhotoAdvice(true, 405, 3, double.NaN) == null,
+          "Slow x4plus photo advice after three measured calls only");
+    Check(ThrottlePolicy.PhotoGpuGap(true, 2, 1400, 0) == 16 &&
+          ThrottlePolicy.PhotoGpuGap(true, 2, 1400, 7.4) == 9 &&
+          ThrottlePolicy.PhotoGpuGap(true, 2, 1400, 17) == 0 &&
+          ThrottlePolicy.PhotoGpuGap(false, 2, 1400, 0) == 0 &&
+          ThrottlePolicy.PhotoGpuGap(true, 3, 1400, 0) == 0 &&
+          ThrottlePolicy.PhotoGpuGap(true, 2, 249, 0) == 0,
+          "Short foreground gaps for slow GPU work account for existing compositing time");
+    Check(Service("JobHost").Contains("JobPause.PausedSeconds") &&
+          Service("JobHost").Contains("CurrentExport.Tile") &&
+          Service("JobPause").Contains("本次暂停") &&
+          Service("UpscaleService").Contains("photo && slot + 1 < num4") &&
+          Service("JobThrottle").Contains("Math.Max(DelayForWork"),
+          "Photo heartbeat reports pause and tile, pacing does not stack waits or delay final tile");
 
     using (var stop = new CancellationTokenSource())
     {
@@ -1816,6 +1975,489 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           "FlutterHome wires safe content URI view/share without Uri.fromFile");
     Console.WriteLine("PASS ETA, device badge, batch progress and safe open/share output contracts");
 }
+{
+    // NPU policy, vendor classification, static tile sizing, benchmark selection, cache cleanup & wiring
+    Check(NpuPolicy.CacheHeader == "ALHNPU2", "NPU cache header bumped for multi-vendor QNN 2.53 / LiteRT 2.5.0");
+    Check(NpuPolicy.IdentifyVendor("QTI SM8750-AB", "qcom") == NpuVendor.QualcommHtp &&
+          NpuPolicy.IdentifyVendor("Qualcomm SM8850", "") == NpuVendor.QualcommHtp &&
+          NpuPolicy.IdentifyVendor("Qualcomm SM8975", "") == NpuVendor.QualcommHtp &&
+          NpuPolicy.IdentifyVendor("Mediatek MT6993", "mtk") == NpuVendor.MediaTekApu &&
+          NpuPolicy.IdentifyVendor("Mediatek MT6991", "") == NpuVendor.MediaTekApu &&
+          NpuPolicy.IdentifyVendor("Google Tensor G5", "laguna") == NpuVendor.GoogleTensor &&
+          NpuPolicy.IdentifyVendor("Samsung Exynos 2500", "s5e9955") == NpuVendor.SamsungExynos &&
+          NpuPolicy.IdentifyVendor("Xiaomi XRING O1", "") == NpuVendor.XiaomiXring &&
+          NpuPolicy.IdentifyVendor("Kirin 9020", "hisi") == NpuVendor.HuaweiKirin &&
+          NpuPolicy.IdentifyVendor("Unknown SoC", "foo") == NpuVendor.Other,
+          "NPU multi-vendor classification");
+    Check(NpuPolicy.RuntimeLabel(NpuRuntimeKind.QualcommQnnHtp).Contains("QNN") &&
+          NpuPolicy.RuntimeLabel(NpuRuntimeKind.MediaTekLiteRt).Contains("天玑") &&
+          NpuPolicy.RuntimeLabel(NpuRuntimeKind.GoogleTensorLiteRt).Contains("Google Tensor") &&
+          NpuPolicy.RuntimeLabel(NpuRuntimeKind.AndroidNnapiAccelerator).Contains("NNAPI"),
+          "NPU runtime labels");
+    foreach (var modelKey in new[] {
+        "general-x4v3", "animevideov3", "lsdir-r3", "cugan-up4x-denoise3x",
+        "realesrgan-x4plus", "artcnn-c4f32-ds", "nomosuni-span", "nomosuni-compact" })
+    {
+        Check(NpuPolicy.IsSupportedModel(modelKey), "NPU supports model: " + modelKey);
+    }
+    Check(!NpuPolicy.IsSupportedModel("unknown-model"), "NPU rejects unknown model");
+    const long mib = 1024L * 1024L;
+    Check(NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 2048 * mib) == 384 &&
+          NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 1280 * mib) == 256 &&
+          NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 512 * mib) == 192 &&
+          NpuPolicy.SelectTileSide(768, 192, true, false, 0, 1, 4096 * mib) == 192 &&
+          NpuPolicy.SelectTileSide(768, 384, false, true, 19, 2, 4096 * mib) == 256 &&
+          NpuPolicy.SelectTileSide(768, 384, false, false, 14, 4, 4096 * mib) == 384 &&
+          NpuPolicy.SelectTileSide(768, 384, false, false, 18, 2, 4096 * mib) == 384,
+          "NPU static tile tier and prepad/align rounding");
+    Check(NpuPolicy.PreferNpu(200, 190, 100, 95, null, NpuPolicy.SpeedupThreshold) &&
+          !NpuPolicy.PreferNpu(200, 190, 195, 190, null, NpuPolicy.SpeedupThreshold) &&
+          !NpuPolicy.PreferNpu(200, 190, 100, 95, 80, NpuPolicy.SpeedupThreshold) &&
+          NpuPolicy.PreferNpu(200, 190, 100, 95, 120, NpuPolicy.SpeedupThreshold) &&
+          !NpuPolicy.PreferNpu(200, 190, 0, 95, null, NpuPolicy.SpeedupThreshold),
+          "NPU benchmark preference against CPU and GPU");
+    Check(NpuPolicy.RetryFailedProbe(false, 0, "2020-01-01T00:00:00Z", DateTime.UtcNow, false) &&
+          !NpuPolicy.RetryFailedProbe(false, 0, DateTime.UtcNow.ToString("o"), DateTime.UtcNow, false) &&
+          NpuPolicy.RetryFailedProbe(false, 0, DateTime.UtcNow.ToString("o"), DateTime.UtcNow, true) &&
+          !NpuPolicy.RetryFailedProbe(false, 12.3, "2020-01-01T00:00:00Z", DateTime.UtcNow, false),
+          "NPU failed probe retry policy");
+    Check(NpuPolicy.Interrupted(100, 120) && !NpuPolicy.Interrupted(100, 90) && !NpuPolicy.Interrupted(100, 90000),
+          "NPU interrupt watch TTL");
+
+    JobMetrics.Reset("NPU");
+    JobMetrics.Infer("超分 NPU", 256, 256, () => 1);
+    Check(JobMetrics.CurrentDevice == "NPU", "NPU sets device badge to NPU");
+    JobMetrics.SetDevice("NPU");
+    Check(JobMetrics.CurrentDevice == "NPU", "SetDevice preserves NPU");
+
+    string npuDisk = Directory.CreateTempSubdirectory("alh-npu-clean-").FullName;
+    try
+    {
+        ModelFiles.AppDataDirectory = npuDisk;
+        var npuDir = Directory.CreateDirectory(Path.Combine(npuDisk, "npu_cache")).FullName;
+        var lrtDir = Directory.CreateDirectory(Path.Combine(npuDir, "litert_cache")).FullName;
+        var ctx = Path.Combine(npuDir, "npu_ABCDEF123456.ctx.onnx");
+        var nnapiOnnx = Path.Combine(npuDir, "npu_ABCDEF123456.onnx");
+        var tflite = Path.Combine(npuDir, "npu_ABCDEF123456.tflite");
+        var tmpOnnx = Path.Combine(npuDir, "npu_ABCDEF123456.tmp.onnx");
+        var lrtBin = Path.Combine(lrtDir, "graph_1.bin");
+        var keepOther = Path.Combine(npuDir, "keep.txt");
+        File.WriteAllBytes(ctx, new byte[64]);
+        File.WriteAllBytes(nnapiOnnx, new byte[48]);
+        File.WriteAllBytes(tflite, new byte[80]);
+        File.WriteAllBytes(tmpOnnx, new byte[32]);
+        File.WriteAllBytes(lrtBin, new byte[40]);
+        File.WriteAllBytes(keepOther, new byte[12]);
+        Check(Cleanup.UsedBytes(npuDisk) == 264, "Cleanup counts ONNX, TFLite, LiteRT cache and temp files only");
+        Check(Cleanup.CleanCache(TimeSpan.Zero, npuDisk) == 5 &&
+              !File.Exists(ctx) && !File.Exists(nnapiOnnx) && !File.Exists(tflite) &&
+              !File.Exists(tmpOnnx) && !File.Exists(lrtBin) && File.Exists(keepOther),
+              "Manual cleanup removes all NPU caches and keeps unrelated files");
+    }
+    finally { Directory.Delete(npuDisk, true); }
+
+    Check(Service("AppSettings").Contains("Npu = 3") &&
+          Service("AppSettings").Contains("InferenceBackendMode.Npu => \"NPU\"") &&
+          Service("AppSettings").Contains("stored <= 3"),
+          "AppSettings exposes Npu backend mode 3");
+    Check(Service("NpuNet").Contains("int actualLen = checked(rw * rh * rc)") &&
+          Service("NpuNet").Contains("alh_npu_session_create_ex") &&
+          Service("NpuNet").Contains("NcnnToTfliteConverter.ConvertToFile") &&
+          Service("NativeProbe").Contains("alh_npu_probe_ex") &&
+          Service("UpscaleService").Contains("bool tightenEdges = false") &&
+          Service("UpscaleService").Contains("out outW, out outH, tightenEdges)"),
+          "NpuNet dispatches multi-vendor ORT/LiteRT backends and preserves ArtCNN edge tightening");
+    Check(endpoint.Contains("\"backend\" => 3") &&
+          endpoint.Contains("Value(3)") &&
+          endpoint.Contains("case \"hardware\": return ReadHardwareInfo();") &&
+          endpoint.Contains("var snap = NativeProbe.TryGetNpuSnapshot();") &&
+          endpoint.Contains("npuPending = !snap.Ready") &&
+          endpoint.Contains("npuReady = snap.Ready && snap.Kind != NpuRuntimeKind.None"),
+          "FlutterEndpoint supports backend=3 and distinguishes pending from unavailable NPU");
+    Check(manifest.Descendants("application").Single().Attribute(android + "extractNativeLibs")?.Value == "true",
+          "AndroidManifest enables extractNativeLibs for FastRPC DSP skel loading");
+    var nativeLibs = manifest.Descendants("uses-native-library").ToList();
+    foreach (string reqLib in new[] {
+        "libneuronusdk_adapter.10.mtk.so",
+        "libneuronusdk_adapter.9.mtk.so",
+        "libneuronusdk_adapter.mtk.so",
+        "libcdsprpc.so",
+        "libedgetpu_litert.so" })
+    {
+        Check(nativeLibs.Any(e =>
+                  (string?)e.Attribute(android + "name") == reqLib &&
+                  (string?)e.Attribute(android + "required") == "false"),
+              $"AndroidManifest must declare optional uses-native-library: {reqLib}");
+    }
+    Check(File.ReadAllText(Path.Combine("flutter_ui", "lib", "main.dart")).Contains("['自动', 'GPU', 'CPU', 'NPU']"),
+          "Flutter settings UI exposes NPU backend option");
+
+    // Verify all 18 upx ncnn graphs convert cleanly to valid non-empty ONNX bytes.
+    var upxRoot = Path.Combine(app, "Assets", "models", "upx");
+    var modelPairs = new (string param, string bin, int inSide, int expectedScale)[]
+    {
+        ("artcnn_c4f32_ds_x2.ncnn.param", "artcnn_c4f32_ds_x2.ncnn.bin", 64, 2),
+        ("artcnn_c4f32_ds_x4.ncnn.param", "artcnn_c4f32_ds_x4.ncnn.bin", 64, 4),
+        ("lsdir_compact_r3_x4.ncnn.param", "lsdir_compact_r3_x4.ncnn.bin", 64, 4),
+        ("lsdir_compact_r3_video_x2.ncnn.param", "lsdir_compact_r3_x4.ncnn.bin", 64, 2),
+        ("lsdir_compact_r3_video_x3.ncnn.param", "lsdir_compact_r3_x4.ncnn.bin", 64, 3),
+        ("nomosuni_compact_x2.ncnn.param", "nomosuni_compact_x2.ncnn.bin", 64, 2),
+        ("nomosuni_span_x2.ncnn.param", "nomosuni_span_x2.ncnn.bin", 64, 2),
+        ("nomosuni_span_x4.ncnn.param", "nomosuni_span_x4.ncnn.bin", 64, 4),
+        ("realesr_animevideov3_x2.ncnn.param", "realesr_animevideov3_x4.ncnn.bin", 64, 2),
+        ("realesr_animevideov3_x3.ncnn.param", "realesr_animevideov3_x4.ncnn.bin", 64, 3),
+        ("realesr_animevideov3_x4.ncnn.param", "realesr_animevideov3_x4.ncnn.bin", 64, 4),
+        ("realesr_general_x4v3.ncnn.param", "realesr_general_x4v3.ncnn.bin", 64, 4),
+        ("realesr_general_x4v3_video_x2.ncnn.param", "realesr_general_x4v3.ncnn.bin", 64, 2),
+        ("realesr_general_x4v3_video_x3.ncnn.param", "realesr_general_x4v3.ncnn.bin", 64, 3),
+        ("realesr_cugan_up2x_denoise3x.ncnn.param", "realesr_cugan_up2x_denoise3x.ncnn.bin", 100, 2),
+        ("realesr_cugan_up3x_denoise3x.ncnn.param", "realesr_cugan_up3x_denoise3x.ncnn.bin", 92, 3),
+        ("realesr_cugan_up4x_denoise3x.ncnn.param", "realesr_cugan_up4x_denoise3x.ncnn.bin", 102, 4),
+        ("realesrgan-x4plus.param", "realesrgan-x4plus.bin", 32, 4),
+    };
+    foreach (var (paramName, binName, inSide, scale) in modelPairs)
+    {
+        byte[] onnx = NcnnToOnnxConverter.Convert(
+            Path.Combine(upxRoot, paramName),
+            Path.Combine(upxRoot, binName),
+            inSide, inSide, out int ow, out int oh, out int oc);
+        Check(onnx.Length > 100 && oc == 3, $"ONNX conversion failed for {paramName}: len={onnx.Length}, oc={oc}");
+        byte[] tfl = NcnnToTfliteConverter.Convert(
+            Path.Combine(upxRoot, paramName),
+            Path.Combine(upxRoot, binName),
+            inSide, inSide, out int tw, out int th, out int tc);
+        Check(tfl.Length > 100 && tc == 3 && tw == ow && th == oh &&
+              tfl[4] == (byte)'T' && tfl[5] == (byte)'F' && tfl[6] == (byte)'L' && tfl[7] == (byte)'3',
+              $"TFLite conversion failed for {paramName}: len={tfl.Length}, dim={tw}x{th}x{tc}");
+        if (!paramName.Contains("cugan", StringComparison.Ordinal))
+        {
+            Check(ow == inSide * scale && oh == inSide * scale, $"Unexpected output dims for {paramName}: {ow}x{oh}");
+        }
+        else
+        {
+            Check(ow >= (inSide - 40) * scale && oh >= (inSide - 40) * scale, $"Unexpected CUGAN output dims for {paramName}: {ow}x{oh}");
+        }
+    }
+    Console.WriteLine("PASS NPU multi-vendor policy, 18-graph ONNX+TFLite conversion, cleanup, manifest and Flutter wiring");
+}
+{
+    // 优化 1：NHWC 像素布局精确数学等价、双槽隔离与异步合成预算策略
+    unsafe
+    {
+        const int rawW = 13, rawH = 9, padL = 3, padT = 2, dstW = 20, dstH = 15;
+        int srcStride = rawW * 4 + 12; // 含行尾对齐填充
+        var rng = new Random(20261226);
+        byte[] bgra = new byte[rawH * srcStride];
+        byte[] rgba = new byte[rawH * srcStride];
+        rng.NextBytes(bgra);
+        for (int y = 0; y < rawH; y++)
+        for (int x = 0; x < rawW; x++)
+        {
+            int o = y * srcStride + x * 4;
+            bgra[o + 3] = 255;
+            rgba[o + 0] = bgra[o + 2];
+            rgba[o + 1] = bgra[o + 1];
+            rgba[o + 2] = bgra[o + 0];
+            rgba[o + 3] = 255;
+        }
+
+        // 参考路径：Reflect101 -> NCHW -> NHWC
+        float[] refNchw = new float[dstW * dstH * 3];
+        float[] refNhwc = new float[dstW * dstH * 3];
+        int dstPlane = dstW * dstH;
+        for (int y = 0; y < dstH; y++)
+        {
+            int sy = NhwcPixelLayout.Reflect101Index(y - padT, rawH);
+            for (int x = 0; x < dstW; x++)
+            {
+                int sx = NhwcPixelLayout.Reflect101Index(x - padL, rawW);
+                int o = sy * srcStride + sx * 4;
+                float r = bgra[o + 2] / 255f;
+                float g = bgra[o + 1] / 255f;
+                float b = bgra[o + 0] / 255f;
+                int di = y * dstW + x;
+                refNchw[di] = r;
+                refNchw[dstPlane + di] = g;
+                refNchw[dstPlane * 2 + di] = b;
+                refNhwc[di * 3 + 0] = r;
+                refNhwc[di * 3 + 1] = g;
+                refNhwc[di * 3 + 2] = b;
+            }
+        }
+
+        float[] outFromBgra = new float[dstW * dstH * 3 + 17];
+        float[] outFromRgba = new float[dstW * dstH * 3 + 17];
+        Array.Fill(outFromBgra, -9f);
+        Array.Fill(outFromRgba, -9f);
+        fixed (byte* pBgra = bgra)
+        fixed (byte* pRgba = rgba)
+        {
+            NhwcPixelLayout.BgraToNhwcPadded(pBgra, srcStride, isRgba: false, rawW, rawH, padL, padT, dstW, dstH, outFromBgra);
+            NhwcPixelLayout.BgraToNhwcPadded(pRgba, srcStride, isRgba: true, rawW, rawH, padL, padT, dstW, dstH, outFromRgba);
+        }
+        Check(outFromBgra.AsSpan(0, refNhwc.Length).SequenceEqual(refNhwc) &&
+              outFromRgba.AsSpan(0, refNhwc.Length).SequenceEqual(refNhwc),
+              "BgraToNhwcPadded (BGRA/RGBA + stride + Reflect101) matches reference with 0 error");
+        Check(outFromBgra.AsSpan(refNhwc.Length).IndexOfAnyExcept(-9f) < 0,
+              "BgraToNhwcPadded leaves unused tail untouched");
+
+        float[] roundtripNchw = new float[refNchw.Length];
+        NhwcPixelLayout.NhwcToNchw(outFromBgra.AsSpan(0, refNhwc.Length), dstW, dstH, roundtripNchw);
+        Check(roundtripNchw.SequenceEqual(refNchw), "NhwcToNchw matches reference NCHW losslessly");
+
+        // 裁切写回 BGRA 验证（含目标偏移与行填充 stride）
+        const int cropX = 4, cropY = 3, cropW = 11, cropH = 7, dstOffX = 2, dstOffY = 1;
+        int outStride = (cropW + dstOffX + 3) * 4 + 8;
+        int outRows = cropH + dstOffY + 2;
+        byte[] dstBgra = Enumerable.Repeat((byte)0x5A, outRows * outStride).ToArray();
+        fixed (byte* pDst = dstBgra)
+        {
+            NhwcPixelLayout.NhwcToBgraRegion(outFromBgra, dstW, dstH, pDst, outStride, dstOffX, dstOffY, cropX, cropY, cropW, cropH);
+        }
+        for (int ry = 0; ry < cropH; ry++)
+        for (int rx = 0; rx < cropW; rx++)
+        {
+            int si = (cropY + ry) * dstW + (cropX + rx);
+            byte expR = (byte)Math.Clamp((int)Math.Round(refNchw[si] * 255f), 0, 255);
+            byte expG = (byte)Math.Clamp((int)Math.Round(refNchw[dstPlane + si] * 255f), 0, 255);
+            byte expB = (byte)Math.Clamp((int)Math.Round(refNchw[dstPlane * 2 + si] * 255f), 0, 255);
+            int doff = (dstOffY + ry) * outStride + (dstOffX + rx) * 4;
+            Check(dstBgra[doff] == expB && dstBgra[doff + 1] == expG && dstBgra[doff + 2] == expR && dstBgra[doff + 3] == 255,
+                  "NhwcToBgraRegion matches NCHW rounding with 0 pixel diff");
+        }
+        Check(dstBgra[0] == 0x5A && dstBgra[^1] == 0x5A, "NhwcToBgraRegion leaves outside pixels untouched");
+    }
+
+    // VideoTileBuffer 双槽输入/输出隔离 + AllowAsyncTileComposite
+    {
+        var buf = new VideoTileBuffer();
+        var in0 = buf.AcquireInput(48);
+        var out0 = buf.Acquire(96);
+        var pad0 = buf.AcquirePadded(120);
+        in0[0] = 1.25f;
+        out0[0] = 2.5f;
+        pad0[0] = 3.75f;
+        buf.SwapOutputSlot();
+        var in1 = buf.AcquireInput(48);
+        var out1 = buf.Acquire(96);
+        Check(!ReferenceEquals(in0, in1) && !ReferenceEquals(out0, out1) &&
+              in0[0] == 1.25f && out0[0] == 2.5f &&
+              ReferenceEquals(pad0, buf.AcquirePadded(100)),
+              "VideoTileBuffer isolates dual input/output slots and reuses padded scratch");
+        buf.TrimAlt();
+        Check(ReferenceEquals(in0, buf.AcquireInput(24)) && ReferenceEquals(out0, buf.Acquire(48)),
+              "TrimAlt releases both alternate input and output slots");
+        buf.Trim();
+        Check(!ReferenceEquals(pad0, buf.AcquirePadded(120)), "Trim releases padded scratch");
+
+        const long mib = 1024L * 1024L;
+        Check(InferenceMemoryPolicy.AllowAsyncTileComposite(2048 * mib, false, 33 * mib, npuOrPadded: true) &&
+              !InferenceMemoryPolicy.AllowAsyncTileComposite(2048 * mib, false, 50 * mib, npuOrPadded: true) &&
+              !InferenceMemoryPolicy.AllowAsyncTileComposite(1000 * mib, false, 33 * mib, npuOrPadded: true) &&
+              !InferenceMemoryPolicy.AllowAsyncTileComposite(2048 * mib, true, 33 * mib, npuOrPadded: true) &&
+              !InferenceMemoryPolicy.AllowAsyncTileComposite(4096 * mib, false, 40 * mib, npuOrPadded: false),
+              "AllowAsyncTileComposite allows NPU/Real-CUGAN <=48 MiB while preserving GPU <=32 MiB contract");
+    }
+
+    // 优化 2：天玑专项增强（MaliTilePolicy、全大核识别、NpuPolicy 编码）
+    {
+        const long gib = 1024L * InferenceMemoryPolicy.MiB;
+        Check(MaliTilePolicy.Identify("Mediatek MT6993", "mtk") == MaliClass.ImmortalisHigh &&
+              MaliTilePolicy.Identify("Mediatek MT6991", "") == MaliClass.ImmortalisHigh &&
+              MaliTilePolicy.Identify("MT6989", "mtk") == MaliClass.ImmortalisHigh &&
+              MaliTilePolicy.Identify("Immortalis-G925", "") == MaliClass.ImmortalisHigh &&
+              MaliTilePolicy.Identify("Mali-G720", "") == MaliClass.ImmortalisHigh &&
+              MaliTilePolicy.Identify("MT6899", "mtk") == MaliClass.Standard &&
+              MaliTilePolicy.Identify("Mediatek Dimensity 8300", "") == MaliClass.Standard &&
+              MaliTilePolicy.Identify("MT6985", "") == MaliClass.Standard &&
+              MaliTilePolicy.Identify("Mali-G615", "") == MaliClass.Standard &&
+              MaliTilePolicy.Identify("QTI SM8750-AB", "qcom") == MaliClass.Other &&
+              MaliTilePolicy.Identify("Qualcomm SM8850", "") == MaliClass.Other &&
+              MaliTilePolicy.Identify("Adreno 840", "") == MaliClass.Other &&
+              MaliTilePolicy.Identify("Google Tensor G5", "laguna") == MaliClass.Other,
+              "MaliTilePolicy isolates Dimensity Immortalis/Mali from Adreno and Tensor");
+
+        Check(MaliTilePolicy.Cap(MaliClass.ImmortalisHigh, 768, heavy: false, fp32: false, 3 * gib) == 512 &&
+              MaliTilePolicy.Cap(MaliClass.ImmortalisHigh, 768, heavy: true, fp32: false, 3 * gib) == 448 &&
+              MaliTilePolicy.Cap(MaliClass.Standard, 768, heavy: false, fp32: false, 3 * gib) == 384 &&
+              MaliTilePolicy.Cap(MaliClass.Standard, 768, heavy: true, fp32: false, 3 * gib) == 320 &&
+              MaliTilePolicy.Cap(MaliClass.ImmortalisHigh, 768, heavy: false, fp32: true, 3 * gib) == 256 &&
+              MaliTilePolicy.Cap(MaliClass.ImmortalisHigh, 768, heavy: false, fp32: false, 512 * InferenceMemoryPolicy.MiB) == 256 &&
+              MaliTilePolicy.Cap(MaliClass.Other, 768, heavy: true, fp32: true, null) == 768,
+              "MaliTilePolicy tile caps across memory/precision/model tiers");
+
+        // 天玑全大核（9300/9400/9500/8400）与骁龙 8 Elite -> 0；传统大小核维持精确大核数
+        Check(MaliTilePolicy.CountPerformanceCores(new long[] { 3250000, 2850000, 2850000, 2850000, 2000000, 2000000, 2000000, 2000000 }, "MT6989", "mtk") == 0 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 3626000, 3300000, 3300000, 3300000, 2400000, 2400000, 2400000, 2400000 }, "MT6991", "mtk") == 0 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 4210000, 3500000, 3500000, 3500000, 2700000, 2700000, 2700000, 2700000 }, "MT6993", "mtk") == 0 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 3250000, 3000000, 3000000, 3000000, 2100000, 2100000, 2100000, 2100000 }, "MT6899", "mtk") == 0 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 4320000, 4320000, 3530000, 3530000, 3530000, 3530000, 3530000, 3530000 }, "SM8750", "qcom") == 0 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 3300000, 3150000, 3150000, 3150000, 2960000, 2960000, 2270000, 2270000 }, "SM8650", "qcom") == 6 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 3190000, 2800000, 2800000, 2800000, 2800000, 2020000, 2020000, 2020000 }, "SM8550", "qcom") == 5 &&
+              MaliTilePolicy.CountPerformanceCores(new long[] { 3050000, 2850000, 2850000, 2850000, 1800000, 1800000, 1800000, 1800000 }, "MT6985", "mtk") == 4,
+              "All-big-core Dimensity/Elite detection preserves traditional big.LITTLE counts");
+
+        Check(NpuPolicy.EncodePerfMode(false, 1) == 0x10 &&
+              NpuPolicy.EncodePerfMode(true, 1) == 0x11 &&
+              NpuPolicy.EncodePerfMode(false, 2) == 0x20 &&
+              NpuPolicy.EncodePerfMode(true, 3) == 0x31 &&
+              NpuPolicy.EncodePerfMode(true, 99) == 0x31 &&
+              NpuPolicy.EncodePerfMode(false, 0) == 0x10,
+              "NpuPolicy.EncodePerfMode encodes gear and video flags");
+        Check(NpuPolicy.PrefersNhwc(NpuRuntimeKind.MediaTekLiteRt) &&
+              NpuPolicy.PrefersNhwc(NpuRuntimeKind.GoogleTensorLiteRt) &&
+              !NpuPolicy.PrefersNhwc(NpuRuntimeKind.QualcommQnnHtp) &&
+              !NpuPolicy.PrefersNhwc(NpuRuntimeKind.AndroidNnapiAccelerator),
+              "NpuPolicy.PrefersNhwc targets LiteRT backends only");
+    }
+
+    // 优化 3：真异构 NPU + GPU 双引擎并行策略
+    {
+        const long gib = 1024L * InferenceMemoryPolicy.MiB;
+        Check(HybridAcceleratorPolicy.AllowPhotoDualEngine(2, 0, true, true, 2, 0.70, 3 * gib, false, false) &&
+              HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 3, -1.0, 4 * gib, false, true) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(1, 0, true, true, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 1, true, true, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 2, true, true, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 3, true, true, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, false, true, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, false, 2, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 1, 0.70, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 2, 0.30, 4 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 2, 0.70, 2 * gib, false, false) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 2, 0.70, 3 * gib, false, true) &&
+              !HybridAcceleratorPolicy.AllowPhotoDualEngine(4, 0, true, true, 2, 0.70, 6 * gib, true, false),
+              "HybridAcceleratorPolicy.AllowPhotoDualEngine gates correctly");
+
+        long hdFrame = 1920L * 1080 * 4;
+        Check(HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 2, 0.50, 3 * gib, false, hdFrame) &&
+              HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 3, -1.0, 2 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, false, false, true, true, 2, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(false, true, false, true, true, 2, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, true, true, true, 2, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, false, true, 2, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, false, 2, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 1, 0.50, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 2, 0.25, 3 * gib, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 2, 0.50, 1500 * InferenceMemoryPolicy.MiB, false, hdFrame) &&
+              !HybridAcceleratorPolicy.AllowVideoDualStage(true, true, false, true, true, 2, 0.50, 3 * gib, true, hdFrame),
+              "HybridAcceleratorPolicy.AllowVideoDualStage gates correctly");
+
+        Check(!HybridAcceleratorPolicy.ShouldSuspendSecondary(0.50, 2 * gib, false, 2) &&
+              !HybridAcceleratorPolicy.ShouldSuspendSecondary(-1.0, 2 * gib, false, 3) &&
+              HybridAcceleratorPolicy.ShouldSuspendSecondary(0.25, 2 * gib, false, 2) &&
+              HybridAcceleratorPolicy.ShouldSuspendSecondary(0.50, 1200 * InferenceMemoryPolicy.MiB, false, 2) &&
+              HybridAcceleratorPolicy.ShouldSuspendSecondary(0.50, 2 * gib, true, 2) &&
+              HybridAcceleratorPolicy.ShouldSuspendSecondary(0.50, 2 * gib, false, 1),
+              "HybridAcceleratorPolicy.ShouldSuspendSecondary triggers thermal/memory/gear pullback");
+    }
+
+    // 原生库 v4 标签与核心接入契约检查
+    {
+        foreach (string abi in new[] { "arm64-v8a", "armeabi-v7a", "x86_64" })
+        {
+            byte[] so = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhnpu.so"));
+            Check(so.AsSpan().IndexOf("alh-npu-multi-ort132-qnn253-litert250-v4"u8) >= 0,
+                  "libalhnpu.so v4 build tag present in " + abi);
+            Check(so.AsSpan().IndexOf("alh_npu_session_run_nhwc"u8) >= 0,
+                  "alh_npu_session_run_nhwc symbol present in " + abi);
+        }
+        string litertC = File.ReadAllText(Path.Combine(app, "Native", "npu", "alh_npu_litert.c"));
+        Check(!litertC.Contains("l1_cache_optimizations = true") &&
+              !litertC.Contains("optimization_hint = %d") &&
+              litertC.Contains("LiteRtCreateSinkLogger") &&
+              litertC.Contains("LiteRtCompiledModelGetErrorMessages") &&
+              litertC.Contains("LiteRtCreateTensorBufferFromHostMemory") &&
+              litertC.Contains("query_mtk_neuropilot_magic"),
+              "alh_npu_litert.c drops slow TOML flags, matches NeuroPilot magic, captures errors and falls back to HostMemory");
+        foreach (string mtkLib in new[] {
+            "libmvpu_runtime.mtk.so",
+            "libmvpu_runtime_25.mtk.so",
+            "libmvpu_cic_ci_compiler_30.mtk.so",
+            "libmvpu_clc_30_mvpu_debuginfo.mtk.so",
+            "libmvpu_clc_30_mvpu_elf.mtk.so",
+            "libmvpu_clc_30_mvpu_utility.mtk.so",
+            "libtflite_mtk.mtk.so" })
+        {
+            Check(manifest.Descendants("uses-native-library").Any(e =>
+                      (string?)e.Attribute(android + "name") == mtkLib &&
+                      (string?)e.Attribute(android + "required") == "false"),
+                  $"AndroidManifest must declare extra MTK public library: {mtkLib}");
+        }
+        // BackendProbePolicy 与 AllowAuxGpu 单测
+        double npuMp = BackendProbePolicy.MsPerMPix(21.3, 384);
+        double gpuMp = BackendProbePolicy.MsPerMPix(376.0, 256);
+        Check(double.IsFinite(npuMp) && double.IsFinite(gpuMp) && gpuMp > npuMp * 10.0 &&
+              double.IsNaN(BackendProbePolicy.MsPerMPix(0, 256)) &&
+              double.IsNaN(BackendProbePolicy.MsPerMPix(10, 0)),
+              "BackendProbePolicy.MsPerMPix normalizes across probe sizes and rejects invalid inputs");
+        Check(BackendProbePolicy.ShouldSkipGpuProbeAfterNpu(167.6, 21.3, hasVulkan: true) &&
+              !BackendProbePolicy.ShouldSkipGpuProbeAfterNpu(167.6, 120.0, hasVulkan: true) &&
+              BackendProbePolicy.ShouldSkipGpuProbeAfterNpu(167.6, 120.0, hasVulkan: false) &&
+              !BackendProbePolicy.ShouldSkipGpuProbeAfterNpu(double.NaN, 21.3, hasVulkan: true),
+              "ShouldSkipGpuProbeAfterNpu skips Vulkan only when NPU strongly beats CPU");
+        Check(BackendProbePolicy.PreferNpuOverGpu(100, 96, video: false) &&
+              !BackendProbePolicy.PreferNpuOverGpu(110, 100, video: false) &&
+              BackendProbePolicy.PreferNpuOverGpu(109, 100, video: true) &&
+              BackendProbePolicy.PreferNpuOverGpu(100, double.NaN, video: false) &&
+              !BackendProbePolicy.PreferNpuOverGpu(0, 100, video: false),
+              "PreferNpuOverGpu honors photo/video tolerance and invalid GPU fallback");
+        Check(BackendProbePolicy.IsNpuTooSlowForSecondRound(5500, manualNpu: false) &&
+              !BackendProbePolicy.IsNpuTooSlowForSecondRound(5500, manualNpu: true) &&
+              !BackendProbePolicy.IsNpuTooSlowForSecondRound(1200, manualNpu: false),
+              "IsNpuTooSlowForSecondRound caps runaway auto probes only");
+        Check(!HybridAcceleratorPolicy.AllowAuxGpu(npuMp, gpuMp) &&
+              HybridAcceleratorPolicy.AllowAuxGpu(25.0, 80.0) &&
+              !HybridAcceleratorPolicy.AllowAuxGpu(25.0, 120.0) &&
+              !HybridAcceleratorPolicy.AllowAuxGpu(0, 50.0),
+              "AllowAuxGpu rejects slow Mali/Adreno tail when NPU is far faster");
+
+        string upsc = Service("UpscaleService");
+        string vid = Service("VideoService");
+        string ep = File.ReadAllText(Path.Combine(app, "Platforms", "Android", "FlutterEndpoint.cs"));
+        Check(upsc.Contains("MaliTilePolicy.Cap(") &&
+              upsc.Contains("NhwcPixelLayout.BgraToNhwcPadded(") &&
+              upsc.Contains("NhwcPixelLayout.NhwcToBgraRegion(") &&
+              upsc.Contains("NhwcPixelLayout.NhwcToNchw(") &&
+              upsc.Contains("AllowAsyncTileComposite(") &&
+              upsc.Contains("TryGetAuxGpuRunnerAsync(") &&
+              upsc.Contains("PrewarmVideoRunnerUsesNpuAsync(") &&
+              upsc.Contains("runner.ResidualAdd ? GpuQualify.InspectResidual(reference) : GpuQualify.Inspect(reference)") &&
+              upsc.Contains("residual.Length < checked(outW * outH * outC)") &&
+              upsc.Contains("NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual,") &&
+              upsc.Contains("ClearBackendCaches()") &&
+              upsc.Contains("HasNpuFailure") &&
+              upsc.Contains("thr=") &&
+              Service("NpuNet").Contains("alh_npu_session_run_nhwc") &&
+              Service("NpuNative").Contains("alh_npu_session_run_nhwc") &&
+              Service("RifeService").Contains("PrewarmForDualStage(CancellationToken ct)") &&
+              Service("RifeService").Contains("ClearBackendCache()") &&
+              Service("JobThrottle").Contains("CurrentThermalHeadroom()") &&
+              Service("NativeProbe").Contains("RefreshNpuProbe()") &&
+              ep.Contains("HybridAcceleratorPolicy.AllowPhotoDualEngine(") &&
+              ep.Contains("npu.Ready && npu.Kind != NpuRuntimeKind.None") &&
+              ep.Contains("NcnnCpu.CachedVulkanDeviceCount > 0") &&
+              ep.Contains("HybridAcceleratorPolicy.ShouldSuspendSecondary(") &&
+              ep.Contains("case \"reprobeBackend\":") &&
+              ep.Contains("ReadHardwareInfo()") &&
+              vid.Contains("HybridAcceleratorPolicy.AllowVideoDualStage(") &&
+              vid.Contains("HybridAcceleratorPolicy.ShouldSuspendSecondary(") &&
+              vid.Contains("UpscaleService.HasNpuFailure"),
+              "Optimizations 1/2/3/4 wired into NPU, UpscaleService, FlutterEndpoint, RifeService, NativeProbe, JobThrottle and VideoService");
+        Check(litertC.Contains("prepare_vendor_plugin_dir") &&
+              litertC.Contains("litert_plugins_mtk") &&
+              litertC.Contains("litert_plugins_tensor") &&
+              litertC.Contains("libLiteRtDispatch_MediaTek.so") &&
+              litertC.Contains("libLiteRtDispatch_GoogleTensor.so") &&
+              litertC.Contains("symlink(") &&
+              Service("NativeProbe").Contains("TryGetNpuSnapshot") &&
+              Service("NativeProbe").Contains("WarmupNpuProbeAsync") &&
+              Service("AppDebug").Contains("Android.Util.Log.Info(\"ALHPro\""),
+              "Dimensity LiteRT vendor plugin isolation, non-blocking startup probe and Log.Info visibility");
+        Console.WriteLine("PASS Optimizations 1/2/3/4: NHWC, dual-buffer, Dimensity Mali/all-big-core, hybrid dual-engine, BackendProbePolicy & v4 native libs");
+    }
+}
+await AdaptivePerformanceTests.Run();
 sealed class Lease(int number,Action release,Action duplicate): IDisposable
 {
     public int Number {get;} = number;
@@ -1823,5 +2465,60 @@ sealed class Lease(int number,Action release,Action duplicate): IDisposable
     public void Dispose()
     {
         if(Interlocked.Exchange(ref disposed,1)==0) release(); else duplicate();
+    }
+}
+
+// Program already ends in a type declaration. Register the appended checks
+// without moving the existing top-level test cases or their helper types.
+internal static class VideoExportEncodingTests
+{
+    [System.Runtime.CompilerServices.ModuleInitializer]
+    internal static void Run()
+    {
+        static void Require(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+        string[] mimes = { "", "video/avc", "video/hevc", "video/av01" };
+        string[] names = { "自动", "H.264", "H.265", "AV1" };
+        for (int i = 0; i < names.Length; ++i)
+            Require(VideoExportEncoding.ClampCodec(i) == i && VideoExportEncoding.CodecMime(i) == mimes[i] &&
+                VideoExportEncoding.CodecName(i) == names[i] && VideoExportEncoding.MimeDisplayName(mimes[i]) == names[i] &&
+                VideoExportEncoding.ClampBitrateMode(i) == i, "Stable video option IDs");
+        Require(VideoExportEncoding.ClampCodec(-1) == 0 && VideoExportEncoding.ClampCodec(4) == 0 &&
+            VideoExportEncoding.ClampBitrateMode(int.MaxValue) == 0 &&
+            VideoExportEncoding.ClampBitrateKbps(-1) == 0 && VideoExportEncoding.ClampBitrateKbps(0) == 0 &&
+            VideoExportEncoding.ClampBitrateKbps(1) == 500 && VideoExportEncoding.ClampBitrateKbps(int.MaxValue) == 250000 &&
+            VideoExportEncoding.ClampKeyFrameSec(0) == 2 && VideoExportEncoding.ClampKeyFrameSec(1) == 1 &&
+            VideoExportEncoding.ClampKeyFrameSec(11) == 10, "Safe encoding defaults and boundaries");
+        Require(VideoExportEncoding.BitrateModeName(1).Contains("VBR") && VideoExportEncoding.BitrateModeName(2).Contains("CBR") &&
+            VideoExportEncoding.BitrateModeName(3).Contains("CQ") && VideoExportEncoding.KeyFrameSecName(0) == "2 秒",
+            "Video option labels");
+        const long px = 1920L * 1080;
+        foreach (string mime in mimes)
+        {
+            Require(VideoExportEncoding.EffectiveBitrate(px, 60, 3, 99000000, mime, 500) == 500000 &&
+                VideoExportEncoding.EffectiveBitrate(px, 30, 0, 0, mime, 12345) == 12345000 &&
+                VideoExportEncoding.EffectiveBitrate(px, 30, 0, 0, mime, int.MaxValue) == 250000000,
+                "Manual bitrate overrides quality, source floor and codec discount");
+            Require(VideoExportEncoding.EffectiveBitrate(px, 30, 2, 26000000, mime, 0) == 26000000,
+                "Preserve source floor for automatic bitrate");
+            for (int q = 0; q < 4; q++)
+                Require(VideoExportEncoding.EffectiveBitrate(16, 1, q, 0, mime, 0) == (q + 1) * 1000000,
+                    "Automatic bitrate keeps every quality minimum");
+        }
+        int Auto(int codec, int q) => VideoExportEncoding.EffectiveBitrate(px, 30, q, 0, mimes[codec], 0);
+        Require(Auto(1, 2) == VideoExportQuality.TargetBitrate(px, 30, 2) && Auto(3, 2) < Auto(2, 2) &&
+            Auto(2, 2) < Auto(1, 2) && Auto(2, 3) >= Auto(1, 3) * .9 && Auto(3, 3) >= Auto(1, 3) * .8,
+            "Automatic bitrate adapts to the actual MIME without starving Ultra");
+        Require(Enumerable.Range(0, 4).Select(q => VideoExportEncoding.MapCqQuality(q, 10, 100))
+            .SequenceEqual(new[] { 10, 40, 70, 100 }) && VideoExportEncoding.MapCqQuality(-1, 4, 9) == 4 &&
+            VideoExportEncoding.MapCqQuality(8, 10, int.MaxValue) == int.MaxValue &&
+            VideoExportEncoding.MapCqQuality(2, 10, 10) == 10, "CQ ranges are bounded and monotonic");
+        string Order(int codec, params int[] ids) => string.Concat(ids.OrderBy(id => VideoExportEncoding.CodecRank(codec, mimes[id])));
+        Require(Order(0, 1, 2, 1, 2) == "1212" && Order(1, 1, 2, 1, 2) == "1122" &&
+            Order(2, 1, 2, 1, 2) == "2211" && Order(3, 1, 2, 3, 1, 2, 3) == "332211",
+            "Stable hardware/software order and explicit codec fallback");
+        Console.WriteLine("PASS VideoExportEncoding defaults, MIME priorities, manual/auto bitrate, CQ and GOP");
     }
 }

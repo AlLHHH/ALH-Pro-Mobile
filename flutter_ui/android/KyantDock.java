@@ -1,0 +1,410 @@
+package com.alhhh.alhpro;
+
+import android.graphics.*;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.util.Log;
+import android.view.Surface;
+import com.kyant.backdrop.RuntimeShaderCacheImpl;
+import com.kyant.backdrop.RuntimeShaderKt;
+import com.kyant.backdrop.internal.ShadersKt;
+import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.plugin.common.MethodCall;
+import io.flutter.plugin.common.MethodChannel;
+import io.flutter.view.TextureRegistry;
+import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.Map;
+
+// Android 13+. Flutter owns layout and input. Backdrop's original AGSL runs on
+// Android's GPU canvas, on a separate transparent texture below Flutter dialogs.
+@android.annotation.TargetApi(33)
+final class KyantDock implements MethodChannel.MethodCallHandler {
+    private static final String TAG = "ALHKyant";
+    private final MethodChannel channel;
+    private final TextureRegistry registry;
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final Map<Long, Session> sessions = new HashMap<>();
+
+    KyantDock(FlutterEngine engine) {
+        registry = engine.getRenderer();
+        channel = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), "alh/kyant");
+        channel.setMethodCallHandler(this);
+    }
+
+    @Override public void onMethodCall(MethodCall call, MethodChannel.Result reply) {
+        try {
+            if ("open".equals(call.method)) {
+                int w = call.argument("width"), h = call.argument("height");
+                if (w < 32 || h < 32 || w > 4096 || h > 1024) {
+                    throw new IllegalArgumentException("Invalid dock size");
+                }
+                Session session = new Session(registry, w, h);
+                long id = session.output.id();
+                sessions.put(id, session);
+                reply.success(id);
+                return;
+            }
+            long id = ((Number) call.argument("id")).longValue();
+            Session session = sessions.get(id);
+            if ("close".equals(call.method)) {
+                if (session != null) sessions.remove(id).close();
+                reply.success(null);
+            } else if ("frame".equals(call.method)) {
+                if (session == null) reply.error("closed", "Texture closed", null);
+                else session.frame(call, reply);
+            } else reply.notImplemented();
+        } catch (RuntimeException | LinkageError error) {
+            Log.w(TAG, "Unable to initialize Backdrop", error);
+            reply.error("kyant", error.toString(), null);
+        }
+    }
+
+    void dispose() {
+        channel.setMethodCallHandler(null);
+        for (Session s : sessions.values()) s.close();
+        sessions.clear();
+    }
+
+    private final class Session implements TextureRegistry.SurfaceProducer.Callback {
+        final TextureRegistry.SurfaceProducer output;
+        final HandlerThread thread = new HandlerThread("ALH-Backdrop");
+        final Handler render;
+        final int width, height;
+        private Layers layers;
+        private volatile boolean closed, available = true;
+
+        Session(TextureRegistry registry, int w, int h) {
+            width = w;
+            height = h;
+            output = registry.createSurfaceProducer();
+            try {
+                output.setSize(w, h);
+                output.setCallback(this);
+                thread.start();
+                render = new Handler(thread.getLooper());
+            } catch (RuntimeException | LinkageError error) {
+                output.release();
+                throw error;
+            }
+        }
+
+        @Override public void onSurfaceCleanup() { available = false; }
+        @Override public void onSurfaceAvailable() {
+            available = true;
+            if (closed) return;
+            // Ask Flutter for the current page and pose after a surface loss.
+            channel.invokeMethod("refresh", output.id());
+        }
+
+        void frame(MethodCall call, MethodChannel.Result reply) {
+            if (!available) {
+                reply.success(false);
+                return;
+            }
+            Surface surface = output.getSurface();
+            render.post(new Runnable() { @Override public void run() {
+                try {
+                    if (!closed && available && surface.isValid()) {
+                        if (layers == null) layers = new Layers(width, height, Layers.number(call, "scaleY"));
+                        layers.update(call);
+                        Canvas canvas = surface.lockHardwareCanvas();
+                        try {
+                            canvas.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR);
+                            layers.paint(canvas, call);
+                        } finally {
+                            surface.unlockCanvasAndPost(canvas);
+                        }
+                        complete(reply, true, null);
+                    } else complete(reply, false, null);
+                } catch (RuntimeException | LinkageError error) {
+                    Log.w(TAG, "Backdrop frame failed", error);
+                    complete(reply, false, error);
+                }
+            }});
+        }
+
+        private void complete(MethodChannel.Result reply, boolean drawn, Throwable error) {
+            ui.post(new Runnable() { @Override public void run() {
+                if (error != null && available && !closed) reply.error("draw", error.toString(), null);
+                else reply.success(drawn);
+            }});
+        }
+
+        void close() {
+            if (closed) return;
+            closed = true;
+            output.setCallback(null);
+            // Never release the producer while the render thread still owns a canvas.
+            render.post(new Runnable() { @Override public void run() {
+                if (layers != null) layers.release();
+                ui.post(new Runnable() { @Override public void run() { output.release(); }});
+                thread.quitSafely();
+            }});
+        }
+    }
+
+    private static final class Layers {
+        private final RuntimeShaderCacheImpl cache = new RuntimeShaderCacheImpl();
+        private final com.kyant.backdrop.RuntimeShader trayLens = cache.obtainRuntimeShader(
+                "Refraction", ShadersKt.RoundedRectRefractionShaderString);
+        private final com.kyant.backdrop.RuntimeShader selectionLens = cache.obtainRuntimeShader(
+                "RefractionWithDispersion", ShadersKt.getRoundedRectRefractionWithDispersionShaderString());
+        private final com.kyant.backdrop.RuntimeShader highlight = cache.obtainRuntimeShader(
+                "Default", ShadersKt.DefaultHighlightShaderString);
+        private final RenderNode backdrop = new RenderNode("Kyant backdrop");
+        private final RenderNode tray = new RenderNode("Kyant tray");
+        private final RenderNode lens = new RenderNode("Kyant selection");
+        // A single feathered distance field spans both sides of the rim. A
+        // translucent setShadowLayer color ignores the changing paint alpha.
+        // Keep the penumbra inside the texture, including at the edge slots.
+        private final RuntimeShader shade = new RuntimeShader(
+                "uniform float2 center; uniform float2 halfBox; uniform float2 unit;\n" +
+                "uniform float strength; uniform float textureWidth;\n" +
+                "half4 main(float2 pixel) {\n" +
+                "  float2 p = (pixel - center) / unit;\n" +
+                "  float r = min(halfBox.x, halfBox.y);\n" +
+                "  float2 edge = max(abs(p) - (halfBox - r), 0.0);\n" +
+                "  float d = length(edge) - r;\n" +
+                "  float top = smoothstep(-r, r, -p.y);\n" +
+                "  float outer = (0.115 - 0.065 * top) * (1.0 - smoothstep(-2.0, 10.0, d));\n" +
+                "  float inner = 0.115 * top * smoothstep(-8.0, 1.0, d);\n" +
+                "  float amount = mix(inner, outer, smoothstep(-1.0, 1.0, d));\n" +
+                "  float margin = min(pixel.x, textureWidth - pixel.x) / unit.x;\n" +
+                "  return half4(0.0, 0.0, 0.0, strength * amount * smoothstep(0.0, 5.0, margin));\n" +
+                "}");
+        private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint brush = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        private final RectF base = new RectF(), selection = new RectF(), local = new RectF();
+        private final RectF lastLens = new RectF();
+        private final PorterDuffColorFilter white = tint(Color.WHITE), black = tint(Color.BLACK);
+        private final PorterDuffColorFilter blueLight = tint(0xff0088ff), blueDark = tint(0xff0091ff);
+        private final Path shell = new Path(), bubble = new Path();
+        private final Rect bounds;
+        private final float dp;
+        private Bitmap page, symbols;
+        private boolean first = true, trayDirty = true;
+        private float trayPressure = -1, lensPressure = -1;
+
+        private static PorterDuffColorFilter tint(int color) {
+            return new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
+        }
+
+        Layers(int width, int height, float scaleY) {
+            bounds = new Rect(0, 0, width, height);
+            dp = scaleY;
+            shade.setFloatUniform("textureWidth", (float) width);
+            shadow.setShader(shade);
+            for (RenderNode node : new RenderNode[]{backdrop, tray}) {
+                node.setPosition(0, 0, width, height);
+            }
+            ColorMatrix vibrancy = new ColorMatrix();
+            vibrancy.setSaturation(1.5f);
+            RenderEffect color = RenderEffect.createColorFilterEffect(new ColorMatrixColorFilter(vibrancy));
+            backdrop.setRenderEffect(RenderEffect.createBlurEffect(8 * dp, 8 * dp, color, Shader.TileMode.CLAMP));
+        }
+
+        static Bitmap write(Bitmap previous, int width, int height, byte[] rgba) {
+            if (width <= 0 || height <= 0 || (long) width * height * 4 != rgba.length) {
+                throw new IllegalArgumentException("Invalid RGBA frame");
+            }
+            if (previous == null || previous.getWidth() != width || previous.getHeight() != height) {
+                previous = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            }
+            previous.copyPixelsFromBuffer(ByteBuffer.wrap(rgba));
+            return previous;
+        }
+
+        void update(MethodCall call) {
+            byte[] pixels = call.argument("page");
+            if (pixels != null) {
+                trayDirty = true;
+                page = write(page, call.argument("pageWidth"), call.argument("pageHeight"), pixels);
+                Canvas source = backdrop.beginRecording();
+                try { source.drawBitmap(page, null, bounds, brush); }
+                finally { backdrop.endRecording(); }
+            }
+            byte[] mask = call.argument("symbols");
+            if (mask != null) symbols = write(symbols, bounds.width(), bounds.height(), mask);
+            if (symbols == null || page == null) throw new IllegalStateException("Missing dock layers");
+        }
+
+        // Backdrop Lens.kt uses a negative refraction amount. RenderNodes here span
+        // the entire texture, so the offset is the origin of the individual lens.
+        private RenderEffect effect(com.kyant.backdrop.RuntimeShader shader, RectF box,
+                                    float height, float amount, boolean dispersion) {
+            float r = Math.min(box.width(), box.height()) * .5f;
+            shader.setFloatUniform("size", box.width(), box.height());
+            shader.setFloatUniform("offset", -box.left, -box.top);
+            shader.setFloatUniform("cornerRadii", r, r, r, r);
+            shader.setFloatUniform("refractionHeight", height * dp);
+            shader.setFloatUniform("refractionAmount", -amount * dp);
+            shader.setFloatUniform("depthEffect", 0f);
+            if (dispersion) shader.setFloatUniform("chromaticAberration", 1f);
+            return RenderEffect.createRuntimeShaderEffect(RuntimeShaderKt.asAndroidRuntimeShader(shader), "content");
+        }
+
+        private void rim(Canvas canvas, RectF box, float opacity) {
+            if (opacity <= 0) return;
+            float r = Math.min(box.width(), box.height()) * .5f;
+            highlight.setFloatUniform("size", box.width(), box.height());
+            highlight.setFloatUniform("cornerRadii", r, r, r, r);
+            highlight.setFloatUniform("angle", (float) (Math.PI / 4));
+            highlight.setFloatUniform("falloff", 1f);
+            RuntimeShader shader = RuntimeShaderKt.asAndroidRuntimeShader(highlight);
+            shader.setColorUniform("color", Color.WHITE);
+            brush.setShader(shader);
+            brush.setBlendMode(BlendMode.PLUS);
+            brush.setAlpha(Math.round(128 * opacity));
+            brush.setStyle(Paint.Style.STROKE);
+            brush.setStrokeWidth(Math.max(1, .5f * dp));
+            canvas.save();
+            canvas.translate(box.left, box.top);
+            canvas.drawRoundRect(0, 0, box.width(), box.height(), r, r, brush);
+            canvas.restore();
+            brush.setShader(null);
+            brush.setBlendMode(BlendMode.SRC_OVER);
+            brush.setStyle(Paint.Style.FILL);
+            brush.setColor(Color.WHITE);
+        }
+
+        private void row(Canvas canvas, PorterDuffColorFilter filter, float scale, float dpX) {
+            ink.setColorFilter(filter);
+            if (scale == 1f) {
+                canvas.drawBitmap(symbols, null, bounds, ink);
+                return;
+            }
+            float slot = (bounds.width() - 36 * dpX) / 4;
+            for (int i = 0; i < 4; i++) {
+                float x = 18 * dpX + (i + .5f) * slot;
+                canvas.save();
+                canvas.scale(scale, scale, x, bounds.exactCenterY());
+                canvas.clipRect(x - slot * .5f, 0, x + slot * .5f, bounds.height());
+                canvas.drawBitmap(symbols, null, bounds, ink);
+                canvas.restore();
+            }
+        }
+
+        void paint(Canvas canvas, MethodCall call) {
+            if (!canvas.isHardwareAccelerated()) throw new IllegalStateException("No GPU surface");
+            final boolean dark = Boolean.TRUE.equals(call.argument("dark"));
+            final float progress = number(call, "pressure");
+            // Width and height round independently at fractional screen densities.
+            final float dpX = number(call, "scaleX");
+            final float x = (14 + number(call, "x")) * dpX;
+            final float y = bounds.exactCenterY();
+            final float w = number(call, "w") * dpX, h = number(call, "h") * dp;
+            final float scale = number(call, "trayScale");
+            base.set(14 * dpX, 14 * dp, bounds.width() - 14 * dpX, bounds.height() - 14 * dp);
+            base.inset(-base.width() * .5f * (scale - 1), -base.height() * .5f * (scale - 1));
+            selection.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2);
+            round(shell, base);
+            round(bubble, selection);
+            int surface = dark ? 0x66121212 : 0x66fafafa;
+            // Rerecord a new page independently of the tray's optical geometry.
+            // The runtime effect only depends on pressure and texture dimensions.
+            if (trayDirty || !tray.hasDisplayList()) {
+                Canvas body = tray.beginRecording();
+                try { body.drawRenderNode(backdrop); }
+                finally { tray.endRecording(); }
+                trayDirty = false;
+            }
+            if (trayPressure != progress) {
+                tray.setRenderEffect(effect(trayLens, base, 24, 24, false));
+                trayPressure = progress;
+            }
+            canvas.save();
+            canvas.clipPath(shell);
+            canvas.drawRenderNode(tray);
+            canvas.drawColor(surface);
+            canvas.clipOutPath(bubble);
+            row(canvas, dark ? white : black, 1, dpX);
+            canvas.restore();
+            canvas.save();
+            canvas.clipOutPath(bubble);
+            rim(canvas, base, 1);
+            canvas.restore();
+
+            PorterDuffColorFilter accent = dark ? blueDark : blueLight;
+            canvas.save();
+            canvas.clipPath(bubble);
+            // Fade the refracted texture onto the actual resting glyphs while
+            // there is still subpixel motion. No last-frame layer substitution.
+            float blend = Math.min(1f, progress / .25f);
+            blend = blend * blend * (3f - 2f * blend);
+            if (blend < 1f) row(canvas, accent, 1, dpX);
+            if (blend > .001f) {
+                // The seven-sample dispersion pass runs only inside the moving
+                // selection. Retain a 1px margin for subpixel placement.
+                int left = (int) Math.floor(selection.left) - 1;
+                int top = (int) Math.floor(selection.top) - 1;
+                int right = (int) Math.ceil(selection.right) + 1;
+                int bottom = (int) Math.ceil(selection.bottom) + 1;
+                local.set(selection);
+                local.offset(-left, -top);
+                lens.setPosition(left, top, right, bottom);
+                Canvas contents = lens.beginRecording();
+                try {
+                    contents.translate(-left, -top);
+                    contents.drawRenderNode(tray);
+                    contents.drawColor(surface);
+                    row(contents, accent, number(call, "symbolScale"), dpX);
+                } finally { lens.endRecording(); }
+                if (lensPressure != progress || !lastLens.equals(local)) {
+                    lens.setRenderEffect(effect(selectionLens, local, 10 * progress, 14 * progress, true));
+                    lastLens.set(local);
+                }
+                lensPressure = progress;
+                lens.setAlpha(blend);
+                canvas.drawRenderNode(lens);
+            }
+            int tint = dark ? Color.WHITE : Color.BLACK;
+            canvas.drawColor(Color.argb(Math.round(25.5f * (1 - progress)),
+                    Color.red(tint), Color.green(tint), Color.blue(tint)));
+            canvas.drawColor(Color.argb(Math.round(7.65f * progress), 0, 0, 0));
+            if (progress > .001f) {
+                // Edge depth and the interactive light move with the optical centre.
+                float r = Math.min(w, h) * .5f;
+                brush.setShader(new RadialGradient(x, y, Math.max(w, h) * .63f,
+                        Color.argb((int)(28 * progress), 255, 255, 255), 0x00ffffff, Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(selection, r, r, brush);
+                brush.setShader(null);
+            }
+            canvas.restore();
+            if (progress > 0f) {
+                shade.setFloatUniform("center", x, y);
+                shade.setFloatUniform("unit", dpX, dp);
+                shade.setFloatUniform("halfBox", w / (2 * dpX), h / (2 * dp));
+                shade.setFloatUniform("strength", progress * progress * (3f - 2f * progress));
+                canvas.drawRect(selection.left - 10 * dpX, selection.top - 10 * dp,
+                        selection.right + 10 * dpX, selection.bottom + 10 * dp, shadow);
+            }
+            rim(canvas, selection, progress);
+            if (first) {
+                Log.i(TAG, "Backdrop 2.0.2 active: " + trayLens.getClass().getName()
+                        + ", AGSL Refraction + Dispersion + DefaultHighlight, " + bounds);
+                first = false;
+            }
+        }
+
+        static float number(MethodCall call, String key) {
+            return ((Number) call.argument(key)).floatValue();
+        }
+
+        static void round(Path path, RectF rect) {
+            float radius = Math.min(rect.width(), rect.height()) / 2;
+            path.rewind();
+            path.addRoundRect(rect, radius, radius, Path.Direction.CW);
+        }
+
+        void release() {
+            backdrop.discardDisplayList();
+            tray.discardDisplayList();
+            lens.discardDisplayList();
+            cache.clear();
+            page = symbols = null;
+        }
+    }
+}

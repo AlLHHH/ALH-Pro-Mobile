@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart'
     show SpringDescription, SpringSimulation, Tolerance;
 import 'engine.dart';
+import 'dock_metrics.dart';
 import 'segment_bar.dart';
 import 'panel_sheet.dart';
 
@@ -86,7 +87,12 @@ class _PageListState extends State<PageList>
           key: PageStorageKey('page-${widget.page}'),
           primary: false,
           controller: scroll,
-          padding: EdgeInsets.fromLTRB(16, widget.belowNotice ? 0 : 7, 16, 102),
+          padding: EdgeInsets.fromLTRB(
+            16,
+            widget.belowNotice ? 0 : 7,
+            16,
+            DockMetrics.height + DockMetrics.bottom + 26,
+          ),
           children: widget.children,
         ),
       ),
@@ -144,7 +150,9 @@ class _HeaderFade extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (!scroll.hasClients || !scroll.position.hasContentDimensions) return;
+    if (scroll.positions.length != 1 || !scroll.position.hasContentDimensions) {
+      return;
+    }
     // Once scrolling settles, clear the label area. The extra pixel above
     // the viewport covers fractional safe-area offsets on high-density panels.
     final height =
@@ -522,11 +530,13 @@ class Choice extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final s = Theme.of(context).colorScheme;
+    if (items.isEmpty) return Line(label, onHelp: onHelp);
+    final hasSelection = index >= 0 && index < items.length;
     if (sheet)
       return Line(
         label,
-        value: items[index],
-        badge: badges?[index],
+        value: hasSelection ? items[index] : null,
+        badge: hasSelection ? (badges?[index]) : null,
         onHelp: onHelp,
         tap: () async {
           final picked = await showPanelSheet<int>(
@@ -580,14 +590,26 @@ class Choice extends StatelessWidget {
                       trailing: i == index
                           ? const Icon(Icons.check_rounded)
                           : null,
-                      onTap: () => Navigator.pop(c, i),
+                      enabled: !disabled.contains(i),
+                      onTap: disabled.contains(i)
+                          ? null
+                          : () => Navigator.pop(c, i),
                     ),
                 ],
               ),
             ),
           );
-          if (picked != null && picked != index && context.mounted)
-            onChanged(picked);
+          if (!context.mounted || picked == null) return;
+          // 弹窗打开期间选项可能被刷新，不能把旧下标提交到新的选项表。
+          final current = context.widget as Choice;
+          if (picked >= 0 &&
+              picked < items.length &&
+              picked < current.items.length &&
+              current.items[picked] == items[picked] &&
+              !current.disabled.contains(picked) &&
+              picked != current.index) {
+            current.onChanged(picked);
+          }
         },
       );
     return Padding(
@@ -944,17 +966,25 @@ class _AdjustmentState extends State<Adjustment>
     if (!dragging) value = widget.v;
   }
 
+  double get _step =>
+      widget.steps > 0 ? (widget.max - widget.min) / widget.steps : 0;
+
+  double get _minimum => widget.min.isFinite ? widget.min : 0;
+
   double snap(double raw) {
-    final step = (widget.max - widget.min) / widget.steps;
-    return (widget.min + ((raw - widget.min) / step).round() * step).clamp(
+    final step = _step;
+    if (!raw.isFinite || !step.isFinite || step <= 0) return _minimum;
+    final bounded = raw.clamp(widget.min, widget.max);
+    return (widget.min + ((bounded - widget.min) / step).round() * step).clamp(
       widget.min,
       widget.max,
     );
   }
 
   String format(double v) =>
-      snap(v).toStringAsFixed(widget.places) + widget.suffix;
+      snap(v).toStringAsFixed(widget.places.clamp(0, 20)) + widget.suffix;
   void update(double v) {
+    if (!mounted || !v.isFinite || v == value) return;
     final before = snap(value), next = snap(v);
     setState(() => value = v);
     if (before != next) widget.onChanged(next);
@@ -962,6 +992,9 @@ class _AdjustmentState extends State<Adjustment>
 
   @override
   Widget build(BuildContext context) {
+    final valid = _step.isFinite && _step > 0;
+    final min = _minimum;
+    final max = valid ? widget.max : min;
     final control = SizedBox(
       height: 48,
       child: AnimatedBuilder(
@@ -975,11 +1008,11 @@ class _AdjustmentState extends State<Adjustment>
           child: child!,
         ),
         child: Slider(
-          min: widget.min,
-          max: widget.max,
-          value: value.clamp(widget.min, widget.max),
+          min: min,
+          max: max,
+          value: value.isFinite ? value.clamp(min, max) : min,
           onChangeStart: (_) => press(true),
-          onChanged: update,
+          onChanged: valid ? update : null,
           onChangeEnd: (v) {
             press(false);
             update(snap(v));

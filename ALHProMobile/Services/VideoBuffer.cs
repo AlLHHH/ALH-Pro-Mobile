@@ -8,7 +8,7 @@ internal sealed class VideoPool : IDisposable
 {
     private readonly Stack<SKBitmap> rgb = new();
     private readonly Stack<byte[]> yuv = new();
-    private volatile bool compact;
+    private volatile bool compact, disposed;
     internal void SetCompact(bool enabled)
     {
         if (enabled == compact) return;
@@ -21,6 +21,7 @@ internal sealed class VideoPool : IDisposable
     {
         lock (rgb)
         {
+            ObjectDisposedException.ThrowIf(disposed, this);
             while (rgb.TryPop(out var frame))
             {
                 if (frame.Width == w && frame.Height == h) return frame;
@@ -32,26 +33,30 @@ internal sealed class VideoPool : IDisposable
     internal byte[] RentPlanar(int size)
     {
         lock (yuv)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
             while (yuv.TryPop(out var bytes))
                 if (bytes.Length == size) return bytes;
+        }
         return new byte[size];
     }
     internal void Return(SKBitmap bitmap)
     {
         lock (rgb)
         {
-            if (rgb.Count < (compact ? 1 : 3) && bitmap.ColorType == SKColorType.Bgra8888) rgb.Push(bitmap);
+            if (!disposed && rgb.Count < (compact ? 1 : 3) && bitmap.ColorType == SKColorType.Bgra8888) rgb.Push(bitmap);
             else bitmap.Dispose();
         }
     }
     internal void Return(byte[] planes)
     {
-        lock (yuv) if (yuv.Count < (compact ? 1 : 4)) yuv.Push(planes);
+        lock (yuv) if (!disposed && yuv.Count < (compact ? 1 : 4)) yuv.Push(planes);
     }
     public void Dispose()
     {
-        while (rgb.TryPop(out var frame)) frame.Dispose();
-        yuv.Clear();
+        disposed = true;
+        lock (rgb) while (rgb.TryPop(out var frame)) frame.Dispose();
+        lock (yuv) yuv.Clear();
     }
 }
 
@@ -65,11 +70,35 @@ internal sealed class VideoBuffer : IDisposable
     private readonly VideoPool? pool;
     internal readonly SKBitmap? Bitmap;
     internal readonly byte[]? Planes;
+    // Only the render thread requests RGB. The encoder always borrows the
+    // original planes. Convert a shared middle frame at most once for A-B-C.
+    private SKBitmap? rifeRgb;
+    internal SKBitmap RifeBitmap()
+    {
+        if (Bitmap != null) return Bitmap;
+        if (rifeRgb != null) return rifeRgb;
+        var rgb = pool!.RentBitmap(W, H);
+        try
+        {
+            MediaFrameIO.PlanarToBgra(Planes!, 0, rgb, W, H, Matrix);
+            return rifeRgb = rgb;
+        }
+        catch { rgb.Dispose(); throw; }
+    }
+    internal void ReleaseRifeBitmap()
+    {
+        if (rifeRgb == null) return;
+        pool!.Return(rifeRgb);
+        rifeRgb = null;
+    }
     internal readonly int W, H, Index;
     internal readonly long Pts, TrackDurationUs;
     internal readonly MediaFrameIO.ColorMat Matrix;
     internal readonly (int Std, int Trc, int Rng) Tags;
     internal bool Keep = true;
+    // Only the render stage reads scene features. Tie them to this picture,
+    // never to the bitmap/plane storage which the decoder will recycle.
+    internal SceneSample? Scene;
 
     internal VideoBuffer(MediaFrameIO.BatchFrame frame, MediaFrameIO.FrameExtractor decoder, VideoPool pool)
     {
@@ -100,12 +129,19 @@ internal sealed class VideoBuffer : IDisposable
     }
     internal VideoBuffer Retain()
     {
-        Interlocked.Increment(ref references);
-        return this;
+        // Never resurrect a frame after the last owner returned its storage.
+        while (true)
+        {
+            int count = Volatile.Read(ref references);
+            ObjectDisposedException.ThrowIf(count <= 0, this);
+            if (Interlocked.CompareExchange(ref references, checked(count + 1), count) == count)
+                return this;
+        }
     }
     public void Dispose()
     {
         if (Interlocked.Decrement(ref references) != 0) return;
+        ReleaseRifeBitmap();
         if (Bitmap != null)
         {
             if (pool != null) pool.Return(Bitmap);
@@ -123,14 +159,16 @@ internal sealed class VideoBuffer : IDisposable
         var a = (byte*)Bitmap.GetPixels();
         var b = (byte*)previous.Bitmap.GetPixels();
         int strideA = Bitmap.RowBytes, strideB = previous.Bitmap.RowBytes;
+        if (a == null || b == null || strideA < row || strideB < row ||
+            Bitmap.ColorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888)) return false;
         if (strideA == row && strideB == row)
         {
             int bytes = checked(row * H);
             return new ReadOnlySpan<byte>(a, bytes).SequenceEqual(new ReadOnlySpan<byte>(b, bytes));
         }
         for (int i = 0; i < H; i++)
-            if (!new ReadOnlySpan<byte>(a + i * strideA, row)
-                .SequenceEqual(new ReadOnlySpan<byte>(b + i * strideB, row))) return false;
+            if (!new ReadOnlySpan<byte>(a + (long)i * strideA, row)
+                .SequenceEqual(new ReadOnlySpan<byte>(b + (long)i * strideB, row))) return false;
         return true;
     }
 
@@ -148,7 +186,11 @@ internal sealed class VideoBuffer : IDisposable
         r = g = b = 0;
         byte* ptr = Bitmap == null ? null : (byte*)Bitmap.GetPixels();
         int stride = Bitmap?.RowBytes ?? 0;
-        int area = W * H;
+        int area = checked(W * H);
+        if (Bitmap != null && (ptr == null || stride < (long)W*4 ||
+            Bitmap.ColorType is not (SKColorType.Bgra8888 or SKColorType.Rgba8888)))
+            throw new InvalidOperationException("无效的解码位图");
+        int redOffset = Bitmap?.ColorType == SKColorType.Rgba8888 ? 0 : 2;
         for (int j = 0; j < h; j++)
         {
             int y0 = scene ? (2*j+1) * H / 64 : j * step;
@@ -166,8 +208,8 @@ internal sealed class VideoBuffer : IDisposable
                     int red, green, blue;
                     if (ptr != null)
                     {
-                        var p = ptr + y * stride + x * 4;
-                        red = p[2]; green = p[1]; blue = p[0];
+                        var p = ptr + (long)y * stride + x * 4;
+                        red = p[redOffset]; green = p[1]; blue = p[2-redOffset];
                     }
                     else
                     {
@@ -189,7 +231,8 @@ internal sealed class VideoBuffer : IDisposable
     }
 }
 
-internal sealed record VideoPacket(VideoBuffer Frame, double Duration, bool Last, bool RepeatOutput = false) : IDisposable
+internal sealed record VideoPacket(VideoBuffer Frame, double Duration, bool Last, bool RepeatOutput = false,
+    bool CacheOutput = false) : IDisposable
 {
     public void Dispose() => Frame.Dispose();
 }

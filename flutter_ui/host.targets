@@ -8,6 +8,8 @@
     <!-- Ship only Flutter screens. Keep the shared Android and inference services. -->
     <Compile Remove="MainActivity.cs;App.cs;AppShell.cs;MauiProgram.cs;Controls\**\*.cs;Views\**\*.cs;Resources\Styles\**\*.cs;__XamlGeneratedCode__\**\*.cs;Platforms\Android\AlhShellRenderer.cs;Platforms\Android\LiquidGlassTabBarView.cs" />
     <AndroidJavaLibrary Include="$(FlutterHost)\relinker.jar" />
+    <AndroidJavaLibrary Include="$(FlutterHost)\kyant-runtime.jar" />
+    <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\KyantDock.java" />
     <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\FlutterHome.java" />
     <AndroidJavaSource Include="$(MSBuildThisFileDirectory)android\ThumbnailLoader.java" />
     <AndroidJavaLibrary Include="$(FlutterHost)\embedding.jar" />

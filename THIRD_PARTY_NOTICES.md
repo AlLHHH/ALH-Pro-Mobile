@@ -264,3 +264,33 @@ SOFTWARE.
 
 [ArtCNN](https://github.com/Artoriuz/ArtCNN), Copyright (c) 2024 João Chrisóstomo.
 Distributed under the [MIT license](LICENSES/ArtCNN.txt). The C4F32_DS luma network is converted to ncnn with full-range BT.709 RGB conversion, bicubic chroma scaling and a second neutral C4F32 luma pass for 4×. See `tools/convert_artcnn.py` for the source digest and conversion.
+
+## 12. ONNX Runtime（`onnxruntime-android` 1.32.0）与 QNN EP 插件（`com.qualcomm.qti:onnxruntime-android-qnn` 2.9.0）
+
+- **项目地址**：
+  - https://github.com/microsoft/onnxruntime
+  - https://github.com/onnxruntime/onnxruntime-qnn
+- **随包文件**：`lib/arm64-v8a/libonnxruntime.so` 与 `lib/arm64-v8a/libonnxruntime_providers_qnn.so`（打包时由 Maven Central 校验提取，C API 头文件置于 `ALHProMobile/Native/npu/include/`），用于高通 QNN Plugin EP（V2 API）及 Android NNAPI 硬件加速器路径
+- **开源许可**：MIT License
+- [ONNX Runtime 许可](LICENSES/ONNXRuntime.txt) 和 [第三方声明](LICENSES/ONNXRuntime-ThirdParty.txt) 来自上游 v1.32.0。[QNN EP 许可](LICENSES/ONNXRuntime-QNN.txt) 和 [第三方声明](LICENSES/ONNXRuntime-QNN-ThirdParty.txt) 来自上游 v2.9.0。
+
+## 13. Qualcomm QNN Runtime（`qnn-runtime` 2.53.0，仅 arm64-v8a）
+
+- **来源**：Maven Central `com.qualcomm.qti:qnn-runtime:2.53.0`
+- 随包提供 Hexagon HTP 运行时及 V68、V69、V73、V75、V79、V81、V85 的 Stub 与 Skel 库。能否启用由设备和模型探测结果决定。
+- Qualcomm Technologies, Inc. 的 AI Stack License 和第三方声明随 AAR 提供，APK 内原文位于 `assets/flutter_assets/assets/legal/QNN-LICENSE.pdf` 与 `QNN-NOTICE.txt`。
+
+## 14. Google LiteRT（2.5.0）与 MediaTek / Google Tensor NPU Runtime（仅 arm64-v8a）
+
+- **项目地址**：https://github.com/google-ai-edge/LiteRT
+- **来源**：Google Maven（`com.google.ai.edge.litert:litert:2.5.0`、`litert-npu-runtime-mediatek:2.5.0`、`litert-npu-runtime-google-tensor:2.5.0`）
+- **随包文件**：`lib/arm64-v8a/libLiteRt.so`、`libLiteRtCompilerPlugin_MediaTek.so`、`libLiteRtDispatch_MediaTek.so`、`libLiteRtCompilerPlugin_google_tensor.so`、`libLiteRtDispatch_GoogleTensor.so`（自包含最小 C ABI 声明头置于 `ALHProMobile/Native/npu/litert_include/litert_c_abi.h`）
+- **开源许可**：Apache License 2.0
+- **版权归属**：Copyright (c) Google LLC
+- APK 内 `assets/flutter_assets/assets/legal/` 目录下以 LiteRT、MediaTek、GoogleTensor 开头的 LICENSE 和 NOTICE 文件来自各自的 AAR。
+
+## 15. Kyant Backdrop 2.0.2（AndroidLiquidGlass）
+
+- [项目主页](https://github.com/Kyant0/AndroidLiquidGlass) · Copyright 2025 Kyant
+- [Apache License 2.0](LICENSES/Kyant-Backdrop.txt)
+- Android 13 及以上的 Flutter 底栏使用 Maven Central 发布的 `io.github.kyant0:backdrop-android:2.0.2`。打包保留原始 Android 着色器运行时、缓存及着色器程序，移除未使用的 Compose 界面类。应用自行实现 Flutter 纹理桥接、手势、布局和图层合成。

@@ -28,6 +28,7 @@ internal static class RifeBackendCache
 		public string Key { get; set; } = "";
 
 		public bool UseGpu { get; set; }
+		public bool GpuTested { get; set; }
 
 		public bool GpuFp16 { get; set; } = true;
 
@@ -36,6 +37,15 @@ internal static class RifeBackendCache
 		public double CpuMs { get; set; }
 
 		public double GpuMs { get; set; }
+
+		// Failed probes store zero as a sentinel, not a measurement.
+		public string ProbeSummary()
+		{
+			bool cpu = double.IsFinite(CpuMs) && CpuMs > 0;
+			bool gpu = double.IsFinite(GpuMs) && GpuMs > 0;
+			if (!gpu) return cpu ? $"GPU 未测速，实测 CPU {CpuMs:0.##}ms" : "无探针耗时";
+			return cpu ? $"实测 GPU {GpuMs:0.##}ms vs CPU {CpuMs:0.##}ms" : $"实测 GPU {GpuMs:0.##}ms，CPU 未测速";
+		}
 
 		public string SavedAt { get; set; } = "";
 	}
@@ -108,7 +118,7 @@ internal static class RifeBackendCache
 			Convert.ToBase64String(Encoding.UTF8.GetBytes(note ?? "")),
 			savedAt ?? "",
 			"end"
-		});
+		}) + (cpuMs > 0 && gpuMs > 0 ? "\ttested" : "");
 	}
 
 	internal static bool TryDecodeLine(string line, out Entry entry)
@@ -146,10 +156,13 @@ internal static class RifeBackendCache
 		{
 			return false;
 		}
+		if (!double.IsFinite(cpuMs) || !double.IsFinite(gpuMs) || cpuMs < 0 || gpuMs < 0 || (useGpu && gpuMs == 0))
+			return false;
 		entry = new Entry
 		{
 			Key = key,
 			UseGpu = useGpu,
+			GpuTested = useGpu || (parts.Length > 8 && parts[8] == "tested"),
 			GpuFp16 = fp16,
 			Note = note,
 			CpuMs = cpuMs,

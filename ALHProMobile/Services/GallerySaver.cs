@@ -38,18 +38,25 @@ public static class GallerySaver
 		int outside = 0;
 		string dir = "";
 		string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-		for (int j = 0; j < results.Count; j++)
+		try
 		{
-			ct.ThrowIfCancellationRequested();
-			string status = $"正在保存 {j + 1}/{results.Count} 到相册";
-			JobMetrics.Stage(status);
-			JobHost.Report(99, status);
-			string name = $"ALHPro_{ts}_{j+1:00}" + Path.GetExtension(results[j]);
-			var result = await SaveAndroidAsync(results[j], name, video, ct).ConfigureAwait(false);
-			saved.Add(new SavedMedia(result.Path, MimeOf(name), result.InGallery));
-			if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
+			for (int j = 0; j < results.Count; j++)
+			{
+				ct.ThrowIfCancellationRequested();
+				string status = $"正在保存 {j + 1}/{results.Count} 到相册";
+				JobMetrics.Stage(status);
+				JobHost.Report(99, status);
+				string name = $"ALHPro_{ts}_{j+1:00}" + Path.GetExtension(results[j]);
+				var result = await SaveAndroidAsync(results[j], name, video, ct).ConfigureAwait(false);
+				saved.Add(new SavedMedia(result.Path, MimeOf(name), result.InGallery));
+				if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
+			}
 		}
-		Interlocked.Exchange(ref _lastSaved, saved);
+		finally
+		{
+			// A later cancellation cannot roll back previously published items.
+			Interlocked.Exchange(ref _lastSaved, saved);
+		}
 		return outside == 0 ? "已保存到手机相册" : $"其中 {outside} 个已保存至应用目录\n{dir}";
 	}
 
@@ -58,7 +65,11 @@ public static class GallerySaver
 		ct.ThrowIfCancellationRequested();
 		using var input = System.IO.File.OpenRead(src);
 		var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write);
-		try { using (output) await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false); }
+		try
+		{
+			using (output) await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false);
+			ct.ThrowIfCancellationRequested();
+		}
 		catch { try { System.IO.File.Delete(path); } catch { } throw; }
 	}
 
@@ -76,46 +87,50 @@ public static class GallerySaver
 				contentValues.Put("mime_type", MimeOf(displayName));
 				contentValues.Put("relative_path", video ? "Movies/ALH Pro" : "Pictures/ALH Pro");
 				contentValues.Put("is_pending", 1);
-				Android.Net.Uri uri2 = context.ContentResolver.Insert(uri, contentValues);
-				if (uri2 == null)
-				{
-					throw new InvalidOperationException("MediaStore 插入失败");
-				}
+				var resolver = context.ContentResolver ?? throw new InvalidOperationException("相册服务不可用");
+				using var uri2 = resolver.Insert(uri, contentValues) ?? throw new InvalidOperationException("MediaStore 插入失败");
+				bool published = false;
 				try
 				{
-					using FileStream input = System.IO.File.OpenRead(srcPath);
-					using Stream output = context.ContentResolver.OpenOutputStream(uri2) ?? throw new InvalidOperationException("无法打开输出流");
-					await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false);
-				}
-				catch
-				{
-					try
-					{
-						context.ContentResolver.Delete(uri2, null, null);
-					}
-					catch
-					{
-					}
-					throw;
-				}
-				try
-				{
+					string result = uri2.ToString();
 					ct.ThrowIfCancellationRequested();
-					using ContentValues contentValues2 = new ContentValues();
-					contentValues2.Put("is_pending", 0);
-					if (context.ContentResolver.Update(uri2, contentValues2, null, null) != 1)
+					using (var input = System.IO.File.OpenRead(srcPath))
+					using (var output = resolver.OpenOutputStream(uri2) ?? throw new InvalidOperationException("无法打开输出流"))
+					{
+						if (input.Length == 0) throw new System.IO.IOException("输出文件为空");
+						await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false);
+					}
+					// Close the stream before publishing. Never roll back a committed row.
+					ct.ThrowIfCancellationRequested();
+					using var release = new ContentValues();
+					release.Put("is_pending", 0);
+					if (resolver.Update(uri2, release, null, null) != 1)
 						throw new System.IO.IOException("相册未确认发布");
+					published = true;
+					return new SaveResult(result, InGallery: true);
 				}
-				catch
+				finally
 				{
-					try { context.ContentResolver.Delete(uri2, null, null); } catch { }
-					throw;
+					if (!published)
+					{
+						for (int attempt = 0; attempt < 2; attempt++)
+						{
+							try
+							{
+								if (resolver.Delete(uri2, "is_pending=1", null) > 0) break;
+								if (attempt != 0) AppDebug.LogD("相册未确认回滚待发布记录");
+							}
+							catch (Exception error)
+							{
+								if (attempt != 0) AppDebug.LogD("相册回滚失败 " + error.GetType().Name);
+							}
+						}
+					}
 				}
-				return new SaveResult(uri2.ToString(), InGallery: true);
 			}
 			catch (Exception ex2) when (ex2 is not System.OperationCanceledException && !ct.IsCancellationRequested)
 			{
-				AppDebug.Log("⚠ MediaStore 保存失败,退回应用私有目录: " + ex2.GetType().Name + ": " + ex2.Message.Split('\n')[0]);
+				AppDebug.Log("⚠ MediaStore 保存失败,退回应用私有目录: " + ex2.GetType().Name);
 			}
 		}
 		else
@@ -129,14 +144,22 @@ public static class GallerySaver
 				try
 				{
 					await CopyFileAsync(srcPath, file.AbsolutePath, ct).ConfigureAwait(false);
-					Intent intent = new Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");
-					intent.SetData(Android.Net.Uri.FromFile(file));
-					context.SendBroadcast(intent);
+					try
+					{
+						using var intent = new Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");
+						intent.SetData(Android.Net.Uri.FromFile(file));
+						context.SendBroadcast(intent);
+					}
+					catch (Exception scan)
+					{
+						AppDebug.LogD("相册索引通知失败 " + scan.GetType().Name);
+						return new SaveResult(file.AbsolutePath, InGallery: false);
+					}
 					return new SaveResult(file.AbsolutePath, InGallery: true);
 				}
 				catch (Exception ex3) when (ex3 is not System.OperationCanceledException && !ct.IsCancellationRequested)
 				{
-					AppDebug.Log("⚠ 写公共相册目录失败,退回应用私有目录: " + ex3.GetType().Name + ": " + ex3.Message.Split('\n')[0]);
+					AppDebug.Log("⚠ 写公共相册目录失败,退回应用私有目录: " + ex3.GetType().Name);
 				}
 			}
 			else if (!flag)
