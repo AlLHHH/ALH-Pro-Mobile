@@ -125,6 +125,43 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
 
+  testWidgets('设置页未检测时只读取一次缓存，不轮询、不误报不可用，重进显示实际结果', (t) async {
+    final api = RegressionDevice()
+      ..hardware = {
+        'cpuCores': 8,
+        'gpuTested': false,
+        'npuTested': false,
+        'gpuReady': null,
+        'npuReady': null,
+      };
+    api.prefs['backend'] = 3;
+    await open(t, api);
+    await t.tap(dockTab(settingsPage));
+    await tick(t);
+    await t.pump(const Duration(seconds: 20));
+    expect(api.hardwareReads, 1);
+    expect(find.text('GPU: 未检测'), findsOneWidget);
+    expect(find.text('NPU: 未检测'), findsOneWidget);
+    expect(find.text('CPU: 8 核'), findsOneWidget);
+    expect(find.textContaining('未检测到可用硬件 NPU'), findsNothing);
+    await t.tap(dockTab(0));
+    await t.pumpAndSettle();
+    api.hardware = {
+      'cpuCores': 8,
+      'gpuTested': true,
+      'npuTested': true,
+      'gpuReady': true,
+      'npuReady': false,
+    };
+    await t.tap(dockTab(settingsPage));
+    await tick(t);
+    expect(api.hardwareReads, 2);
+    expect(find.text('GPU: 可用'), findsOneWidget);
+    expect(find.text('NPU: 不可用'), findsOneWidget);
+    expect(find.textContaining('未检测到可用硬件 NPU'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('连续相同的硬件探测结果不重复重建底栏，完成后仍更新', (t) async {
     final api = RegressionDevice()
       ..hardware = {'npuPending': true, 'npuReady': false};

@@ -92,7 +92,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 {
                 ApplyPending();
                 // A vendor driver aborts the whole process even on a worker thread.
-                // Leave device discovery to Settings or an actual processing request.
+                // Only processing requests may start driver discovery.
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     announcement = Preferences.Default.Get(AnnouncementKey, ""),
@@ -102,7 +102,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     qqGroup = Agreement.OfficialGroup,
                     terms = Agreement.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
                     alh = NativeProbe.AlhInstalled, pro = DeviceCapabilities.CanRunAlhPro,
-                    hardware = new { cpuCores = DeviceCapabilities.Tier.CpuCores, gpuPending = true, npuPending = true },
+                    hardware = new { cpuCores = DeviceCapabilities.Tier.CpuCores, gpuTested = false, npuTested = false },
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status(includeHistory: true)
                 };
                 }
@@ -217,8 +217,12 @@ public sealed class FlutterEndpoint : ContentProvider
                 case "reprobeBackend":
                 {
                     int cleared = UpscaleService.ClearBackendCaches() + RifeService.ClearBackendCache();
-                    WarmupVulkan();
-                    NativeProbe.RefreshNpuProbe();
+                    NativeProbe.ResetNpuProbe();
+                    if (vulkanWarmup is not { IsCompleted: false })
+                    {
+                        vulkanWarmup = null;
+                        NcnnCpu.ResetVulkanDeviceCount();
+                    }
                     return new {
                         cleared,
                         hardware = ReadHardwareInfo()
@@ -292,30 +296,29 @@ public sealed class FlutterEndpoint : ContentProvider
             vulkanWarmup = Task.Run(NcnnCpu.VulkanDeviceCount);
     }
 
-    // 只在设置页请求时启动首次探测。之后轮询读缓存，失败后等待手动重试。
+    // Settings is read-only. Even DeviceCapabilities.NcnnThreads would load
+    // ncnn to query CPU topology, racing the Vulkan loader on some phones.
     private static object ReadHardwareInfo()
     {
-        lock (Gate)
-        {
-            if (vulkanWarmup == null) WarmupVulkan();
-            NativeProbe.WarmupNpuProbeAsync();
-        }
-        bool probing = vulkanWarmup is { IsCompleted: false };
+        var warmup = vulkanWarmup;
+        bool probing = warmup is { IsCompleted: false };
         int vk = NcnnCpu.CachedVulkanDeviceCount;
         var snap = NativeProbe.TryGetNpuSnapshot();
         bool npuReady = snap.Ready && snap.Kind != NpuRuntimeKind.None;
         return new {
             soc = DeviceCapabilities.SocLabel(),
             cpuCores = DeviceCapabilities.Tier.CpuCores,
-            cpu = DeviceCapabilities.CoresText(DeviceCapabilities.Tier) + $" · 默认 {DeviceCapabilities.NcnnThreads} 线程",
+            cpu = DeviceCapabilities.CoresText(DeviceCapabilities.Tier),
+            gpuTested = vk >= 0 || warmup != null,
             gpuReady = vk < 0 ? (bool?)null : vk > 0,
-            gpu = vk < 0 ? (probing ? "Vulkan 检测中" : "Vulkan 检测失败") :
+            gpu = vk < 0 ? (warmup == null ? "处理时按需检测 Vulkan" : probing ? "Vulkan 检测中" : "Vulkan 检测失败") :
                 vk > 0 ? "Vulkan 可用" : "Vulkan 不可用",
             gpuPending = vk < 0 && probing,
-            npuPending = !snap.Ready,
+            npuPending = snap.Pending,
+            npuTested = snap.Ready,
             npu = snap.Detail,
-            npuReady,
-            npuLabel = npuReady ? NpuPolicy.RuntimeLabel(snap.Kind) : ""
+            npuReady = snap.Ready ? (bool?)npuReady : null,
+            npuLabel = npuReady ? NpuPolicy.RuntimeLabel(snap.Kind) : snap.Ready || snap.Pending ? "" : "超分时按需检测 NPU"
         };
     }
 

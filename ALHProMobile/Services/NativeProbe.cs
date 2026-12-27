@@ -44,9 +44,17 @@ internal static class NativeProbe
 
 	public static string NpuStatusDetail => ProbeNpu().Detail;
 
-	public static void RefreshNpuProbe() => ProbeNpu(refresh: true);
+	// A driver can terminate the process even on a worker. Resetting the
+	// preferences only invalidates completed work and never loads a driver.
+	public static void ResetNpuProbe()
+	{
+		lock (ProbeGate)
+		{
+			if (_probe is { IsCompleted: true }) _probe = null;
+		}
+	}
 
-	/// <summary>设置页或自动批处理按需探测，复用仍在运行的任务。</summary>
+	/// <summary>自动批处理按需探测，复用仍在运行的任务。</summary>
 	public static void WarmupNpuProbeAsync()
 	{
 		lock (ProbeGate)
@@ -59,29 +67,31 @@ internal static class NativeProbe
 	}
 
 	/// <summary>非阻塞读取当前 NPU 探测快照，供冷启动 init 与轮询 status 使用。</summary>
-	public static (bool Ready, NpuRuntimeKind Kind, string Detail) TryGetNpuSnapshot()
+	public static (bool Ready, NpuRuntimeKind Kind, string Detail, bool Pending) TryGetNpuSnapshot()
 	{
 		Task<(NpuRuntimeKind Kind, string Detail)>? task;
 		lock (ProbeGate)
 		{
 			task = _probe;
 		}
-		if (task == null) return (false, NpuRuntimeKind.None, "尚未检测 NPU");
+		if (task == null) return (false, NpuRuntimeKind.None, "尚未检测 NPU", false);
 		if (!task.IsCompleted)
-			return (false, NpuRuntimeKind.None, "NPU 驱动探测中…");
+			return (false, NpuRuntimeKind.None, "NPU 驱动探测中…", true);
+		if (!task.IsCompletedSuccessfully)
+			return (true, NpuRuntimeKind.None, "NPU 检测失败", false);
 		var res = task.GetAwaiter().GetResult();
-		return (true, res.Kind, res.Detail);
+		return (true, res.Kind, res.Detail, false);
 	}
 
 	// One in-flight native probe, even if the driver stalls. All callers share
 	// the deadline and can observe late completion without unloading the driver.
-	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu(bool refresh = false)
+	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu()
 	{
 		Task<(NpuRuntimeKind Kind, string Detail)> task;
 		int wait;
 		lock (ProbeGate)
 		{
-			if (_probe == null || (refresh && _probe.IsCompleted))
+			if (_probe == null)
 			{
 				_probeDeadline = Environment.TickCount64 + 1500;
 				_probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,

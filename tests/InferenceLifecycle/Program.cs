@@ -11,6 +11,7 @@ await RegressionMatrix.Run();
 InferenceHistoryTests.Run(Check);
 MotionExposureTests.Run(Check);
 SupportReminderTests.Run(Check);
+NativeProbeTests.Run(Check);
 MediaCompatibilityTests.Run(Check);
 
 {
@@ -536,10 +537,15 @@ Check(Service("UpscaleService").Contains("internal const double GpuSpeedupThresh
       Service("RifeBackendCache").Contains("internal const double GpuSpeedupThreshold = 1.08;"),
       "Calibrated GPU speedup thresholds (1.08x photo/RIFE, 0.98x video upscale)");
 Check(Service("DeviceCapabilities").Contains("internal static int CountPerformanceCores(") &&
-      Service("DeviceCapabilities").Contains("if (min >= 2_600_000)") &&
-      Service("DeviceCapabilities").Contains("f >= max * 0.72 && f > min * 1.12") &&
+      Service("DeviceCapabilities").Contains("MaliTilePolicy.CountPerformanceCores(maxFreqs, soc, hw)") &&
       Service("DeviceCapabilities").Contains("Math.Clamp(Math.Max(num, fallback), 1, 8)"),
-      "DeviceCapabilities classifies 2+6 flagships, tri-cluster and big.LITTLE safely");
+      "DeviceCapabilities uses the tested CPU policy and bounds thread budgets");
+Check(MaliTilePolicy.CountPerformanceCores(new long[] { 3130000, 2540000, 2540000, 2540000,
+          2050000, 2050000, 2050000, 2050000 }, "Kirin 9000", "kirin") == 4 &&
+      MaliTilePolicy.CountPerformanceCores(new long[] { 0, -1, 0 }, "Kirin", "kirin") == 0 &&
+      MaliTilePolicy.CountPerformanceCores(new long[] { 3600000, 3600000, 2600000, 2600000,
+          2600000, 2600000, 2600000, 2600000 }) == 0,
+      "Synthetic 1+3+4 topology, unavailable sysfs and all-performance cores");
 Check(Service("UpscaleService").Contains("internal static int GpuProbeSide(") &&
       Service("UpscaleService").Contains("int side = 384;") &&
       Service("UpscaleService").Contains("AdrenoTilePolicy.Cap(adreno, side, scale > 2.0, false, available)") &&
@@ -882,6 +888,22 @@ Console.WriteLine("PASS anime reconstruction, bounded luma, deterministic 2x/3x/
         string advice = JobMetrics.SlowFrameAdvice(9_500, 2, 90, true)!;
         Check(LogPrivacy.IsSafe(advice) && !advice.Contains("预计剩余"), "Advice stays privacy-safe without fake ETA");
         JobMetrics.Reset("测试");
+        var notifications = 0;
+        JobMetrics.StageChanged = () => notifications++;
+        try
+        {
+            JobMetrics.Stage("处理");
+            JobMetrics.Stage("处理");
+            JobMetrics.SetDevice("NPU");
+            JobMetrics.SetDevice("NPU");
+            JobMetrics.SetDevice("GPU");
+            JobMetrics.SetDevice("CPU");
+            Check(notifications == 4 && JobMetrics.CurrentDevice == "CPU",
+                "Backend fallback notifies the UI only on stage or device changes");
+            JobMetrics.SetDevice("unknown");
+            Check(notifications == 5 && JobMetrics.CurrentDevice == "", "Stale device label cleared");
+        }
+        finally { JobMetrics.StageChanged = null; }
         JobMetrics.SetHint(advice);
         Check(JobMetrics.CurrentHint == advice, "SetHint stores current hint");
         JobMetrics.EndVideo();
@@ -2132,15 +2154,36 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
     int nextRequest = endpoint.IndexOf("case \"cacheAnnouncement\":", initialRequest, StringComparison.Ordinal);
     string initialState = endpoint[initialRequest..nextRequest];
     Check(initialState.Contains("NativeProbe.AlhInstalled") &&
-          initialState.Contains("gpuPending = true") && initialState.Contains("npuPending = true") &&
+          initialState.Contains("gpuTested = false") && initialState.Contains("npuTested = false") &&
           !initialState.Contains("Warmup") && !initialState.Contains("ReadHardwareInfo(") &&
           !initialState.Contains("NativeProbe.Has") && !initialState.Contains("VulkanDeviceCount"),
-          "Flutter startup reports pending devices without loading optional engines or GPU/NPU drivers");
+          "Flutter startup reports untested devices without loading optional engines or GPU/NPU drivers");
+    var readStart = endpoint.IndexOf("private static object ReadHardwareInfo()", StringComparison.Ordinal);
+    var readEnd = endpoint.IndexOf("private static object ReadSettings()", readStart, StringComparison.Ordinal);
+    var readHardware = endpoint[readStart..readEnd];
+    Check(readHardware.Contains("NcnnCpu.CachedVulkanDeviceCount") &&
+          readHardware.Contains("NativeProbe.TryGetNpuSnapshot()") &&
+          !readHardware.Contains("WarmupVulkan(") && !readHardware.Contains("WarmupNpuProbeAsync(") &&
+          !readHardware.Contains("VulkanDeviceCount()") &&
+          !readHardware.Contains("{DeviceCapabilities.NcnnThreads}") &&
+          !readHardware.Contains("NativeProbe.Has") && !readHardware.Contains("PhysicalBigCores("),
+          "Entering Settings must never start vendor drivers, including ncnn CPU discovery");
+    var resetStart = endpoint.IndexOf("case \"reprobeBackend\":", StringComparison.Ordinal);
+    var resetEnd = endpoint.IndexOf("case \"reset\":", resetStart, StringComparison.Ordinal);
+    var resetHardware = endpoint[resetStart..resetEnd];
+    Check(resetHardware.Contains("NativeProbe.ResetNpuProbe()") &&
+          resetHardware.Contains("NcnnCpu.ResetVulkanDeviceCount()") &&
+          !resetHardware.Contains("WarmupVulkan(") && !resetHardware.Contains("WarmupNpuProbeAsync(") &&
+          !resetHardware.Contains("RefreshNpuProbe(") &&
+          endpoint.Contains("NativeProbe.WarmupNpuProbeAsync();") && endpoint.Contains("WarmupVulkan();"),
+          "Cache reset leaves discovery to processing, with auto batch warmup intact");
     Check(endpoint.Contains("\"backend\" => 3") &&
           endpoint.Contains("Value(3)") &&
           endpoint.Contains("case \"hardware\": return ReadHardwareInfo();") &&
           endpoint.Contains("var snap = NativeProbe.TryGetNpuSnapshot();") &&
-          endpoint.Contains("npuPending = !snap.Ready") &&
+          readHardware.Contains("npuPending = snap.Pending") &&
+          readHardware.Contains("npuTested = snap.Ready") &&
+          readHardware.Contains("npuReady = snap.Ready ? (bool?)npuReady : null") &&
           endpoint.Contains("npuReady = snap.Ready && snap.Kind != NpuRuntimeKind.None"),
           "FlutterEndpoint supports backend=3 and distinguishes pending from unavailable NPU");
     Check(manifest.Descendants("application").Single().Attribute(android + "extractNativeLibs")?.Value == "true",
@@ -2502,7 +2545,7 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
               Service("RifeService").Contains("PrewarmForDualStage(CancellationToken ct)") &&
               Service("RifeService").Contains("ClearBackendCache()") &&
               Service("JobThrottle").Contains("CurrentThermalHeadroom()") &&
-              Service("NativeProbe").Contains("RefreshNpuProbe()") &&
+              Service("NativeProbe").Contains("ResetNpuProbe()") &&
               ep.Contains("HybridAcceleratorPolicy.AllowPhotoDualEngine(") &&
               ep.Contains("npu.Ready && npu.Kind != NpuRuntimeKind.None") &&
               ep.Contains("NcnnCpu.CachedVulkanDeviceCount > 0") &&

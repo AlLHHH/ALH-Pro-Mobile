@@ -182,6 +182,59 @@ def run_media(device, command, tmp, remote):
             device("shell", "screencap", "-p", target)
             device("pull", target, Path(screenshots) / (name + ".png"))
 
+    def reset_backend(expected, capture):
+        # The long media-picker fling can skip this row entirely.
+        for _ in range(6):
+            nodes = snapshot()
+            reset = find(nodes, "重置推理测速缓存")
+            dock = find(nodes, "设置", exact=True)
+            if reset is not None and dock is not None:
+                bottom = int(re.findall(r"\d+", reset.get("bounds"))[3])
+                dock_top = int(re.findall(r"\d+", dock.get("bounds"))[1])
+                if bottom < dock_top:
+                    break
+            device("shell", "input", "swipe", str(width // 2), str(height * 68 // 100),
+                   str(width // 2), str(height * 45 // 100), "740")
+            time.sleep(0.35)
+        else:
+            raise RuntimeError("Could not reveal backend cache reset above the dock")
+        # Flutter merges non-interactive hardware labels into a multiline node.
+        if not any("NPU: " + expected in text for text, _ in nodes):
+            raise RuntimeError("Unexpected NPU status before reset, expected " + expected)
+        if expected != "未检测":
+            screenshot("settings-after-job")
+        tap(reset)
+        tap(seek("重置", exact=True))
+        if not any("NPU: 未检测" in text for text, _ in snapshot()):
+            raise RuntimeError("An idle device must not report NPU as unavailable or probing")
+        screenshot(capture)
+
+    # Settings used to load ncnn twice and query vendor NPU/Vulkan drivers
+    # just to display the summary. Exercise this before any legitimate job.
+    package = "com.alhhh.alhpro"
+    pid = device("shell", "pidof", package)
+    for visit in range(3):
+        tap(seek("设置", exact=True))
+        if visit == 0:
+            seek("主题和样式")
+            time.sleep(1)
+            screenshot("settings-before-job")
+        elif visit == 1:
+            device("shell", "input", "keyevent", "KEYCODE_HOME")
+            time.sleep(1)
+            device("shell", "am", "start", "-W", "-n", package + "/.FlutterHome")
+            seek("主题和样式")
+        else:
+            reset_backend("未检测", "settings-after-reset")
+        if device("shell", "pidof", package) != pid:
+            raise RuntimeError("Settings restarted the app")
+        log = device("shell", "logcat", "-d", "--pid=" + pid, "-s", "ALHPro:D")
+        if re.search(r"原生库 (?:ncnn|alhnpu):|NPU 未启用:|NPU: ", log):
+            raise RuntimeError("Settings loaded inference drivers before any job")
+        tap(seek("图片放大", exact=True))
+        seek("选择图片")
+    print("PASS three Settings visits, resume and cache reset, no inference probe or restart", flush=True)
+
     def start_batch(count):
         nonlocal batches, prompted
         before = outputs()
@@ -282,6 +335,8 @@ def run_media(device, command, tmp, remote):
         if len(video) != 1:
             raise RuntimeError("Video stream missing or duplicated")
         v = video[0]
+        if picture and v["codec_name"] != "png":
+            raise RuntimeError("Expected a PNG from the default profile, got " + v["codec_name"])
         shape = v["width"], v["height"]
         expected_shape = {png: (4222, 126), portrait: (126, 4222)}.get(
             source, (384, 256) if page == "视频超分" else (192, 128)
@@ -461,6 +516,14 @@ def run_media(device, command, tmp, remote):
     jpeg_check(92, 1)
     jpeg_check(1, 1)
     jpeg_check(100, 2)
+    # The auto batch has now probed the x86_64 emulator, which lacks hardware
+    # NPU support. Clearing a completed result must not start another probe.
+    tap(seek("设置", exact=True))
+    time.sleep(1)
+    reset_backend("不可用", "settings-cleared-after-job")
+    if device("shell", "pidof", package) != pid:
+        raise RuntimeError("Settings restarted the app after processing")
+    print("PASS NPU untested -> unavailable after auto batch -> untested after reset", flush=True)
     first = True
     for algorithm in ("快速", "高质量 (ALH)"):
         for direction in ("前后", "向前", "向后"):

@@ -16,6 +16,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 SDK = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT", ""))
 PKG = "com.alhhh.alhpro"
+LAUNCH_TARGET = re.compile(r"(?<![\w.])" + re.escape(PKG) + r"(?:\.FlutterHome)?(?![\w.])")
 
 
 def require(value, description):
@@ -137,33 +138,36 @@ def inspect(apk, expected_cert):
                 archive.getinfo("assets/flutter_assets/" + resource).file_size > 0,
                 resource,
             )
-        models = {
-            f
-            for f in (ROOT / "ALHProMobile/Assets/models/upx").glob("*")
-            if f.suffix in (".bin", ".param")
-        }
+        # The two engines use different folders. Compare paths as well as
+        # bytes so a missing RIFE weight cannot pass as a working APK.
+        source = ROOT / "ALHProMobile/Assets/models"
+        models = {}
+        for kind in ("upx", "video"):
+            files = [f for f in (source / kind).glob("*") if f.suffix in (".bin", ".param")]
+            require(any(f.suffix == ".bin" for f in files), f"Missing {kind} weights")
+            models.update({f"assets/models/{kind}/{f.name}": f for f in files})
         require(
-            models
-            and {f.name for f in models}
+            set(models)
             == {
-                Path(n).name
+                n
                 for n in names
-                if n.startswith("assets/models/upx/") and n.endswith((".bin", ".param"))
+                if n.startswith("assets/models/") and n.endswith((".bin", ".param"))
             },
             "Model inventory mismatch",
         )
-        for file in models:
-            entry = "assets/models/upx/" + file.name
+        for entry, file in models.items():
             require(
                 archive.read(entry) == file.read_bytes(),
                 f"Stale packaged model {file.name}",
             )
+        print("PASS model paths and bytes", len(models), "files")
         for abi, cpu in [("arm64-v8a", 183), ("x86_64", 62), ("armeabi-v7a", 40)]:
             prefix = f"lib/{abi}/"
             for lib in [
                 "app",
                 "flutter",
                 "alhift",
+                "alhnpu",
                 "alhpix",
                 "ncnn",
                 "rifewarp",
@@ -171,7 +175,7 @@ def inspect(apk, expected_cert):
             ]:
                 path = prefix + f"lib{lib}.so"
                 require(archive.getinfo(path).file_size > 0, path)
-                if lib in ("alhift", "alhpix"):
+                if lib not in ("app", "flutter"):
                     require(
                         archive.read(path)
                         == (
@@ -263,7 +267,7 @@ def isolated_avd(name, port):
             "-NonInteractive",
             "-Command",
             query,
-            timeout=15,
+            timeout=60,  # Windows CIM can be slow while the guest is booting.
         ).isdecimal()
 
     try:
@@ -372,7 +376,7 @@ def launch_events(log):
         if tag == "ALHStartup" and pid == process:
             if body in ("application", "diagnostics", "preferences"):
                 key = body
-        elif PKG in body:
+        elif LAUNCH_TARGET.search(body):
             if tag == "ActivityTaskManager" and body.startswith("START "):
                 key = "start"
             elif tag == "am_proc_start":
@@ -490,6 +494,15 @@ def smoke(apk, avd, port, media, starts=2):
                 "Success" in device("install", "-r", apk, timeout=180),
                 "Installation failed",
             )
+            if media:
+                # -read-only discards changes on exit but still inherits
+                # previous preferences (e.g. JPG Q100) from the base AVD.
+                # Only reset our app in this verified, disposable instance.
+                require(
+                    device("shell", "pm", "clear", PKG) == "Success",
+                    "Cannot initialize the isolated media test profile",
+                )
+                print("PASS isolated media profile initialized", flush=True)
             device("shell", "input", "keyevent", "82")
             for turn in range(starts):
                 pid = start_cold(device)

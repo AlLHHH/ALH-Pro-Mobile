@@ -8,6 +8,7 @@ class HardwareSummary extends StatelessWidget {
 
   String _status(String key) {
     if (hardware['${key}Pending'] == true) return '检测中';
+    if (hardware['${key}Tested'] == false) return '未检测';
     return switch (hardware['${key}Ready']) {
       true => '可用',
       false => '不可用',
@@ -50,7 +51,8 @@ const backendHelp = (
       'NPU',
       '仅用于超分，覆盖全部 8 款内置超分模型（支持高通骁龙 HTP V68–V85、联发科天玑 8400–9500 LiteRT、Google Tensor G3–G6 及 NNAPI 硬件 NPU，首轮端侧编译并缓存）。非支持机型、算子不兼容或补帧任务会自动回退 GPU/CPU。',
     ),
-    ('重置推理测速缓存', '升级系统驱动、更换模型或想重新对比三端速度时，可点击「重置推理测速缓存」清除历史测速记录并刷新硬件探测状态。'),
+    ('硬件状态', '打开设置只显示本次运行已有的检测结果。「未检测」表示尚未用到该设备，处理时会按需检测。'),
+    ('重置推理测速缓存', '清除历史测速记录。下次处理时会按需检测硬件并重新测速。'),
   ],
 );
 

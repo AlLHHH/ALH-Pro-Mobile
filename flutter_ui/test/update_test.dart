@@ -197,6 +197,8 @@ void main() {
       expect(installedNotes('1.1.3'), contains('液态玻璃 V2'));
       expect(installedNotes('1.1.3'), contains('sleepMs'));
       expect(installedNotes('1.1.4'), contains('降噪修复'));
+      expect(stable('v1.2.1').newerThan('1.2.0'), isTrue);
+      expect(installedNotes('1.2.1'), contains('设置页兼容性'));
       expect(stable('v1.1.4').newerThan('1.1.3'), isTrue);
       expect(stable('v1.1.4').newerThan('1.1.4'), isFalse);
       expect(installedNotes('2.0.0'), isNot(contains('超高清')));

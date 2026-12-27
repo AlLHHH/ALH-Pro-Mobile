@@ -4,9 +4,9 @@ import contextlib
 import io
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
-from android_checks import PKG, launch_events, launch_summary, start_cold
+from android_checks import PKG, launch_events, launch_summary, smoke, start_cold
 
 LOG = f"""100.000 551 580 I ActivityTaskManager: START u0 {{cmp={PKG}/.FlutterHome}}
 100.080 551 581 I am_proc_start: [0,212,10192,{PKG},next-top-activity]
@@ -65,6 +65,38 @@ class LaunchChecks(unittest.TestCase):
                 self.run_launch(
                     "Status: ok", LOG + f"101.003 551 583 I {marker}: [0,212,{PKG}]"
                 )
+
+    def test_unrelated_packages_cannot_fail_a_launch(self):
+        log = LOG + f"101.003 551 583 I am_crash: [0,212,{PKG}.test]\n"
+        log += f"101.004 551 583 I am_anr: [0,212,other.{PKG}]\n"
+        self.assertEqual(self.run_launch("Status: ok", log), "212")
+
+    def test_isolated_profile_reset_is_only_for_media_tests(self):
+        for media in (False, True):
+            with self.subTest(media=media), patch("android_checks.native"), patch(
+                "android_checks.isolated_avd"
+            ) as avd, patch("android_checks.start_cold", side_effect=StopIteration):
+                device = avd.return_value.__enter__.return_value
+                device.return_value = "Success"
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(StopIteration):
+                    smoke("test.apk", "test", 5588, media)
+                reset = call("shell", "pm", "clear", PKG)
+                self.assertEqual(device.call_args_list.count(reset), int(media))
+                if media:
+                    install = call("install", "-r", "test.apk", timeout=180)
+                    self.assertLess(device.call_args_list.index(install), device.call_args_list.index(reset))
+
+    def test_failed_profile_reset_stops_media_tests_before_launch(self):
+        def result(*args, **kwargs):
+            return "Failed" if args[:3] == ("shell", "pm", "clear") else "Success"
+
+        with patch("android_checks.native"), patch("android_checks.isolated_avd") as avd, patch(
+            "android_checks.start_cold"
+        ) as launch:
+            avd.return_value.__enter__.return_value.side_effect = result
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "profile"):
+                smoke("test.apk", "test", 5588, True)
+            launch.assert_not_called()
 
     def test_missing_event_buffer_does_not_invent_timings(self):
         self.assertEqual(self.run_launch("Status: ok\nTotalTime: 313", ""), "212")

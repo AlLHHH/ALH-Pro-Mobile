@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>图片放大、视频补帧、视频超分与运动模糊。所有功能免费，支持在 Android 手机上离线处理。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.0/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.0">1.2.0 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.1/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.1">1.2.1 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -36,6 +36,7 @@
 - 视频超分默认自动分块并保留原片音频。可选择 128、256、384 或 512 像素的分块上限，实际尺寸会根据模型、设备和可用内存缩小。关闭「保留音频」只输出视频轨道。
 - 同一时间只运行一项处理任务。切换工具后，可以先导入素材、调整参数。点击顶部提示即可回到运行页查看进度、日志，或暂停和停止。当前任务结束后，其他工具的「开始处理」自动恢复。
 - 处理期间可更改主题、性能模式等设置。性能模式立即生效，推理设备从下次任务生效。清理缓存和重置设置要等任务结束。
+- 进入设置只显示已有的硬件检测结果。GPU 或 NPU 显示「未检测」时，应用会在需要使用它时再检测。点击「重置推理测速缓存」后，下次处理会按需重新测速。
 - 进度卡片会显示当前推理设备（NPU、GPU 或 CPU）和预计剩余时间。暂停时倒计时也会暂停。导出后可直接查看或分享成品。
 - 补帧和超分均可选择自动编码、H.264、H.265 或 AV1。可以选择画质档位，或自定义 0.5–250 Mbps 的目标码率。实际支持的格式和码控模式取决于系统编码器。选择 CQ 时由画质等级控制输出。
 - 首次阅读使用协议时，可单独关闭自动检查。同意协议并开启后，应用会在启动时向 GitHub 查询正式版本，前台使用期间每两小时检查一次。后台到期会等回到前台再检查一次。处理期间发现新版本只更新设置页提示，不自动弹窗、下载或安装。图片和视频处理可以离线使用。
@@ -68,18 +69,18 @@
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.0 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.1 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
 
 赞助完全自愿。处理成功后偶尔会出现邀请，点「下次再说」可暂停提醒 1 天。成功打开爱发电、保存赞赏码或在前台连续查看赞赏码大图满 5 秒，可暂停提醒 7 天。计数和提醒时间仅保存在本机。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.2.0 大小为 302,361,366 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.2.1 大小为 302,361,366 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `30f4d2653740bb29159f72570ea65067a79938f5a5fbb8b4945131303e5e0129` |
+| APK 文件 | `ad9ab7200eff5599f7696b42973d85c9b84c3f662088739bdbae24d19dadcdd9` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

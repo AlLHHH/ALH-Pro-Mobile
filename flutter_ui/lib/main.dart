@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.0';
+const fallbackVersion = '1.2.1';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -195,7 +195,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   void _refreshHardwareWhenReady({int attempt = 0}) {
     _hardwareTimer?.cancel();
     final generation = ++_hardwareGeneration;
-    if (paused || tab != settingsPage || !_hardwarePending) return;
+    if (paused || tab != settingsPage || info['hardware'] is! Map) return;
+    // A settings visit reads cached results once. Only an active job's
+    // in-flight probe needs polling. An untested device can stay idle.
+    if (attempt > 0 && !_hardwarePending) return;
     // 慢驱动只在设置页继续低频刷新，离开页面或切后台即停止。
     final delay = Duration(
       milliseconds: attempt < 4 ? 500 : (attempt < 8 ? 2000 : 5000),
@@ -1224,6 +1227,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       if (!mounted) return;
       if (tab == settingsPage && (!running || ++_cachePolls >= 5)) {
         unawaited(readCache(periodic: running));
+        if (!running) _refreshHardwareWhenReady();
       }
       if (!running) {
         if (tab == job['page'] &&
@@ -2484,7 +2488,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     : () => guard(() async {
                         if (await confirm(
                           '重置推理测速缓存',
-                          '清除已保存的 NPU / GPU / CPU 测速结论并重新探测硬件能力，不影响模型权重、设置偏好或已导出文件。',
+                          '清除已保存的 NPU / GPU / CPU 测速记录，下次处理时按需重新检测。不会删除模型、设置或已导出文件。',
                           '重置',
                         )) {
                           final res = await api.call('reprobeBackend');

@@ -82,6 +82,9 @@ internal static class NcnnCpu
 	/// <summary>非阻塞读取已缓存的 Vulkan 设备数（-1 表示尚未探测完成）。</summary>
 	public static int CachedVulkanDeviceCount => IsEmulatorVulkanBlocked ? 0 : _deviceCount;
 
+	// Only called from the idle backend-cache reset. Leave discovery to a job.
+	internal static void ResetVulkanDeviceCount() => _deviceCount = -1;
+
 	public static int VulkanDeviceCount()
 	{
 		if (IsEmulatorVulkanBlocked) return 0;

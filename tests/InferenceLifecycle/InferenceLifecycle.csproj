@@ -3,6 +3,7 @@
     <TargetFramework>net8.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>annotations</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
@@ -47,6 +48,7 @@
     <Compile Include="../../ALHProMobile/Services/VideoTileReuse.cs" Link="VideoTileReuse.cs" />
     <Compile Include="../../ALHProMobile/Services/GpuQualify.cs" Link="GpuQualify.cs" />
     <Compile Include="../../ALHProMobile/Services/NpuPolicy.cs" Link="NpuPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/NativeProbe.cs" Link="NativeProbe.cs" />
     <Compile Include="../../ALHProMobile/Services/NhwcPixelLayout.cs" Link="NhwcPixelLayout.cs" />
     <Compile Include="../../ALHProMobile/Services/MaliTilePolicy.cs" Link="MaliTilePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/HybridAcceleratorPolicy.cs" Link="HybridAcceleratorPolicy.cs" />
