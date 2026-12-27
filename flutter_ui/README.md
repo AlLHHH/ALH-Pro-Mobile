@@ -2,17 +2,17 @@
 
 [返回项目首页](../README.md)
 
-发布包采用 Flutter 界面。Android 入口为 `com.alhhh.alhpro.FlutterHome`，复用 .NET 8 Android 工程中的模型推理、媒体编解码、任务服务和相册保存。根目录的 `publish.ps1` 用于原生 MAUI 界面，复现 GitHub 安装包请使用本目录的 `build.ps1`。
+发布包采用 Flutter 界面。Android 入口为 `com.alhhh.alhpro.FlutterHome`，复用 Android 工程中的模型推理、媒体编解码、任务服务和相册保存。Flutter 构建使用 .NET 9 和 SkiaSharp 3，以支持 16 KB 内存页。根目录的 `publish.ps1` 用于原生 MAUI 界面，仍使用 .NET 8。构建 Flutter 安装包请使用本目录的 `build.ps1`。
 
 ## 准备环境
 
-在 Windows 上使用 PowerShell 7。下表列出 1.0.1 验证环境。
+在 Windows 上使用 PowerShell 7。可用 `dotnet --version` 和 `dotnet workload list` 检查当前 SDK 和工作负载。多个 SDK 并存时，将所用 SDK 的目录放在本次构建进程的 PATH 首位。
 
 | 工具 | 版本与配置 |
 | --- | --- |
 | Flutter | 3.35.7，Dart 3.9.2。将 `FLUTTER_ROOT` 指向 Flutter SDK 根目录，并将其 `bin` 加到 PATH。 |
-| .NET | .NET 8 Android 目标框架及 MAUI Android 工作负载。 |
-| Android | SDK Platform 34、Build Tools、Platform Tools，设置 `ANDROID_HOME`。 |
+| .NET | .NET 9 SDK 与 `maui-android` 工作负载，验证版本为 SDK 9.0.321。 |
+| Android | SDK Platform 35、Build Tools 35、Platform Tools，设置 `ANDROID_HOME`。 |
 | Java | JDK 17，设置 `JAVA_HOME`。 |
 | 可选原生工具 | 重编 HEVC 库使用 NDK 29.0.14206865 和 CMake 3.22.1。 |
 
@@ -43,6 +43,8 @@ Android 13 及以上的常规动效模式使用 [Kyant Backdrop](https://github.
 可在 Android 13 以上设备查看 `adb logcat -s ALHKyant`，成功提交首帧后会打印实际的 Backdrop 渲染类。检查滚动、拖动、应用退到后台后恢复及玻璃开关。静止时不应有持续的截图或轮询。
 
 ## 本地验证
+
+在仓库根目录用 PowerShell 7 执行 `pwsh -File tests/run.ps1 -Coverage`，可连续运行静态分析、后端回归和 Flutter 测试。首次使用先按上文准备 Flutter 资源。[测试说明](../tests/README.md)包含乱序复测、通用 APK 检查、独立模拟器、原生补帧与相册导出验证。
 
 先完成上面的资源准备与打包，再运行以下命令。
 

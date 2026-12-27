@@ -228,11 +228,13 @@ SOFTWARE.
 ## 7. SkiaSharp（2D 图像处理与像素管线）
 
 - **项目地址**：https://github.com/mono/SkiaSharp
-- **依赖方式**：NuGet（`SkiaSharp`、`SkiaSharp.Views.Maui.Controls` v2.88.8）
+- Flutter 安装包通过 NuGet 引用 `SkiaSharp` v3.119.4，原生 MAUI 界面使用 `SkiaSharp` 和 `SkiaSharp.Views.Maui.Controls` v2.88.8。
 - **开源许可**：MIT License（SkiaSharp）/ BSD 3-Clause License（Google Skia 底层引擎）
 - **版权归属**：Microsoft Corporation / Xamarin / Google Inc.
 
-## 8. .NET 8 与 .NET MAUI（应用运行时与跨平台框架）
+## 8. .NET 与 .NET MAUI（应用运行时与跨平台框架）
+
+Flutter 安装包采用 .NET 9，原生 MAUI 界面采用 .NET 8。
 
 - **项目地址**：
   - https://github.com/dotnet/runtime

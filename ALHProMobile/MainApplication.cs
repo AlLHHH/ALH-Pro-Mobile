@@ -2,13 +2,17 @@ using System;
 using ALHProMobile.Services;
 using Android.App;
 using Android.Runtime;
-using Microsoft.Maui;
+#if FLUTTER_UI
+using ApplicationBase = Android.App.Application;
+#else
+using ApplicationBase = Microsoft.Maui.MauiApplication;
 using Microsoft.Maui.Hosting;
+#endif
 
 namespace ALHProMobile;
 
 [Application]
-public class MainApplication : MauiApplication
+public class MainApplication : ApplicationBase
 {
 	public MainApplication(nint handle, JniHandleOwnership ownership)
 		: base(handle, ownership)
@@ -29,10 +33,12 @@ public class MainApplication : MauiApplication
 		}
 	}
 
+#if !FLUTTER_UI
 	protected override MauiApp CreateMauiApp()
 	{
 		return MauiProgram.CreateMauiApp();
 	}
+#endif
 
 	public override void OnTrimMemory(Android.Content.TrimMemory level)
 	{
@@ -58,12 +64,15 @@ public class MainApplication : MauiApplication
 		try
 		{
 			base.OnCreate();
+#if FLUTTER_UI
+			FlutterHostApp.Initialize(this);
+#endif
 		}
 		catch (Exception ex)
 		{
 			try
 			{
-				CrashCatcher.Record("MainApplication.OnCreate(base.OnCreate)", ex);
+				CrashCatcher.Record("MainApplication.OnCreate", ex);
 			}
 			catch
 			{

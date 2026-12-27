@@ -47,6 +47,7 @@ class KyantDock extends StatefulWidget {
     required this.pixelRatio,
     required this.rect,
     required this.pressure,
+    this.bend = 0,
     required this.dark,
     required this.fallback,
   });
@@ -54,7 +55,7 @@ class KyantDock extends StatefulWidget {
   final DockSource source;
   final Size extent;
   final Rect rect;
-  final double pressure, pixelRatio;
+  final double pressure, pixelRatio, bend;
   final bool dark;
   final Widget fallback;
 
@@ -86,8 +87,10 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
     widget.source.addListener(_refresh);
     final width = widget.extent.width + 2 * _pad;
     final height = widget.extent.height + 2 * _pad;
-    _width = (width * widget.pixelRatio).round();
-    _height = (height * widget.pixelRatio).round();
+    // Limit the native RGBA mask and surface queues on high-density screens.
+    final ratio = widget.pixelRatio.clamp(1.0, 3.25);
+    _width = (width * ratio).round();
+    _height = (height * ratio).round();
     // Flutter fits the texture back to its logical bounds on each axis.
     _scaleX = _width / width;
     _scaleY = _height / height;
@@ -141,6 +144,8 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
     if (!mounted) return;
     debugPrint('Kyant Backdrop unavailable: $e');
     _failed = true;
+    _pending = null;
+    _lastPage = null;
     _release();
     if (_ready) setState(() => _ready = false);
   }
@@ -156,6 +161,7 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
     if (widget.dark != old.dark) _pageDirty = true;
     if (widget.dark != old.dark ||
         old.rect != widget.rect ||
+        old.bend != widget.bend ||
         old.pressure != widget.pressure) {
       _poseDirty = true;
       _schedule();
@@ -357,9 +363,12 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
         'w': widget.rect.width,
         'h': widget.rect.height,
         'pressure': widget.pressure,
+        'bend': widget.bend,
         'dark': widget.dark,
       });
-      final drawn = await _channel.invokeMethod<bool>('frame', data);
+      final drawn = await _channel
+          .invokeMethod<bool>('frame', data)
+          .timeout(const Duration(seconds: 3));
       if (!_canDraw || generation != _generation) return;
       if (drawn == true) {
         _inkDirty = false;

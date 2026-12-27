@@ -7,6 +7,7 @@ static void Check(bool ok, string message)
     if (!ok) throw new InvalidOperationException(message);
 }
 
+await RegressionMatrix.Run();
 InferenceHistoryTests.Run(Check);
 
 {
@@ -500,6 +501,13 @@ Check(ThrottlePolicy.Delay(false, 2, .3, 500) == 0 && ThrottlePolicy.Delay(false
     Check(input!=work.AcquireInput(48) && output!=work.Acquire(192), "Drop both cached arrays");
     Console.WriteLine("PASS dynamic memory, tile caps, hysteresis, buffer release, thermal response and full speed");
 }
+Check(ExitReason.StartupFailure(311, 1000, 311, 16000, 5) &&
+      ExitReason.StartupFailure(311, 1000, 311, 1200, 4) &&
+      !ExitReason.StartupFailure(311, 1000, 311, 16001, 5) &&
+      !ExitReason.StartupFailure(311, 1000, 311, 999, 4) &&
+      !ExitReason.StartupFailure(311, 1000, 312, 1200, 5) &&
+      !ExitReason.StartupFailure(311, 1000, 311, 1200, 10) &&
+      !ExitReason.StartupFailure(311, 1000, 311, 1200, 2), "Only a matching early crash enters startup recovery");
 Check(ExitReason.Label(13, "MemoryLimiter:AnonSwap").Contains("MemoryLimiter") &&
       ExitReason.Label(17, "") == "REASON_MEMORY_LIMITER" &&
       ExitReason.Label(3, "") == "REASON_LOW_MEMORY" &&
@@ -589,6 +597,27 @@ Console.WriteLine("PASS core classification, 384 probe sizing, 1.08x threshold a
           "cached RIFE probe uses an explicit missing measurement");
     var portrait = BlurPreScalePolicy.Plan(1915, 3421, 2, BlurRepairMode.Auto, 0);
     var landscape = BlurPreScalePolicy.Plan(3421, 1915, 2, BlurRepairMode.Auto, 0);
+    var blurred = BlurPreScalePolicy.Plan(1256, 1252, 2, BlurRepairMode.Auto, 13);
+    // Reference estimates from the full-image REFLECT_101 implementation.
+    // Revisit the odd-sized input after other calls to exercise pooled border reuse.
+    foreach (var (w, h, expected) in new[]
+    {
+        (79, 31, 0.85104775), (1, 1920, 1.49949074), (3, 133, 0.56027669),
+        (1920, 1, 1.49949085), (1080, 21, 0.87884047), (79, 31, 0.85104775)
+    })
+    {
+        var pixels = new byte[w * h];
+        for (int i = 0; i < pixels.Length; i++)
+            pixels[i] = (byte)((i * 31 + i / 9 * 17) % 256);
+        double estimate = BlurPreScalePolicy.EstimateBlurWidth(pixels, w, h);
+        Check(Math.Abs(estimate - expected) < 1e-5, $"Blur estimate at {w}x{h} changed to {estimate}");
+    }
+    foreach (var model in new[] {BlurModelKind.Lsdir, BlurModelKind.General, BlurModelKind.Anime, BlurModelKind.RealCugan})
+    {
+        Check(BlurPreScalePolicy.ModelAdviceFor(blurred, model).Contains("降噪修复 Real-CUGAN") &&
+              BlurPreScalePolicy.ModelAdviceFor(portrait, model) == "",
+              "Blur recommendations must match the visible denoise model and skip sharp photos");
+    }
     Check(!portrait.ApplyPreScale && portrait.OutputWidth == 2293 && portrait.OutputHeight == 4096 &&
           portrait.Message.Contains("2293×4096") && landscape.Message.Contains("4096×2293"),
           "direct photo dimensions agree with final rounded output on both axes");
@@ -1234,7 +1263,7 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
           upscaler.Contains("Label = \"动漫轻量 ArtCNN C4F32_DS\"") &&
           upscaler.Contains("Label = \"写实 NomosUni SPAN\"") &&
           upscaler.Contains("Label = \"实拍 2xNomosUni Compact\"") &&
-          upscaler.Contains("Label = \"高清修复 Real-CUGAN denoise3x\"") &&
+          upscaler.Contains("Label = \"降噪修复 Real-CUGAN denoise3x\"") &&
           !upscaler.Contains("TwoPassAboveNative") &&
           VideoUpscalePolicy.MaxScale(6) == 2.0 &&
           VideoUpscalePolicy.MaxScale(5) == 4.0 &&
@@ -1468,6 +1497,30 @@ var cfg = new DedupConfig(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
             Check(clock.EndUs == startUs,"Accumulated VFR drift");
         }
     }
+    // After deduplication a long still may precede the last short frame.
+    // Its previous sample spacing must not be copied into the container tail.
+    var tail = FrameTimebase.PlanTailHoldPtsUs(966667, 1000000, 966667, 30, 30);
+    Check(tail.Count == 1 && tail[0] > 966667 && tail[0] < 1000000 &&
+          Math.Abs(2 * tail[0] - 966667 - 1000000) <= 1, "VFR final hold does not stretch the clip");
+    Check(FrameTimebase.PlanTailHoldPtsUs(966667, 1000000, 33333, 30, 30).Count == 0,
+          "A regular final frame needs no extra sample");
+    foreach (int frameMs in new[] { 20, 100, 1000 })
+    {
+        var throttle = new FrameLogThrottle();
+        int previousLog = 0;
+        for (int frame = 1; frame <= 301; frame++)
+        {
+            if (!throttle.ShouldLog((long)frame * frameMs, frame, 301)) continue;
+            int count = frame - previousLog;
+            Check(frame == 1 || frame == 301 || (count >= 10 && count * frameMs >= 2000),
+                  "Frame logs respect both time and frame spacing");
+            Check(throttle.TakeSuppressedSinceLog() == count - 1, "Suppressed frame count is exact");
+            previousLog = frame;
+        }
+        Check(previousLog == 301 && throttle.Written == 1 + 300 / Math.Max(10, 2000 / frameMs) &&
+              throttle.Written + throttle.SuppressedTotal == 301, "Frame log totals and last sample");
+    }
+    Console.WriteLine("PASS final-frame timing after deduplication and frame log sampling at three rates");
     var pingPong = Enumerable.Range(0, 8).Select(i =>
         new DedupGrayFrame(Enumerable.Repeat((byte)(20 + (i%2)*90),256).ToArray(),16,16)).ToArray();
     var manual = new DedupEngineSession(cfg with {Level=2,ManualAlgo=1},24);
@@ -2067,6 +2120,14 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           Service("UpscaleService").Contains("bool tightenEdges = false") &&
           Service("UpscaleService").Contains("out outW, out outH, tightenEdges)"),
           "NpuNet dispatches multi-vendor ORT/LiteRT backends and preserves ArtCNN edge tightening");
+    int initialRequest = endpoint.IndexOf("case \"init\":", StringComparison.Ordinal);
+    int nextRequest = endpoint.IndexOf("case \"cacheAnnouncement\":", initialRequest, StringComparison.Ordinal);
+    string initialState = endpoint[initialRequest..nextRequest];
+    Check(initialState.Contains("NativeProbe.AlhInstalled") &&
+          initialState.Contains("gpuPending = true") && initialState.Contains("npuPending = true") &&
+          !initialState.Contains("Warmup") && !initialState.Contains("ReadHardwareInfo(") &&
+          !initialState.Contains("NativeProbe.Has") && !initialState.Contains("VulkanDeviceCount"),
+          "Flutter startup reports pending devices without loading optional engines or GPU/NPU drivers");
     Check(endpoint.Contains("\"backend\" => 3") &&
           endpoint.Contains("Value(3)") &&
           endpoint.Contains("case \"hardware\": return ReadHardwareInfo();") &&

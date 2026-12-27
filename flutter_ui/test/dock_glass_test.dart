@@ -3,6 +3,7 @@ import 'package:alh_mobile/dock.dart';
 import 'package:alh_mobile/dock_glass.dart';
 import 'package:alh_mobile/dock_lens.dart';
 import 'package:alh_mobile/engine.dart';
+import 'package:alh_mobile/widgets.dart' show BounceMotion;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
@@ -385,7 +386,7 @@ void main() {
   );
 
   test(
-    'glass keeps the face flat and bends crossing strokes at the side rim',
+    'wider rim reaches the inner strokes while the optical centre stays flat',
     () {
       const size = Size(86, 56);
       for (final sign in [-1.0, 1.0]) {
@@ -394,14 +395,16 @@ void main() {
         final top = const Offset(0, -19);
         final edge = Offset(43 * sign, 0);
         Offset shift(Offset p) => refractDockPoint(p, size, 1, 0) - p;
-        expect(shift(icon).distance, lessThan(.04));
+        expect(shift(icon).distance, inInclusiveRange(.6, 1.1));
         expect(shift(top).distance, inInclusiveRange(1.3, 1.8));
         expect(shift(rim).dx * sign, inInclusiveRange(.4, 1.6));
         expect(shift(Offset(33 * sign, 0)).dx * sign, greaterThan(1.5));
         expect(shift(Offset(28 * sign, 0)).dx * sign, greaterThan(.5));
         expect(shift(Offset(24 * sign, 0)).dx * sign, greaterThan(0));
-        expect(shift(Offset(23 * sign, 0)), Offset.zero);
-        expect(shift(const Offset(0, 8)), Offset.zero);
+        expect(shift(Offset(23 * sign, 0)).dx * sign, greaterThan(.4));
+        expect(shift(const Offset(0, 8)).dy, greaterThan(.4));
+        expect(shift(Offset(19 * sign, 0)), Offset.zero);
+        expect(shift(const Offset(0, 4)), Offset.zero);
         expect(shift(const Offset(0, 9)).dy, greaterThan(0));
         expect(shift(edge), Offset.zero);
         double previous = 0;
@@ -439,6 +442,77 @@ void main() {
       expect(t.getCenter(pill).dx, closeTo(center.dx + 77, .001));
       await t.pumpAndSettle();
       await t.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('急转只换方向，不收腰或错位，停住后恢复按压形态', (t) async {
+    for (final hz in [60.0, 90.0, 120.0]) {
+      t.view.display.refreshRate = hz;
+      addTearDown(t.view.display.resetRefreshRate);
+      final frame = Duration(microseconds: (1e6 / hz).round());
+      await t.pumpWidget(fixture());
+      final center = t.getCenter(pill);
+      final finger = await t.startGesture(center);
+      await t.pumpAndSettle();
+      final held = t.getRect(pill);
+      final n = (hz / 10).round();
+      double bend() =>
+          t.widget<GlassSelection>(find.byType(GlassSelection)).bend;
+      for (var i = 1; i <= n; i++) {
+        await finger.moveTo(center + Offset(60 * i / n, 0));
+        await t.pump(frame);
+        if (i == 1) expect(bend(), greaterThan(0));
+      }
+      final fast = t.getRect(pill);
+      expect(fast.width - held.width, inInclusiveRange(10, 14));
+      expect(bend(), greaterThan(.7));
+      for (var i = 1; i <= n; i++) {
+        final next = center + Offset(60 * (n - i) / n, 0);
+        await finger.moveTo(next);
+        await t.pump(frame);
+        final shape = t.getRect(pill);
+        expect(shape.center.dx, closeTo(next.dx, .001));
+        expect(shape.width, greaterThanOrEqualTo(fast.width - .01));
+        expect(shape.height, lessThanOrEqualTo(fast.height + .01));
+      }
+      expect(bend(), lessThan(-.6));
+      await t.pumpAndSettle(frame);
+      expect(t.getRect(pill), held);
+      expect(bend(), 0);
+      expect(t.binding.hasScheduledFrame, isFalse);
+      await finger.up();
+      await t.pumpAndSettle();
+      await t.pumpWidget(const SizedBox());
+    }
+  });
+
+  testWidgets('松手回到身后的格子时柔和起步，顺势吸附保留滑动速度', (t) async {
+    for (final ms in [8, 11, 16]) {
+      final firstStep = <double>[];
+      for (final dx in [36.0, 41.0]) {
+        await t.pumpWidget(fixture());
+        final center = t.getCenter(pill);
+        final finger = await t.startGesture(center);
+        await t.pumpAndSettle();
+        for (var i = 1; i <= 5; i++) {
+          await finger.moveTo(center + Offset(dx * i / 5, 0));
+          await t.pump(Duration(milliseconds: ms));
+        }
+        await finger.up();
+        await t.pump();
+        final end = center.dx + (dx > 38.5 ? 77 : 0);
+        var remaining = 36.0;
+        for (var elapsed = 0; elapsed < 150; elapsed += ms) {
+          await t.pump(Duration(milliseconds: ms));
+          final gap = (end - t.getCenter(pill).dx).abs();
+          if (elapsed == 0) firstStep.add(remaining - gap);
+          expect(gap, lessThanOrEqualTo(remaining + .001));
+          remaining = gap;
+        }
+        expect(remaining, closeTo(0, .001));
+        await t.pumpWidget(const SizedBox());
+      }
+      expect(firstStep.first, lessThan(firstStep.last));
     }
   });
 
@@ -490,7 +564,7 @@ void main() {
     expect(selected, [2]);
   });
 
-  testWidgets('轻点只有一个波峰，松手与再次按下都从当前尺寸继续', (t) async {
+  testWidgets('轻点高度只有一个波峰，松手与再次按下都从当前尺寸继续', (t) async {
     for (final ms in [8, 16]) {
       final frame = Duration(milliseconds: ms);
       await t.pumpWidget(fixture());
@@ -501,9 +575,18 @@ void main() {
       await t.pump();
       var previous = height(), peak = previous;
       var shrinking = false;
+      var previousWidth = rest.width, settling = false;
       for (int elapsed = 0; elapsed < 520; elapsed += ms) {
         await t.pump(frame);
         final h = height();
+        final width = t.getSize(pill).width;
+        expect(width, inInclusiveRange(rest.width, rest.width * 1.32));
+        if (width < previousWidth) settling = true;
+        if (settling) {
+          expect(width, lessThanOrEqualTo(previousWidth + .001));
+          expect(previousWidth - width, lessThan(ms * .22));
+        }
+        previousWidth = width;
         expect(h, inInclusiveRange(48, 60));
         expect((h - previous).abs(), lessThan(ms * .17));
         if (h < previous) shrinking = true;
@@ -512,6 +595,7 @@ void main() {
         previous = h;
       }
       expect(peak, inExclusiveRange(54, 59));
+      expect(settling, isTrue);
       expect(t.getRect(pill), rest);
       expect(t.binding.hasScheduledFrame, isFalse);
 
@@ -524,10 +608,12 @@ void main() {
       expect(height(), greaterThan(59));
       await t.pump(const Duration(milliseconds: 55));
       final inFlight = height();
+      final rim = t.getSize(pill).width;
       expect(inFlight, inExclusiveRange(48, 59));
       final again = await t.startGesture(rest.center);
       await t.pump();
       expect(height(), closeTo(inFlight, .001));
+      expect(t.getSize(pill).width, closeTo(rim, .001));
       await t.pump(frame);
       expect((height() - inFlight).abs(), lessThan(1));
       await t.pump(const Duration(milliseconds: 270));
@@ -830,8 +916,48 @@ void main() {
     },
   );
 
+  testWidgets('弹性只在按下时出现，松手保持连续减速并停在原宽度', (t) async {
+    for (final enabled in [true, false]) {
+      await t.pumpWidget(BounceMotion(enabled: enabled, child: fixture()));
+      final rest = t.getRect(pill);
+      final finger = await t.startGesture(rest.center);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 80));
+      if (enabled) {
+        expect(
+          t.getSize(pill).width / rest.width,
+          inInclusiveRange(1.29, 1.32),
+        );
+      }
+      await t.pumpAndSettle();
+      expect(t.getSize(pill).width, closeTo(rest.width * 1.25, .01));
+      await finger.up();
+      await t.pump();
+      var previous = t.getSize(pill).width;
+      var previousStep = double.infinity;
+      for (var i = 0; i < 65; i++) {
+        await t.pump(const Duration(milliseconds: 8));
+        final r = t.getRect(pill);
+        expect(r.center.dx, closeTo(rest.center.dx, .001));
+        expect(r.width, inInclusiveRange(rest.width, previous + .001));
+        final delta = previous - r.width;
+        if (i >= 7) expect(delta, lessThanOrEqualTo(previousStep + .04));
+        if (i == 11) {
+          expect(r.width / rest.width, inInclusiveRange(1.08, 1.11));
+        }
+        if (i == 23) {
+          expect(r.width / rest.width, inInclusiveRange(1.015, 1.025));
+        }
+        previousStep = delta;
+        previous = r.width;
+      }
+      expect(t.getRect(pill), rest);
+      expect(t.binding.hasScheduledFrame, isFalse);
+    }
+  });
+
   testWidgets(
-    'sliding stretches then settles without a second pulse or moving the target',
+    'a flick settles monotonically without a second stretch or shadow pulse',
     (t) async {
       var commits = 0;
       await t.pumpWidget(fixture(select: (_) => commits++));
@@ -860,6 +986,11 @@ void main() {
         await t.pump(const Duration(milliseconds: 16));
         final rect = t.getRect(pill);
         expect(rect.width, inInclusiveRange(rest.width, width + .001));
+        expect(width - rect.width, lessThan(rest.width * .055));
+        if (i == 5)
+          expect(rect.width / rest.width, inInclusiveRange(1.10, 1.16));
+        if (i == 11)
+          expect(rect.width / rest.width, inInclusiveRange(1.015, 1.04));
         width = rect.width;
         expect(rect.center.dx, closeTo(end.dx, .01));
         expect(rect.center.dy, closeTo(rest.center.dy, .01));

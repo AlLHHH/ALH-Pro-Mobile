@@ -2,6 +2,8 @@
 
   <PropertyGroup>
     <TargetFramework>net8.0-android</TargetFramework>
+    <!-- The Flutter APK needs the 16 KiB-aligned Mono and Android runtime. -->
+    <TargetFramework Condition="'$(FlutterUI)' == 'true'">net9.0-android</TargetFramework>
     <OutputType>Exe</OutputType>
     <RootNamespace>ALHProMobile</RootNamespace>
     <UseMaui>true</UseMaui>
@@ -13,11 +15,12 @@
 
     <ApplicationTitle>ALH Pro</ApplicationTitle>
     <ApplicationId>com.alhhh.alhpro</ApplicationId>
-    <ApplicationDisplayVersion>1.1.3</ApplicationDisplayVersion>
-    <ApplicationVersion>72</ApplicationVersion>
+    <ApplicationDisplayVersion>1.1.4</ApplicationDisplayVersion>
+    <ApplicationVersion>73</ApplicationVersion>
 
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <TargetSdkVersion>34</TargetSdkVersion>
+    <TargetSdkVersion Condition="'$(FlutterUI)' == 'true'">35</TargetSdkVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
     <AndroidEnableProfiledAot>false</AndroidEnableProfiledAot>
     <RunAOTCompilation>false</RunAOTCompilation>
@@ -76,9 +79,13 @@
     </AndroidNativeLibrary>
   </ItemGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(FlutterUI)' != 'true'">
     <PackageReference Include="SkiaSharp" Version="2.88.8" />
     <PackageReference Include="SkiaSharp.Views.Maui.Controls" Version="2.88.8" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(FlutterUI)' == 'true'">
+    <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
+    <PackageReference Include="SkiaSharp" Version="3.119.4" />
   </ItemGroup>
 
   <ItemGroup>

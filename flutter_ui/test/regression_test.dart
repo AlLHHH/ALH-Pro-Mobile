@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'navigation_test.dart' show Device;
 
 class RegressionDevice extends Device {
+  bool safeGraphics = false;
   MapData? hardware;
   int hardwareReads = 0;
   Completer<MapData>? probe;
@@ -48,6 +49,7 @@ class RegressionDevice extends Device {
         return <String, dynamic>{
           ...await super.call(action),
           'extra': extra,
+          'safeGraphics': safeGraphics,
           'status': {...status},
           if (hardware != null) 'hardware': hardware,
         };
@@ -100,6 +102,49 @@ Future<void> tick(WidgetTester t) async {
 void main() {
   Finder dockTab(int i) =>
       find.descendant(of: find.byType(Dock), matching: find.text(titles[i]));
+  testWidgets('异常启动保护只影响当次玻璃效果，首页不触发驱动探测', (t) async {
+    final api = RegressionDevice()
+      ..safeGraphics = true
+      ..hardware = {'npuPending': true, 'gpuPending': true};
+    await open(t, api);
+    await t.pump(const Duration(seconds: 8));
+    expect(api.hardwareReads, 0);
+    expect(t.widget<Dock>(find.byType(Dock)).glass, isFalse);
+    await t.pumpWidget(const SizedBox());
+    api.safeGraphics = false;
+    await open(t, api);
+    expect(t.widget<Dock>(find.byType(Dock)).glass, isTrue);
+    await t.tap(dockTab(3));
+    await tick(t);
+    expect(api.hardwareReads, greaterThan(0));
+    await t.tap(dockTab(0));
+    await t.pumpAndSettle();
+    final after = api.hardwareReads;
+    await t.pump(const Duration(seconds: 5));
+    expect(api.hardwareReads, after);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('连续相同的硬件探测结果不重复重建底栏，完成后仍更新', (t) async {
+    final api = RegressionDevice()
+      ..hardware = {'npuPending': true, 'npuReady': false};
+    await open(t, api);
+    await t.tap(dockTab(3));
+    await t.pumpAndSettle();
+    final dock = t.widget<Dock>(find.byType(Dock));
+    final reads = api.hardwareReads;
+    api.hardware = {...api.hardware!};
+    await t.pump(const Duration(milliseconds: 600));
+    await t.pump();
+    expect(api.hardwareReads, greaterThan(reads));
+    expect(t.widget<Dock>(find.byType(Dock)), same(dock));
+    api.hardware = {'npuPending': false, 'npuReady': false};
+    await t.pump(const Duration(milliseconds: 600));
+    await t.pumpAndSettle();
+    expect(find.text('NPU: 不可用'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
   testWidgets('探测中不误报 NPU 不可用，回前台后忽略过期硬件回包', (t) async {
     final api = RegressionDevice()
       ..hardware = {'npuPending': true, 'npuReady': false};
@@ -265,6 +310,35 @@ void main() {
       );
     },
   );
+  testWidgets('任务准备时尊重弱动效，暂停也停止进度条循环，随后显示真实进度', (t) async {
+    for (final reduce in [true, false]) {
+      final api = RegressionDevice()..ask(19);
+      api.status.addAll({'pending': '', 'pct': 0, 'paused': !reduce});
+      api.extra = '{"reduceMotionWhileProcessing":$reduce}';
+      await open(t, api);
+      await t.drag(
+        find.byKey(const PageStorageKey('page-2')),
+        const Offset(0, -1050),
+      );
+      await t.pumpAndSettle();
+      double? value() => t
+          .widget<LinearProgressIndicator>(find.byType(LinearProgressIndicator))
+          .value;
+      expect(value(), 0);
+      expect(t.binding.hasScheduledFrame, isFalse);
+      if (!reduce) {
+        api.status['paused'] = false;
+        await t.pump(const Duration(milliseconds: 600));
+        await t.pump();
+        expect(value(), isNull);
+      }
+      api.status['pct'] = 32;
+      await tick(t);
+      expect(value(), .32);
+      await t.pumpWidget(const SizedBox());
+    }
+  });
+
   testWidgets(
     'output rate stays right aligned, speed follows status and never migrates to another tool',
     (t) async {

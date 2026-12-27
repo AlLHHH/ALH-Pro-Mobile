@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>在 Android 手机上放大图片、补帧和提升视频分辨率。模型随包提供，离线可用。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.1.3/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.1.3">1.1.3 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.1.4/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.1.4">1.1.4 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -19,9 +19,9 @@
 
 | 想做什么 | 从哪里开始 | 可以调整什么 |
 | --- | --- | --- |
-| 放大照片或插画 | **图片放大**，先试 2× | 点开「超分模型」菜单，按权重升序可选动漫轻量、写实、实拍（仅限 2×）、动漫、通用、细节、高清、超高清，并标出各模型原名。「超高清」使用 Real-ESRGAN x4plus，选择 2× 或 3× 时会按目标尺寸缩放。模糊图智能修复可自动判断，也可固定预缩比例（纯 2× 模型自动跳过预缩）。支持批量导出 PNG 或 JPG。 |
+| 放大照片或插画 | **图片放大**，先试 2× | 点开「超分模型」菜单，按权重升序可选动漫轻量、写实、实拍（仅限 2×）、动漫、通用、细节、降噪修复、超高清，并标出各模型原名。「超高清」使用 Real-ESRGAN x4plus，选择 2× 或 3× 时会按目标尺寸缩放。模糊图智能修复可自动判断，也可固定预缩比例（纯 2× 模型自动跳过预缩）。支持批量导出 PNG 或 JPG。 |
 | 让运动更连贯 | **视频补帧**，先试 2× 和标准质量 | 默认使用 RIFE，也可手动切换到 ALH Frame 5.1。动画素材可按需开启去重复帧、转场判定。质量控制补帧算法，导出质量控制成片压缩。 |
-| 提高视频分辨率 | **视频超分**，默认通用，可选动漫轻量、写实、实拍（仅限 2×）、动漫、通用、细节、高清 | 2×、3×、4× 逐帧放大（实拍仅限 2×）。默认自动分块、保留音频，导出质量为「高」。 |
+| 提高视频分辨率 | **视频超分**，默认通用，可选动漫轻量、写实、实拍（仅限 2×）、动漫、通用、细节、降噪修复 | 2×、3×、4× 逐帧放大（实拍仅限 2×）。默认自动分块、保留音频，导出质量为「高」。 |
 
 ### 动漫素材怎么选
 
@@ -65,16 +65,16 @@
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.1.3 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.1.4 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.1.3 大小为 261,671,862 字节。安装包增大主要来自新增的 ARM64 推理运行库。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.1.4 大小为 302,258,966 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `c16dc9ec5a2b97cbd270c478a27b46e20c00f8339a8402c06466d91eeca7a2d6` |
+| APK 文件 | `52a34667b60b8850fb136bc3425b61ea3e9e322276d6d2cefc09c7602d6fc13a` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

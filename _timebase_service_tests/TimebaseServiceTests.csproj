@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <RootNamespace>ALH.TimebaseServiceTests</RootNamespace>
+    <AssemblyName>ALH.TimebaseServiceTests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- 直接链接生产纯时间轴源码做行为测试（不复制实现） -->
+    <Compile Include="..\ALHProMobile\Services\FrameTimebase.cs" Link="Production\FrameTimebase.cs" />
+  </ItemGroup>
+</Project>

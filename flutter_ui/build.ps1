@@ -5,6 +5,11 @@ if (!$env:ANDROID_HOME -or !$env:JAVA_HOME) { throw 'Set ANDROID_HOME and JAVA_H
 $env:ANDROID_SDK_ROOT=$env:ANDROID_HOME
 $env:PATH="$env:FLUTTER_ROOT\bin;$env:JAVA_HOME\bin;$env:PATH"
 $env:FLUTTER_SUPPRESS_ANALYTICS='true'
+# Prefer the optional per-user Android SDK installation without replacing the
+# .NET SDK used for the desktop or classic MAUI builds.
+$dotnet = 'dotnet'
+$androidDotnet = Join-Path $env:USERPROFILE '.dotnet\alh-android9\dotnet.exe'
+if (Test-Path -LiteralPath $androidDotnet) { $dotnet = $androidDotnet }
 $architectures = if ($Arch -eq 'universal') { @('arm64','arm','x64') } else { @($Arch) }
 $target="android-$(@($architectures)[0])"
 $abi=@{arm64='arm64-v8a';arm='armeabi-v7a';x64='x86_64'}
@@ -28,6 +33,39 @@ $bundleNpu=(!$NoQnnRuntime) -and ($architectures -contains 'arm64')
 function Assert-Sha256([string]$Path,[string]$Expected,[string]$Label){
   $actual=(certutil -hashfile $Path SHA256 | Select-Object -Skip 1 -First 1).Replace(' ','').ToUpperInvariant()
   if($actual -ne $Expected){ throw "Unexpected $Label digest: $actual" }
+}
+function Assert-AndroidPageAlignment([IO.Compression.ZipArchive]$Archive) {
+  # Inspect the packaged CPU binaries. QNN Skel files run on the DSP.
+  foreach($entry in $Archive.Entries) {
+    if ($entry.FullName -notmatch '^lib/(arm64-v8a|x86_64)/(.+\.so)$') { continue }
+    if ($Matches[2] -match '^libQnnHtpV\d+Skel\.so$') { continue }
+    $machine = if ($Matches[1] -eq 'arm64-v8a') { 183 } else { 62 }
+    $reader = [IO.BinaryReader]::new($entry.Open())
+    try {
+      $header = $reader.ReadBytes(64)
+      if ($header.Length -ne 64 -or [BitConverter]::ToUInt32($header,0) -ne 0x464c457f -or
+          $header[4] -ne 2 -or $header[5] -ne 1 -or [BitConverter]::ToUInt16($header,18) -ne $machine) {
+        throw "Invalid 64-bit native library $($entry.FullName)"
+      }
+      $offset = [BitConverter]::ToUInt64($header,32)
+      $size = [BitConverter]::ToUInt16($header,54)
+      $count = [BitConverter]::ToUInt16($header,56)
+      if ($offset -lt 64 -or $offset -gt 65536 -or $size -ne 56) { throw "Invalid ELF table $($entry.FullName)" }
+      [void]$reader.ReadBytes([int]$offset - 64)
+      $loads = 0
+      for($i=0;$i -lt $count;$i++) {
+        $segment = $reader.ReadBytes($size)
+        if ([BitConverter]::ToUInt32($segment,0) -ne 1) { continue }
+        $loads++
+        $alignment = [BitConverter]::ToUInt64($segment,48)
+        if ($alignment -lt 16384 -or
+            ([BitConverter]::ToUInt64($segment,8) % 16384) -ne ([BitConverter]::ToUInt64($segment,16) % 16384)) {
+          throw "Incompatible 16 KiB LOAD segment $($entry.FullName)"
+        }
+      }
+      if (!$loads) { throw "No LOAD segments $($entry.FullName)" }
+    } finally { $reader.Dispose() }
+  }
 }
 function Ensure-Aar([string]$FilePath,[string]$Url,[string]$ExpectedHash,[string]$Label){
   if(!(Test-Path -LiteralPath $FilePath)){
@@ -180,12 +218,13 @@ try {
   }
   $emulator=$architectures -contains 'x64'
   $rid = @(if($Arch -ne 'universal') { "-p:RuntimeIdentifiers=$target" })
-  dotnet publish ..\ALHProMobile\ALHProMobile.csproj -c Release -f net8.0-android -p:FlutterUI=true "-p:AndroidManifest=..\flutter_ui\build\host\AndroidManifest.xml" "-p:FlutterAbi=$($abi[$Arch])" @rid "-p:IncludeEmulatorAbi=$emulator" "-p:AndroidSdkDirectory=$env:ANDROID_HOME" "-p:JavaSdkDirectory=$env:JAVA_HOME" "-p:OutputPath=$base\out\$Arch/" "-p:IntermediateOutputPath=obj\Flutter\$Arch/" -m:1 --nologo -v:q
+  & $dotnet publish ..\ALHProMobile\ALHProMobile.csproj -c Release -f net9.0-android -p:FlutterUI=true "-p:AndroidManifest=..\flutter_ui\build\host\AndroidManifest.xml" "-p:FlutterAbi=$($abi[$Arch])" @rid "-p:IncludeEmulatorAbi=$emulator" "-p:AndroidSdkDirectory=$env:ANDROID_HOME" "-p:JavaSdkDirectory=$env:JAVA_HOME" "-p:OutputPath=$base\out\$Arch/" "-p:IntermediateOutputPath=obj\Flutter9\$Arch/" -m:1 --nologo -v:q
   if($LASTEXITCODE){throw 'Android build failed'}
   $apk=Get-ChildItem "$base\out\$Arch" -Filter '*-Signed.apk' -File -Recurse | Sort-Object LastWriteTime -Descending |Select-Object -First 1
   if(!$apk){throw 'No signed APK'}
   $zip=[IO.Compression.ZipFile]::OpenRead($apk.FullName)
   try {
+    Assert-AndroidPageAlignment $zip
     foreach ($source in $notices) {
       $noticeName = [IO.Path]::GetFileName($source)
       $packed = $zip.GetEntry("assets/flutter_assets/assets/legal/$noticeName")

@@ -129,7 +129,7 @@ void main() {
         '动漫': 'realesr-animevideov3',
         '通用': 'realesr-general-x4v3',
         '细节': '4xLSDIRCompactR3',
-        '高清': 'Real-CUGAN denoise3x',
+        '降噪修复': 'Real-CUGAN denoise3x',
         '超高清': 'Real-ESRGAN x4plus',
       }.entries) {
         final row = find.widgetWithText(ListTile, entry.key);
@@ -177,7 +177,7 @@ void main() {
       expect(api.last['photoModel'], 0);
       expect(find.text('切换通用'), findsNothing);
       await tap(t, '超分模型');
-      await tap(t, '高清');
+      await tap(t, '降噪修复');
       expect(api.last['photoModel'], 3);
     },
   );
@@ -201,7 +201,7 @@ void main() {
         await t.pumpAndSettle();
         expect(
           api.prefs['photoModel'],
-          ['通用', '动漫', '细节', '高清', '超高清', '动漫轻量', '写实', '实拍'].indexOf(label),
+          ['通用', '动漫', '细节', '降噪修复', '超高清', '动漫轻量', '写实', '实拍'].indexOf(label),
         );
         expect(api.prefs['videoModel'], 1);
         if (label != '超高清') {

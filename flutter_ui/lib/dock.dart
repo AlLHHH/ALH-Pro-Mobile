@@ -8,6 +8,7 @@ import 'dock_lens.dart';
 import 'dock_metrics.dart';
 import 'kyant_dock.dart';
 import 'dock_glass.dart';
+import 'widgets.dart' show BounceMotion;
 
 class Dock extends StatefulWidget {
   const Dock({
@@ -30,21 +31,24 @@ class Dock extends StatefulWidget {
 double filterDockSpeed(double previous, double delta, double seconds) {
   final dt = seconds.clamp(.001, .05);
   final rate = delta / dt;
-  final target = rate / math.sqrt(rate * rate + 25);
-  return previous + (target - previous) * (1 - math.exp(-dt / .052));
+  final target = rate / math.sqrt(rate * rate + 20.25);
+  return previous + (target - previous) * (1 - math.exp(-dt / .040));
 }
 
 class _DockState extends State<Dock> with TickerProviderStateMixin {
   static const height = DockMetrics.height, inset = DockMetrics.inset;
   static const minTapLift = .58;
   late final press = AnimationController(vsync: this);
+  // Give the rim its own press response without moving the shadow or hit area.
+  late final edge = AnimationController.unbounded(vsync: this);
   late final position = AnimationController.unbounded(
     vsync: this,
     value: widget.selected.toDouble(),
   );
   late final highlight = ValueNotifier<int>(widget.selected);
-  final speed = ValueNotifier<double>(0);
-  late final motion = Listenable.merge([position, press, speed]);
+  static const stopped = (direction: 0.0, travel: 0.0);
+  final speed = ValueNotifier(stopped);
+  late final motion = Listenable.merge([position, press, speed, edge]);
 
   @override
   void initState() {
@@ -72,7 +76,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
   late final Ticker flow = createTicker(_advance);
   Duration _lastTime = Duration.zero;
   double _lastPlace = 0;
-  bool still = false, dragging = false, glass = false;
+  bool still = false, dragging = false, glass = false, bounce = false;
   bool get animateGlass => glass && !still;
   int? pointer;
   Offset origin = Offset.zero;
@@ -90,6 +94,14 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
 
   void _applyPreferences() {
     glass = widget.glass && !MediaQuery.highContrastOf(context);
+    final wasBouncing = bounce;
+    bounce = animateGlass && BounceMotion.of(context);
+    if (!bounce) {
+      edge.value = 0;
+    } else if (!wasBouncing) {
+      edge.value = press.value;
+      if (press.isAnimating) _stretch(press.status == AnimationStatus.forward);
+    }
     if (!animateGlass) {
       _stopFlow();
       press.value = 0;
@@ -115,13 +127,14 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     speed.dispose();
     position.dispose();
     highlight.dispose();
+    edge.dispose();
     press.dispose();
     super.dispose();
   }
 
   void _stopFlow() {
     flow.stop();
-    speed.value = 0;
+    speed.value = stopped;
   }
 
   void _track() {
@@ -131,7 +144,10 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
         (pointer == null && press.isDismissed && !press.isAnimating)) {
       return;
     }
-    _lastTime = Duration.zero;
+    // Ticker's first callback has zero elapsed time. Use one refresh period
+    // for the displacement already delivered before that first vsync.
+    final hz = View.of(context).display.refreshRate;
+    _lastTime = Duration(microseconds: -(1e6 / (hz >= 1 ? hz : 60)).round());
     _lastPlace = position.value;
     flow.start();
   }
@@ -143,11 +159,14 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     final delta = dragging ? position.value - _lastPlace : 0.0;
     _lastPlace = position.value;
     _lastTime = time;
-    final value = filterDockSpeed(speed.value, delta, dt);
-    if (delta.abs() < .0001 && value.abs() < .004) {
+    // A reversal changes the leading edge without briefly collapsing the
+    // lens. Its stretch follows distance, independently of signed motion.
+    final direction = filterDockSpeed(speed.value.direction, delta, dt);
+    final travel = filterDockSpeed(speed.value.travel, delta.abs(), dt);
+    if (delta.abs() < .0001 && travel < .004) {
       _stopFlow();
     } else {
-      speed.value = value;
+      speed.value = (direction: direction, travel: travel);
     }
   }
 
@@ -170,6 +189,12 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
       position.value = to.toDouble();
       return;
     }
+    // Carry a forward swipe into the snap. If the nearest slot is behind
+    // the finger, ease into the reversal instead of immediately snapping back.
+    final toward = ((to - position.value).sign * speed.value.direction).clamp(
+      0.0,
+      1.0,
+    );
     position.animateTo(
       to.toDouble(),
       duration: Duration(
@@ -178,7 +203,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
             : (188 + 32 * distance).round().clamp(190, 280),
       ),
       curve: snap
-          ? const Cubic(.25, .14, .27, 1)
+          ? Cubic(.30, .36 * toward, .34, 1)
           : const Cubic(.23, .42, .25, 1),
     );
   }
@@ -203,7 +228,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     }
     if (animateGlass) {
       _lift();
-      if (speed.value != 0) _track();
+      if (speed.value != stopped) _track();
     }
   }
 
@@ -250,8 +275,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
         ? position.value.round()
         : goal;
     final snap = dragging && !cancel;
-    // Keep the last drag shape. Its stretch now decays with the same spring
-    // as the lift instead of widening vertically as soon as the finger lifts.
+    // Freeze the last drag speed so a flick carries its stretch into release.
     flow.stop();
     pointer = null;
     dragging = false;
@@ -260,7 +284,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     if (!cancel) widget.onSelect(index);
   }
 
-  // Critical damping keeps the silhouette and its optical effects in phase.
+  // Critical damping keeps the lift, shadow and refraction in phase.
   // Retarget with the current velocity, including on a mid-return re-press.
   SpringSimulation _spring(double target, double rate) => SpringSimulation(
     SpringDescription(mass: 1, stiffness: rate * rate, damping: 2 * rate),
@@ -271,8 +295,36 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     snapToEnd: true,
   );
 
-  void _lift() => press.animateWith(_spring(1, 36));
-  void _release() => press.animateBackWith(_spring(0, 21));
+  void _stretch(bool lifting) {
+    if (!bounce) return;
+    // Keep the springy press. On release, match the lift's critically damped
+    // return, retaining velocity across short taps and mid-return re-grabs.
+    final rate = lifting ? 43.0 : 22.5;
+    edge.animateWith(
+      SpringSimulation(
+        SpringDescription.withDampingRatio(
+          mass: 1,
+          stiffness: rate * rate,
+          ratio: lifting ? .43 : 1.0,
+        ),
+        edge.value,
+        lifting ? 1 : 0,
+        edge.velocity,
+        tolerance: const Tolerance(distance: .002, velocity: .065),
+        snapToEnd: true,
+      ),
+    );
+  }
+
+  void _lift() {
+    _stretch(true);
+    press.animateWith(_spring(1, 36));
+  }
+
+  void _release() {
+    _stretch(false);
+    press.animateBackWith(_spring(0, 21));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -382,20 +434,25 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                         builder: (ctx, labels) {
                           final depth = glass ? press.value : 0.0;
                           final center = inset + (position.value + .5) * step;
-                          final bend = speed.value * depth;
-                          final travel = bend.abs();
+                          final bend = speed.value.direction * depth;
+                          final travel = speed.value.travel;
                           final lift = DockMetrics.lift * depth;
+                          // The horizontal spring carries both the press and
+                          // the flick. The centre still follows the finger 1:1.
+                          final expansion = bounce
+                              ? edge.value.clamp(0.0, 1.26)
+                              : depth;
+                          final stretch =
+                              DockMetrics.lift / DockMetrics.lensHeight +
+                              (bounce ? .19 : .13) * travel;
                           final w = math.min(
-                            math.max(
-                              1.0,
-                              step *
-                                  (1 +
-                                      lift / DockMetrics.lensHeight +
-                                      .13 * travel),
-                            ),
+                            math.max(1.0, step * (1 + stretch * expansion)),
                             2 * (math.min(center, width - center) + 10 * depth),
                           );
-                          final h = DockMetrics.lensHeight + lift - travel * 7;
+                          final h =
+                              DockMetrics.lensHeight +
+                              lift -
+                              travel * depth * (bounce ? 8.0 : 7.0);
                           final rect = Rect.fromCenter(
                             center: Offset(center, height / 2),
                             width: w,
@@ -453,6 +510,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                               pixelRatio: ratio,
                               rect: rect,
                               pressure: depth,
+                              bend: bounce ? bend : 0,
                               dark: dark,
                               fallback: fallback,
                             );

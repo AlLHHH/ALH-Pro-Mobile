@@ -186,7 +186,7 @@ public static class UpscaleService
 		new UpscaleModel
 		{
 			Key = "cugan-up4x-denoise3x",
-			Label = "高清修复 Real-CUGAN denoise3x",
+			Label = "降噪修复 Real-CUGAN denoise3x",
 			NcnnParam = "models/upx/realesr_cugan_up4x_denoise3x.ncnn.param",
 			NcnnBin = "models/upx/realesr_cugan_up4x_denoise3x.ncnn.bin",
 			X2Param = "models/upx/realesr_cugan_up2x_denoise3x.ncnn.param",

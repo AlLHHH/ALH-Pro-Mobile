@@ -356,9 +356,9 @@ void main() {
     }
   });
   test('model menus are ordered ascending by weight size with light anime above anime', () {
-    expect(photoModelOptions, ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清', '超高清']);
+    expect(photoModelOptions, ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '降噪修复', '超高清']);
     expect(photoModelValues, [5, 6, 7, 1, 0, 2, 3, 4]);
-    expect(videoModelOptions, ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清']);
+    expect(videoModelOptions, ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '降噪修复']);
     expect(videoModelValues, [3, 5, 6, 1, 0, 2, 7]);
     expect(
       photoModelOptions.indexOf('动漫轻量'),
@@ -399,7 +399,7 @@ void main() {
       await t.tap(find.text('视频超分').last);
       await t.pumpAndSettle();
       expect(find.byTooltip('超分模型说明'), findsOneWidget);
-      for (final option in {'动漫轻量': 3, '写实': 5, '实拍': 6, '细节': 2, '高清': 7}.entries) {
+      for (final option in {'动漫轻量': 3, '写实': 5, '实拍': 6, '细节': 2, '降噪修复': 7}.entries) {
         await t.tap(find.text('超分模型'));
         await t.pumpAndSettle();
         await t.tap(find.widgetWithText(ListTile, option.key));

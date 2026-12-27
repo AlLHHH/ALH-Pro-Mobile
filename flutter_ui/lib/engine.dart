@@ -24,7 +24,7 @@ const smartOptions = ['保守', '均衡', '激进'];
 const smartValues = [2, 0, 1];
 // 超分模型显示顺序严格按主权重(.bin)字节数升序排列，同时确保「动漫轻量」在「动漫」之前；
 // values 保持既有持久化 ID 不变，避免老版本用户设置错位。
-const photoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清', '超高清'];
+const photoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '降噪修复', '超高清'];
 const photoModelDetails = [
   'ArtCNN C4F32_DS',
   'NomosUni SPAN',
@@ -37,7 +37,7 @@ const photoModelDetails = [
 ];
 const photoModelValues = [5, 6, 7, 1, 0, 2, 3, 4];
 const photoModelBadges = [null, null, '仅限2×', null, null, null, null, null];
-const videoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '高清'];
+const videoModelOptions = ['动漫轻量', '写实', '实拍', '动漫', '通用', '细节', '降噪修复'];
 const videoModelDetails = [
   'ArtCNN C4F32_DS',
   'NomosUni SPAN',

@@ -5,6 +5,9 @@ internal static class ExitReason
     internal static bool Matches(int pid, long start, int exitPid, long timestamp)
         => pid > 0 && pid == exitPid && start > 0 && timestamp >= start;
 
+    internal static bool StartupFailure(int pid, long start, int exitPid, long timestamp, int reason)
+        => reason is 4 or 5 or 6 && Matches(pid, start, exitPid, timestamp) && timestamp - start <= 15000;
+
     internal static string Summary(int code, string reason) => code switch
     {
         3 => "系统内存不足",

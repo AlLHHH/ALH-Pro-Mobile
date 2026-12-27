@@ -196,6 +196,9 @@ void main() {
       expect(installedNotes('1.1.3'), contains('NPU 硬件推理'));
       expect(installedNotes('1.1.3'), contains('液态玻璃 V2'));
       expect(installedNotes('1.1.3'), contains('sleepMs'));
+      expect(installedNotes('1.1.4'), contains('降噪修复'));
+      expect(stable('v1.1.4').newerThan('1.1.3'), isTrue);
+      expect(stable('v1.1.4').newerThan('1.1.4'), isFalse);
       expect(installedNotes('2.0.0'), isNot(contains('超高清')));
     },
   );
@@ -222,6 +225,19 @@ void main() {
       expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
     },
   );
+  testWidgets('1.1.4 shows its own local notes before GitHub catches up', (
+    t,
+  ) async {
+    final d = UpdateDevice()
+      ..version = '1.1.4'
+      ..showChanges = true
+      ..release = stable('v1.1.3');
+    await launch(t, d);
+    expect(find.text('更新详情  1.1.4'), findsOneWidget);
+    expect(find.textContaining('精简启动流程', findRichText: true), findsWidgets);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
   testWidgets('1.1.3 shows its local notes once', (t) async {
     final d = UpdateDevice()
       ..version = '1.1.3'

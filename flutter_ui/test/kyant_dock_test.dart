@@ -20,6 +20,7 @@ void main() {
   Widget fixture({
     double progress = 0,
     double x = 40,
+    double bend = 0,
     double pixelRatio = 2,
     Color page = Colors.red,
   }) => MaterialApp(
@@ -49,6 +50,7 @@ void main() {
                   height: 48 + 12 * progress,
                 ),
                 pressure: progress,
+                bend: bend,
                 dark: false,
                 fallback: const ColoredBox(key: fallback, color: Colors.blue),
               ),
@@ -109,6 +111,27 @@ void main() {
     expect(frames.length, count);
     await t.pumpWidget(const SizedBox());
     expect(closed, [42]);
+  });
+
+  testWidgets('同一位置转向时刷新原生轮廓与高光，不重传背景和符号', (t) async {
+    final frames = <Map>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'open') return 307;
+      if (call.method == 'frame') frames.add(call.arguments);
+      return true;
+    });
+    await t.pumpWidget(fixture(x: 140, progress: 1));
+    await drain(t, () => frames.length == 1);
+    for (final bend in [.65, -.65, 0.0]) {
+      await t.pumpWidget(fixture(x: 140, progress: 1, bend: bend));
+      await t.pump();
+      expect(frames.last['bend'], bend);
+      expect(frames.last['x'], 140);
+      expect(frames.last.containsKey('page'), isFalse);
+      expect(frames.last.containsKey('symbols'), isFalse);
+    }
+    expect(frames, hasLength(4));
+    await t.pumpWidget(const SizedBox());
   });
 
   testWidgets('仅放大和归位也在构建期发送，忙时合并为最新静止帧', (t) async {
@@ -300,6 +323,28 @@ void main() {
     open.complete(11);
     await t.pumpAndSettle();
     expect(closed, [11]);
+  });
+
+  testWidgets('高密度设备限制符号缓冲，原生绘制超时安全回退', (t) async {
+    final draw = Completer<bool>();
+    final calls = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call.method);
+      if (call.method == 'open') {
+        expect(call.arguments, {'width': 1040, 'height': 273});
+        return 77;
+      }
+      if (call.method == 'frame') return draw.future;
+      return null;
+    });
+    await t.pumpWidget(fixture(pixelRatio: 5));
+    await drain(t, () => calls.contains('frame'));
+    await t.pump(const Duration(seconds: 4));
+    draw.complete(true);
+    await t.pumpAndSettle();
+    expect(find.byKey(fallback), findsOneWidget);
+    expect(calls, ['open', 'frame', 'close']);
+    await t.pumpWidget(const SizedBox());
   });
 
   testWidgets('无原生支持保留兼容层，渲染失败后关闭纹理且停止重试', (t) async {

@@ -166,39 +166,31 @@ public static class BlurPreScalePolicy
         }
 
         int n = checked(pw * ph);
-        int paddedStride = pw + PreviewRadius * 2;
-        int paddedHeight = ph + PreviewRadius * 2;
-        int paddedLen = checked(paddedStride * paddedHeight);
+        const int r = PreviewRadius;
+        int ps = pw + r * 2;
+        int paddedLen = checked(ps * (ph + r * 2));
 
-        float[]? src = null;
         float[]? pad = null;
-        float[]? tmpPad = null;
         float[]? gm = null;
         float[]? lapAbs = null;
-        float[]? ratios = null;
         int[]? hist = null;
-        int[]? xMap = null;
-        int[]? yMap = null;
         try
         {
-            src = ArrayPool<float>.Shared.Rent(n);
             pad = ArrayPool<float>.Shared.Rent(paddedLen);
-            tmpPad = ArrayPool<float>.Shared.Rent(paddedLen);
-            gm = ArrayPool<float>.Shared.Rent(n);
-            lapAbs = ArrayPool<float>.Shared.Rent(n);
+            gm = ArrayPool<float>.Shared.Rent(paddedLen);
+            lapAbs = ArrayPool<float>.Shared.Rent(paddedLen);
             hist = ArrayPool<int>.Shared.Rent(GmHistogramBins);
-            xMap = ArrayPool<int>.Shared.Rent(paddedStride);
-            yMap = ArrayPool<int>.Shared.Rent(paddedHeight);
-            for (int x = 0; x < paddedStride; x++)
-                xMap[x] = Reflect101(x - PreviewRadius, pw);
-            for (int y = 0; y < paddedHeight; y++)
-                yMap[y] = Reflect101(y - PreviewRadius, ph);
 
             // 1) build preview (bilinear center-aligned when downscaling)
             if (pw == width && ph == height)
             {
-                for (int i = 0; i < n; i++)
-                    src[i] = gray[i];
+                for (int y = 0; y < ph; y++)
+                {
+                    int dstRow = (y + r) * ps + r;
+                    int srcRow = y * pw;
+                    for (int x = 0; x < pw; x++)
+                        pad[dstRow + x] = gray[srcRow + x];
+                }
             }
             else
             {
@@ -228,7 +220,7 @@ public static class BlurPreScalePolicy
                     float ty = (float)(fy - y0);
                     int row0 = y0 * width;
                     int row1 = y1 * width;
-                    int dstRow = y * pw;
+                    int dstRow = (y + r) * ps + r;
                     for (int x = 0; x < pw; x++)
                     {
                         int x0 = x0s[x];
@@ -240,27 +232,24 @@ public static class BlurPreScalePolicy
                         float v11 = gray[row1 + x1];
                         float top = v00 + (v10 - v00) * tx;
                         float bot = v01 + (v11 - v01) * tx;
-                        src[dstRow + x] = top + (bot - top) * ty;
+                        pad[dstRow + x] = top + (bot - top) * ty;
                     }
                 }
             }
 
             // 2) fill padded preview with reflect101 (matches OpenCV BORDER_REFLECT_101)
-            FillPaddedMapped(src, pw, ph, pad!, paddedStride, xMap!, yMap!);
+            FillReflectBorder(pad, pw, ph, ps);
 
             // 3) Sobel + Laplacian ksize=3 on preview; build gm histogram inline for P97
-            Array.Clear(hist!, 0, GmHistogramBins);
+            Array.Clear(hist, 0, GmHistogramBins);
             float maxGm = 0f;
-            int r = PreviewRadius;
-            int ps = paddedStride;
             for (int y = 0; y < ph; y++)
             {
                 int basePad = (y + r) * ps + r;
-                int baseOut = y * pw;
                 for (int x = 0; x < pw; x++)
                 {
                     int c = basePad + x;
-                    float nw = pad![c - ps - 1];
+                    float nw = pad[c - ps - 1];
                     float nn = pad[c - ps];
                     float ne = pad[c - ps + 1];
                     float ww = pad[c - 1];
@@ -273,14 +262,13 @@ public static class BlurPreScalePolicy
                     float gy = (sw + 2f * ss + se) - (nw + 2f * nn + ne);
                     float m = MathF.Sqrt(gx * gx + gy * gy);
                     float l = MathF.Abs(2f * (nw + ne + sw + se) - 8f * cc);
-                    int idx = baseOut + x;
-                    gm![idx] = m;
-                    lapAbs![idx] = l;
+                    gm[c] = m;
+                    lapAbs[c] = l;
                     if (m > maxGm) maxGm = m;
                     int b = (int)(m * GmHistogramScale);
                     if (b < 0) b = 0;
                     else if (b >= GmHistogramBins) b = GmHistogramBins - 1;
-                    hist![b]++;
+                    hist[b]++;
                 }
             }
 
@@ -306,20 +294,20 @@ public static class BlurPreScalePolicy
                 threshold = Math.Max(8f, maxGm * 0.4f);
 
             // 4) gaussian smooth gm and |lap| only at P97 strong-edge mask pixels (7x7 sigma=1 kernel)
-            FillPaddedMapped(gm!, pw, ph, pad!, paddedStride, xMap!, yMap!);
-            FillPaddedMapped(lapAbs!, pw, ph, tmpPad!, paddedStride, xMap!, yMap!);
+            FillReflectBorder(gm, pw, ph, ps);
+            FillReflectBorder(lapAbs, pw, ph, ps);
             float[] k7 = Kernel7x7;
-            ratios = ArrayPool<float>.Shared.Rent(n);
+            // The gradients are complete. Reuse the preview for up to pw * ph ratios.
+            float[] ratios = pad;
             int count = 0;
             for (int y = 0; y < ph; y++)
             {
-                int row = y * pw;
                 int basePad = (y + r) * ps + r;
                 for (int x = 0; x < pw; x++)
                 {
-                    if (gm![row + x] <= threshold)
-                        continue;
                     int c = basePad + x;
+                    if (gm[c] <= threshold)
+                        continue;
                     float gmS = 0f;
                     float lapS = 0f;
                     int kk = 0;
@@ -329,8 +317,8 @@ public static class BlurPreScalePolicy
                         for (int dx = 0; dx < 7; dx++)
                         {
                             float wgt = k7[kk++];
-                            gmS += pad![pr + dx] * wgt;
-                            lapS += tmpPad![pr + dx] * wgt;
+                            gmS += gm[pr + dx] * wgt;
+                            lapS += lapAbs[pr + dx] * wgt;
                         }
                     }
                     float d = lapS < 0.001f ? 0.001f : lapS;
@@ -356,15 +344,10 @@ public static class BlurPreScalePolicy
         }
         finally
         {
-            if (src != null) ArrayPool<float>.Shared.Return(src);
             if (pad != null) ArrayPool<float>.Shared.Return(pad);
-            if (tmpPad != null) ArrayPool<float>.Shared.Return(tmpPad);
             if (gm != null) ArrayPool<float>.Shared.Return(gm);
             if (lapAbs != null) ArrayPool<float>.Shared.Return(lapAbs);
-            if (ratios != null) ArrayPool<float>.Shared.Return(ratios);
             if (hist != null) ArrayPool<int>.Shared.Return(hist);
-            if (xMap != null) ArrayPool<int>.Shared.Return(xMap);
-            if (yMap != null) ArrayPool<int>.Shared.Return(yMap);
         }
     }
 
@@ -378,16 +361,28 @@ public static class BlurPreScalePolicy
         return m;
     }
 
-    private static void FillPaddedMapped(float[] src, int pw, int ph, float[] pad, int ps, int[] xMap, int[] yMap)
+    private static void FillReflectBorder(float[] data, int width, int height, int stride)
     {
-        int r = PreviewRadius;
-        int hp = ph + r * 2;
-        for (int y = 0; y < hp; y++)
+        const int r = PreviewRadius;
+        // Take all samples from the interior, even for strips narrower than r.
+        for (int d = 0; d < r; d++)
         {
-            int srcRow = yMap[y] * pw;
-            int dstRow = y * ps;
-            for (int x = 0; x < ps; x++)
-                pad[dstRow + x] = src[srcRow + xMap[x]];
+            int left = r + Reflect101(d - r, width);
+            int right = r + Reflect101(width + d, width);
+            for (int y = 0; y < height; y++)
+            {
+                int row = (y + r) * stride;
+                data[row + d] = data[row + left];
+                data[row + r + width + d] = data[row + right];
+            }
+        }
+        // The full rows now include both reflected corners.
+        for (int d = 0; d < r; d++)
+        {
+            int top = (r + Reflect101(d - r, height)) * stride;
+            int bottom = (r + Reflect101(height + d, height)) * stride;
+            Array.Copy(data, top, data, d * stride, stride);
+            Array.Copy(data, bottom, data, (r + height + d) * stride, stride);
         }
     }
 
@@ -508,7 +503,7 @@ public static class BlurPreScalePolicy
         int minSide = Math.Min(srcW, srcH);
         string modelAdvice = severity == BlurSeverity.None
             ? ""
-            : "检测到画面糊/过采样：建议使用「通用 general-x4v3」或「高清修复 (Real-CUGAN up4x-denoise3x)」；如当前为「细节 LSDIR CompactR3」请切换，避免过锐锯齿。";
+            : "检测到画面糊/过采样：建议使用「通用 general-x4v3」或「降噪修复 (Real-CUGAN up4x-denoise3x)」；如当前为「细节 LSDIR CompactR3」请切换，避免过锐锯齿。";
 
         // 无先缩的通用输出（仍遵守 App 4096/内存安全上限）
         BlurPreScalePlan BuildDirect(string message, bool suggestPreScale = false, double suggestedPre = 1.0, BlurRepairMode suggestedMode = BlurRepairMode.Auto)
@@ -592,7 +587,7 @@ public static class BlurPreScalePolicy
 
     /// <summary>
     /// 命中糊图/略糊时，根据当前模型给 UI 的联动建议；清晰图返回空串。
-    /// 特别是当前选用 LSDIR 时，明确建议切「通用」或「高清修复 (Real-CUGAN)」。
+    /// 特别是当前选用 LSDIR 时，明确建议切「通用」或「降噪修复 (Real-CUGAN)」。
     /// </summary>
     public static string ModelAdviceFor(BlurPreScalePlan plan, BlurModelKind currentModel)
     {
@@ -600,10 +595,10 @@ public static class BlurPreScalePolicy
             return "";
         return currentModel switch
         {
-            BlurModelKind.Lsdir => "当前「细节 LSDIR CompactR3」在糊图上容易过锐出锯齿，建议切换为「通用 general-x4v3」或「高清修复 Real-CUGAN」。",
-            BlurModelKind.Anime => "当前「动漫 animevideov3」会涂抹实拍/3D 糊图，建议切换为「通用 general-x4v3」或「高清修复 Real-CUGAN」。",
-            BlurModelKind.General => "当前「通用 general-x4v3」可用于糊图修复；如追求更高清晰度可尝试「高清修复 Real-CUGAN」。",
-            BlurModelKind.RealCugan => "当前「高清修复 Real-CUGAN」适合糊图/去噪修复。",
+            BlurModelKind.Lsdir => "当前「细节 LSDIR CompactR3」在糊图上容易过锐出锯齿，建议切换为「通用 general-x4v3」或「降噪修复 Real-CUGAN」。",
+            BlurModelKind.Anime => "当前「动漫 animevideov3」会涂抹实拍/3D 糊图，建议切换为「通用 general-x4v3」或「降噪修复 Real-CUGAN」。",
+            BlurModelKind.General => "当前「通用 general-x4v3」可用于糊图修复；如有明显压缩噪点可尝试「降噪修复 Real-CUGAN」。",
+            BlurModelKind.RealCugan => "当前「降噪修复 Real-CUGAN」适合糊图/去噪修复。",
             _ => "",
         };
     }

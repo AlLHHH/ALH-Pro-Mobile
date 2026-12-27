@@ -59,7 +59,12 @@ public final class FlutterHome extends FlutterActivity {
         super.onCreate(savedInstanceState);
         // Android 12+ otherwise fades out the same mark that Flutter is about
         // to animate. Hand it off on the first drawn frame, without a timer.
-        if (Build.VERSION.SDK_INT >= 31) SplashHandoff.install(this);
+        if (Build.VERSION.SDK_INT >= 31) {
+            try { SplashHandoff.install(this); }
+            catch (RuntimeException | LinkageError error) {
+                Log.w("ALH", "Using system splash transition", error);
+            }
+        }
     }
 
     @android.annotation.TargetApi(31)
@@ -68,7 +73,10 @@ public final class FlutterHome extends FlutterActivity {
             activity.getSplashScreen().setOnExitAnimationListener(
                 new android.window.SplashScreen.OnExitAnimationListener() {
                     @Override public void onSplashScreenExit(android.window.SplashScreenView view) {
-                        view.remove();
+                        try { view.remove(); }
+                        catch (RuntimeException | LinkageError error) {
+                            Log.w("ALH", "Splash already detached", error);
+                        }
                     }
                 });
         }
@@ -139,13 +147,11 @@ public final class FlutterHome extends FlutterActivity {
                             @Override public void onDisplayAdded(int displayId) { }
                             @Override public void onDisplayRemoved(int displayId) {
                                 if (!refreshActive) return;
-                                Display display = activeDisplay();
-                                if (display != null && display.getDisplayId() == displayId) updateRefreshRate("displayRemoved");
+                                updateRefreshRate("displayRemoved");
                             }
                             @Override public void onDisplayChanged(int displayId) {
                                 if (!refreshActive) return;
-                                Display display = activeDisplay();
-                                if (display != null && display.getDisplayId() == displayId) updateRefreshRate("display");
+                                updateRefreshRate("display");
                             }
                         };
                     }
@@ -267,7 +273,14 @@ public final class FlutterHome extends FlutterActivity {
     }
 
     @Override public void configureFlutterEngine(FlutterEngine engine) {
-        if (Build.VERSION.SDK_INT >= 33) kyantDock = new KyantDock(engine);
+        if (Build.VERSION.SDK_INT >= 33) {
+            try {
+                ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+                if (manager == null || !manager.isLowRamDevice()) kyantDock = new KyantDock(engine);
+            } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+                Log.w("ALH", "Using Flutter dock", error);
+            }
+        }
         bridge = new MethodChannel(engine.getDartExecutor().getBinaryMessenger(), CHANNEL);
         bridge.setMethodCallHandler(new MethodChannel.MethodCallHandler(){ public void onMethodCall(io.flutter.plugin.common.MethodCall call, MethodChannel.Result reply) {
             try {

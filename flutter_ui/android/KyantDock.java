@@ -55,7 +55,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 if (session == null) reply.error("closed", "Texture closed", null);
                 else session.frame(call, reply);
             } else reply.notImplemented();
-        } catch (RuntimeException | LinkageError error) {
+        } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
             Log.w(TAG, "Unable to initialize Backdrop", error);
             reply.error("kyant", error.toString(), null);
         }
@@ -84,7 +84,8 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 output.setCallback(this);
                 thread.start();
                 render = new Handler(thread.getLooper());
-            } catch (RuntimeException | LinkageError error) {
+            } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
+                if (thread.isAlive()) thread.quitSafely();
                 output.release();
                 throw error;
             }
@@ -118,7 +119,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                         }
                         complete(reply, true, null);
                     } else complete(reply, false, null);
-                } catch (RuntimeException | LinkageError error) {
+                } catch (RuntimeException | LinkageError | OutOfMemoryError error) {
                     Log.w(TAG, "Backdrop frame failed", error);
                     complete(reply, false, error);
                 }
@@ -138,9 +139,20 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             output.setCallback(null);
             // Never release the producer while the render thread still owns a canvas.
             render.post(new Runnable() { @Override public void run() {
-                if (layers != null) layers.release();
-                ui.post(new Runnable() { @Override public void run() { output.release(); }});
-                thread.quitSafely();
+                try {
+                    if (layers != null) layers.release();
+                } catch (RuntimeException | LinkageError error) {
+                    Log.w(TAG, "Backdrop cleanup failed", error);
+                } finally {
+                    layers = null;
+                    ui.post(new Runnable() { @Override public void run() {
+                        try { output.release(); }
+                        catch (RuntimeException | LinkageError error) {
+                            Log.w(TAG, "Backdrop surface already detached", error);
+                        }
+                    }});
+                    thread.quitSafely();
+                }
             }});
         }
     }
@@ -161,10 +173,10 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
         // Keep the penumbra inside the texture, including at the edge slots.
         private final RuntimeShader shade = new RuntimeShader(
                 "uniform float2 center; uniform float2 halfBox; uniform float2 unit;\n" +
-                "uniform float strength; uniform float textureWidth;\n" +
+                "uniform float strength; uniform float textureWidth; uniform float2 radii;\n" +
                 "half4 main(float2 pixel) {\n" +
                 "  float2 p = (pixel - center) / unit;\n" +
-                "  float r = min(halfBox.x, halfBox.y);\n" +
+                "  float r = p.x < 0.0 ? radii.x : radii.y;\n" +
                 "  float2 edge = max(abs(p) - (halfBox - r), 0.0);\n" +
                 "  float d = length(edge) - r;\n" +
                 "  float top = smoothstep(-r, r, -p.y);\n" +
@@ -175,6 +187,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 "  return half4(0.0, 0.0, 0.0, strength * amount * smoothstep(0.0, 5.0, margin));\n" +
                 "}");
         private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint brush = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF base = new RectF(), selection = new RectF(), local = new RectF();
@@ -182,11 +195,13 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
         private final PorterDuffColorFilter white = tint(Color.WHITE), black = tint(Color.BLACK);
         private final PorterDuffColorFilter blueLight = tint(0xff0088ff), blueDark = tint(0xff0091ff);
         private final Path shell = new Path(), bubble = new Path();
+        private final Path localRim = new Path();
+        private final float[] corners = new float[8];
         private final Rect bounds;
         private final float dp;
         private Bitmap page, symbols;
         private boolean first = true, trayDirty = true;
-        private float trayPressure = -1, lensPressure = -1;
+        private float trayPressure = -1, lensPressure = -1, lensBend, lightBend;
 
         private static PorterDuffColorFilter tint(int color) {
             return new PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN);
@@ -197,6 +212,11 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             dp = scaleY;
             shade.setFloatUniform("textureWidth", (float) width);
             shadow.setShader(shade);
+            // The gradient is fixed in lens space. Only its pose and opacity change.
+            glow.setShader(new RadialGradient(0, 0, 1, Color.WHITE, 0x00ffffff, Shader.TileMode.CLAMP));
+            highlight.setFloatUniform("angle", (float) (Math.PI / 4));
+            highlight.setFloatUniform("falloff", 1f);
+            RuntimeShaderKt.asAndroidRuntimeShader(highlight).setColorUniform("color", Color.WHITE);
             for (RenderNode node : new RenderNode[]{backdrop, tray}) {
                 node.setPosition(0, 0, width, height);
             }
@@ -231,14 +251,20 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             if (symbols == null || page == null) throw new IllegalStateException("Missing dock layers");
         }
 
-        // Backdrop Lens.kt uses a negative refraction amount. RenderNodes here span
-        // the entire texture, so the offset is the origin of the individual lens.
+        // Kyant orders the corner radii clockwise from the top left.
+        private void setCorners(com.kyant.backdrop.RuntimeShader shader, RectF box, boolean moving) {
+            float r = Math.min(box.width(), box.height()) * .5f;
+            float left = moving ? corners[0] : r, right = moving ? corners[2] : r;
+            shader.setFloatUniform("size", box.width(), box.height());
+            shader.setFloatUniform("cornerRadii", left, right, right, left);
+        }
+
+        // Backdrop Lens.kt uses a negative refraction amount. The offset is
+        // relative to the RenderNode recording this lens.
         private RenderEffect effect(com.kyant.backdrop.RuntimeShader shader, RectF box,
                                     float height, float amount, boolean dispersion) {
-            float r = Math.min(box.width(), box.height()) * .5f;
-            shader.setFloatUniform("size", box.width(), box.height());
+            setCorners(shader, box, shader == selectionLens);
             shader.setFloatUniform("offset", -box.left, -box.top);
-            shader.setFloatUniform("cornerRadii", r, r, r, r);
             shader.setFloatUniform("refractionHeight", height * dp);
             shader.setFloatUniform("refractionAmount", -amount * dp);
             shader.setFloatUniform("depthEffect", 0f);
@@ -246,23 +272,28 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             return RenderEffect.createRuntimeShaderEffect(RuntimeShaderKt.asAndroidRuntimeShader(shader), "content");
         }
 
-        private void rim(Canvas canvas, RectF box, float opacity) {
+        private void rim(Canvas canvas, RectF box, float opacity, float bend) {
             if (opacity <= 0) return;
-            float r = Math.min(box.width(), box.height()) * .5f;
-            highlight.setFloatUniform("size", box.width(), box.height());
-            highlight.setFloatUniform("cornerRadii", r, r, r, r);
-            highlight.setFloatUniform("angle", (float) (Math.PI / 4));
-            highlight.setFloatUniform("falloff", 1f);
-            RuntimeShader shader = RuntimeShaderKt.asAndroidRuntimeShader(highlight);
-            shader.setColorUniform("color", Color.WHITE);
-            brush.setShader(shader);
+            setCorners(highlight, box, box == selection);
+            if (lightBend != bend) {
+                highlight.setFloatUniform("angle", (float) (Math.PI / 4) + bend * .36f);
+                lightBend = bend;
+            }
+            brush.setShader(RuntimeShaderKt.asAndroidRuntimeShader(highlight));
             brush.setBlendMode(BlendMode.PLUS);
             brush.setAlpha(Math.round(128 * opacity));
             brush.setStyle(Paint.Style.STROKE);
             brush.setStrokeWidth(Math.max(1, .5f * dp));
             canvas.save();
             canvas.translate(box.left, box.top);
-            canvas.drawRoundRect(0, 0, box.width(), box.height(), r, r, brush);
+            if (bend != 0f) {
+                localRim.set(bubble);
+                localRim.offset(-box.left, -box.top);
+                canvas.drawPath(localRim, brush);
+            } else {
+                float r = Math.min(box.width(), box.height()) * .5f;
+                canvas.drawRoundRect(0, 0, box.width(), box.height(), r, r, brush);
+            }
             canvas.restore();
             brush.setShader(null);
             brush.setBlendMode(BlendMode.SRC_OVER);
@@ -277,8 +308,12 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 return;
             }
             float slot = (bounds.width() - 36 * dpX) / 4;
+            // Scaled symbols are recorded only in the cropped lens node.
+            // Include its one-pixel border and the floor/ceil rounding margin.
+            float reach = slot * .5f * scale + 2;
             for (int i = 0; i < 4; i++) {
                 float x = 18 * dpX + (i + .5f) * slot;
+                if (x + reach < selection.left || x - reach > selection.right) continue;
                 canvas.save();
                 canvas.scale(scale, scale, x, bounds.exactCenterY());
                 canvas.clipRect(x - slot * .5f, 0, x + slot * .5f, bounds.height());
@@ -291,6 +326,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             if (!canvas.isHardwareAccelerated()) throw new IllegalStateException("No GPU surface");
             final boolean dark = Boolean.TRUE.equals(call.argument("dark"));
             final float progress = number(call, "pressure");
+            final float bend = number(call, "bend");
             // Width and height round independently at fractional screen densities.
             final float dpX = number(call, "scaleX");
             final float x = (14 + number(call, "x")) * dpX;
@@ -301,7 +337,13 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             base.inset(-base.width() * .5f * (scale - 1), -base.height() * .5f * (scale - 1));
             selection.set(x - w / 2, y - h / 2, x + w / 2, y + h / 2);
             round(shell, base);
-            round(bubble, selection);
+            // Lift the leading shoulder without offsetting the touch centre.
+            // Clip, refraction, rim and shadow share the same pair of radii.
+            float r = Math.min(w, h) * .5f;
+            corners[0] = corners[1] = corners[6] = corners[7] = r * (1f + .18f * Math.min(0f, bend));
+            corners[2] = corners[3] = corners[4] = corners[5] = r * (1f - .18f * Math.max(0f, bend));
+            bubble.rewind();
+            bubble.addRoundRect(selection, corners, Path.Direction.CW);
             int surface = dark ? 0x66121212 : 0x66fafafa;
             // Rerecord a new page independently of the tray's optical geometry.
             // The runtime effect only depends on pressure and texture dimensions.
@@ -324,7 +366,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             canvas.restore();
             canvas.save();
             canvas.clipOutPath(bubble);
-            rim(canvas, base, 1);
+            rim(canvas, base, 1, 0);
             canvas.restore();
 
             PorterDuffColorFilter accent = dark ? blueDark : blueLight;
@@ -352,9 +394,13 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                     contents.drawColor(surface);
                     row(contents, accent, number(call, "symbolScale"), dpX);
                 } finally { lens.endRecording(); }
-                if (lensPressure != progress || !lastLens.equals(local)) {
-                    lens.setRenderEffect(effect(selectionLens, local, 10 * progress, 14 * progress, true));
+                if (lensPressure != progress || lensBend != bend || !lastLens.equals(local)) {
+                    // Broaden the refracting rim without magnifying the centre
+                    // or increasing the number of samples in the shader.
+                    float band = Math.min(15f, Math.min(w / dpX, h / dp) * .27f);
+                    lens.setRenderEffect(effect(selectionLens, local, band * progress, 14 * progress, true));
                     lastLens.set(local);
+                    lensBend = bend;
                 }
                 lensPressure = progress;
                 lens.setAlpha(blend);
@@ -365,23 +411,26 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                     Color.red(tint), Color.green(tint), Color.blue(tint)));
             canvas.drawColor(Color.argb(Math.round(7.65f * progress), 0, 0, 0));
             if (progress > .001f) {
-                // Edge depth and the interactive light move with the optical centre.
-                float r = Math.min(w, h) * .5f;
-                brush.setShader(new RadialGradient(x, y, Math.max(w, h) * .63f,
-                        Color.argb((int)(28 * progress), 255, 255, 255), 0x00ffffff, Shader.TileMode.CLAMP));
-                canvas.drawRoundRect(selection, r, r, brush);
-                brush.setShader(null);
+                // The existing bubble clip already defines the rounded edge.
+                float radius = Math.max(w, h) * .63f;
+                glow.setAlpha((int) (28 * progress));
+                canvas.save();
+                canvas.translate(x + bend * w * .15f, y);
+                canvas.scale(radius, radius);
+                canvas.drawRect(-1, -1, 1, 1, glow);
+                canvas.restore();
             }
             canvas.restore();
             if (progress > 0f) {
                 shade.setFloatUniform("center", x, y);
                 shade.setFloatUniform("unit", dpX, dp);
                 shade.setFloatUniform("halfBox", w / (2 * dpX), h / (2 * dp));
+                shade.setFloatUniform("radii", corners[0] / dp, corners[2] / dp);
                 shade.setFloatUniform("strength", progress * progress * (3f - 2f * progress));
                 canvas.drawRect(selection.left - 10 * dpX, selection.top - 10 * dp,
                         selection.right + 10 * dpX, selection.bottom + 10 * dp, shadow);
             }
-            rim(canvas, selection, progress);
+            rim(canvas, selection, progress, bend);
             if (first) {
                 Log.i(TAG, "Backdrop 2.0.2 active: " + trayLens.getClass().getName()
                         + ", AGSL Refraction + Dispersion + DefaultHighlight, " + bounds);

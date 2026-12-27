@@ -62,6 +62,7 @@ public sealed class FlutterEndpoint : ContentProvider
         {
             using var doc = JsonDocument.Parse(arg ?? "{}");
             response.PutString("result",JsonSerializer.Serialize(Handle(method, doc.RootElement)));
+            if (method == "init") Android.Util.Log.Info("ALHStartup", "preferences");
         }
         catch(Exception e)
         {
@@ -80,21 +81,23 @@ public sealed class FlutterEndpoint : ContentProvider
                 if (JobThrottle.Resumed) JobHost.NotifyControlChange();
                 return true;
             case "init":
+                // Resolve the previous exit before reading SafeGraphics, outside Gate.
+                FlutterHostApp.AwaitDiagnostics();
                 lock (Gate)
                 {
                 ApplyPending();
-                // 冷启动不阻塞主线程/首帧等待 NPU 驱动与 Vulkan 初始化，通过独立的硬件快照回传。
-                NativeProbe.WarmupNpuProbeAsync();
-                WarmupVulkan();
+                // A vendor driver aborts the whole process even on a worker thread.
+                // Leave device discovery to Settings or an actual processing request.
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     announcement = Preferences.Default.Get(AnnouncementKey, ""),
                     showChanges = Preferences.Default.Get(NotesKey,"") != Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     agreement = AppSettings.NeedsDisclaimer(),
+                    safeGraphics = AppDebug.SafeGraphics,
                     qqGroup = Agreement.OfficialGroup,
                     terms = Agreement.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
-                    alh = NativeProbe.HasAlh, pro = DeviceCapabilities.CanRunAlhPro,
-                    hardware = ReadHardwareInfo(),
+                    alh = NativeProbe.AlhInstalled, pro = DeviceCapabilities.CanRunAlhPro,
+                    hardware = new { cpuCores = DeviceCapabilities.Tier.CpuCores, gpuPending = true, npuPending = true },
                     prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status(includeHistory: true)
                 };
                 }
@@ -225,6 +228,14 @@ public sealed class FlutterEndpoint : ContentProvider
                         _ = p.GetProperty("repair").GetInt32();
                     }
                     if(!NativeProbe.Ready(out var why)) throw new InvalidOperationException(why);
+                    // Overlap automatic batch discovery with import. Explicit CPU
+                    // and single-engine jobs need no speculative driver probes.
+                    if (kind == 0 && files.GetArrayLength() > 1 &&
+                        AppSettings.InferenceBackend == InferenceBackendMode.Auto)
+                    {
+                        WarmupVulkan();
+                        NativeProbe.WarmupNpuProbeAsync();
+                    }
                     var snapshot = p.Clone();
                     logStart = AppDebug.UiLogSequence;
                     var source = active = new CancellationTokenSource();
@@ -255,9 +266,14 @@ public sealed class FlutterEndpoint : ContentProvider
             vulkanWarmup = Task.Run(NcnnCpu.VulkanDeviceCount);
     }
 
-    // 仅取缓存，不让冷启动或慢驱动阻塞任务状态和取消操作。
+    // 只在设置页请求时启动首次探测。之后轮询读缓存，失败后等待手动重试。
     private static object ReadHardwareInfo()
     {
+        lock (Gate)
+        {
+            if (vulkanWarmup == null) WarmupVulkan();
+            NativeProbe.WarmupNpuProbeAsync();
+        }
         bool probing = vulkanWarmup is { IsCompleted: false };
         int vk = NcnnCpu.CachedVulkanDeviceCount;
         var snap = NativeProbe.TryGetNpuSnapshot();
@@ -283,7 +299,7 @@ public sealed class FlutterEndpoint : ContentProvider
             ["theme"]=(int)AppSettings.ThemeMode, ["keep"]=AppSettings.KeepScreenOn, ["logs"]=AppSettings.ShowLogPanel,
             ["backend"]=(int)AppSettings.InferenceBackend, ["gear"]=AppSettings.PerfGear,
             ["photoModel"]=AppSettings.UpscaleModel, ["videoModel"]=AppSettings.VideoModel, ["repair"]=AppSettings.BlurRepairModeValue,
-            ["engine"]=InterpolationPolicy.Engine(AppSettings.InterpEngine, NativeProbe.HasAlh), ["tier"]=AppSettings.AlhTier,
+            ["engine"]=InterpolationPolicy.Engine(AppSettings.InterpEngine, NativeProbe.AlhInstalled), ["tier"]=AppSettings.AlhTier,
             ["rife"]=AppSettings.InterpModel, ["quality"]=AppSettings.RifeQualityIndex
         };
         foreach (var pair in PendingSettings())
@@ -292,7 +308,7 @@ public sealed class FlutterEndpoint : ContentProvider
     }
 
     private static int SettingIndex(string key, int value, int limit) => key switch {
-        "engine" => InterpolationPolicy.Engine(value, NativeProbe.HasAlh),
+        "engine" => InterpolationPolicy.Engine(value, NativeProbe.AlhInstalled),
         "videoModel" => VideoUpscalePolicy.Model(value),
         _ => Math.Clamp(value,0,limit)
     };
@@ -342,7 +358,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 case "photoModel": AppSettings.UpscaleModel=Value(UpscaleService.MaxPhotoModelIndex); break;
                 case "videoModel": AppSettings.VideoModel=field.Value.GetInt32(); break;
                 case "repair": AppSettings.BlurRepairModeValue=Value(5); break;
-                case "engine": AppSettings.InterpEngine=InterpolationPolicy.Engine(field.Value.GetInt32(), NativeProbe.HasAlh); break;
+                case "engine": AppSettings.InterpEngine=InterpolationPolicy.Engine(field.Value.GetInt32(), NativeProbe.AlhInstalled); break;
                 case "tier": AppSettings.AlhTier=Value(2); break;
                 case "rife": AppSettings.InterpModel=Value(1); break;
                 case "quality": AppSettings.RifeQualityIndex=Value(2); break;

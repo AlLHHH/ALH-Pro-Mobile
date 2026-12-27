@@ -693,7 +693,7 @@ public static class AppSettings
 		}
 		try
 		{
-			L("NPU 路线: " + NativeProbe.NpuStatusDetail);
+			L("NPU 路线: " + NativeProbe.TryGetNpuSnapshot().Detail);
 		}
 		catch
 		{

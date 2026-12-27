@@ -46,7 +46,7 @@ internal static class NativeProbe
 
 	public static void RefreshNpuProbe() => ProbeNpu(refresh: true);
 
-	/// <summary>冷启动时异步预热 NPU 探测，避免阻塞首页首帧。</summary>
+	/// <summary>设置页或自动批处理按需探测，复用仍在运行的任务。</summary>
 	public static void WarmupNpuProbeAsync()
 	{
 		lock (ProbeGate)
@@ -66,7 +66,8 @@ internal static class NativeProbe
 		{
 			task = _probe;
 		}
-		if (task == null || !task.IsCompleted)
+		if (task == null) return (false, NpuRuntimeKind.None, "尚未检测 NPU");
+		if (!task.IsCompleted)
 			return (false, NpuRuntimeKind.None, "NPU 驱动探测中…");
 		var res = task.GetAwaiter().GetResult();
 		return (true, res.Kind, res.Detail);
@@ -134,6 +135,20 @@ internal static class NativeProbe
 	}
 
 	public static bool HasNcnn => Check("ncnn", ref _ncnn, null);
+
+	// The app extracts its native libraries. Don't dlopen an optional engine
+	// merely to populate the picker. VideoService still verifies the export
+	// before use and falls back to RIFE if loading fails.
+	internal static bool AlhInstalled
+	{
+		get
+		{
+			int status = Volatile.Read(ref _alh);
+			if (status >= 0) return status == 0;
+			var dir = NativeLibraryDir;
+			return dir.Length != 0 && System.IO.File.Exists(System.IO.Path.Combine(dir, "libalhift.so"));
+		}
+	}
 
 	/// <summary>
 	/// ALH Frame 原生库是否真的可用:能加载 libalhift.so **且**能解析 alh_build_tag 导出。

@@ -53,7 +53,7 @@ public static class AppDebug
 
 	private static int _trimming;
 
-	private static bool _inited;
+	private static volatile bool _inited;
 
 	private static bool _tailLoaded;
 
@@ -111,6 +111,8 @@ public static class AppDebug
 
 	public static string LastExitText { get; private set; } = "未知(尚未探测)";
 
+	public static bool SafeGraphics { get; private set; }
+
 	public static void EnsureInitAtStartup()
 	{
 		try
@@ -135,11 +137,17 @@ public static class AppDebug
 
 	private static void EnsureInit()
 	{
-		if (_inited)
+		if (_inited) return;
+		lock (Lock)
 		{
-			return;
+			if (_inited) return;
+			InitializeLog();
+			_inited = true;
 		}
-		_inited = true;
+	}
+
+	private static void InitializeLog()
+	{
 		try
 		{
 			Directory.CreateDirectory(LogDir);
@@ -191,6 +199,7 @@ public static class AppDebug
 			{
 			}
 			Append($"===== 应用启动 {value} =====");
+			if (SafeGraphics) Append("上次启动异常，本次暂停液态玻璃，可在主题和样式中恢复");
 			if (LogPrivacy.IsSafe(LastExitText)) Append("上次退出: " + LastExitText);
 		}
 		catch
@@ -454,6 +463,11 @@ public static class AppDebug
 		try
 		{
 			var context = Android.App.Application.Context;
+			// Only a matching system crash/ANR within the previous launch window
+			// qualifies. A swipe away, ordinary reboot or old crash file does not.
+			const string launchKey = "last_process_launch";
+			var previous = Preferences.Default.Get(launchKey, "").Split(',');
+			Preferences.Default.Set(launchKey, $"{System.Environment.ProcessId},{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
 			var manager = context.GetSystemService("activity") as ActivityManager;
 			var exits = manager?.GetHistoricalProcessExitReasons(context.PackageName, 0, 8);
 			if (exits == null) return;
@@ -466,6 +480,9 @@ public static class AppDebug
 			foreach (var exit in exits)
 			{
 				if (exit.ProcessName != context.PackageName) continue;
+				if (!interrupted && previous.Length == 2 && int.TryParse(previous[0], out int launchPid) &&
+					long.TryParse(previous[1], out long launched))
+					SafeGraphics = ExitReason.StartupFailure(launchPid, launched, exit.Pid, exit.Timestamp, (int)exit.Reason);
 				if (interrupted && !ExitReason.Matches(pid, start, exit.Pid, exit.Timestamp)) continue;
 				string desc = (exit.Description ?? "").Replace('\n', ' ').Replace('\r', ' ');
 				string reason = ExitReason.Label((int)exit.Reason, desc);

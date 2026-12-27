@@ -9,6 +9,10 @@ internal sealed class LostUi : SynchronizationContext
 
 internal static class JobHost
 {
+    internal static int ControlChanges;
+    internal static string Eta;
+    internal static void NotifyControlChange() => Interlocked.Increment(ref ControlChanges);
+    internal static void SetEta(string value) => Eta = value;
     internal static int Live;
     internal static bool Fail;
     internal static Action Stop;
@@ -21,6 +25,13 @@ internal static class JobHost
     internal static Task RequireForegroundAsync(CancellationToken ct)
         => Fail ? Task.FromException(new InvalidOperationException("promotion")) : Task.CompletedTask;
     internal static void Report(int pct, string text) { }
+}
+
+internal static class JobForegroundService
+{
+    internal static bool Awake = true;
+    internal static void PauseWakeLock() => Awake = false;
+    internal static void ResumeWakeLock() => Awake = true;
 }
 
 internal static class GallerySaver

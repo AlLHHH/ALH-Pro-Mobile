@@ -1549,7 +1549,7 @@ public class UpscalePage : ContentPage
 
 	private void InitModelPills()
 	{
-		ModelPills.SetOptions(new string[4] { "通用", "动漫", "细节", "高清" });
+		ModelPills.SetOptions(new string[4] { "通用", "动漫", "细节", "降噪修复" });
 		ModelPills.Select(Math.Clamp(AppSettings.UpscaleModel, 0, 3));
 		ModelPills.SelectionChanged += delegate
 		{

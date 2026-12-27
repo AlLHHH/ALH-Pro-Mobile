@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>12.0</LangVersion>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\ALHProMobile\Services\AppSettings.cs" Link="Production\AppSettings.cs" />
+    <Compile Include="..\ALHProMobile\Services\InterpolationPolicy.cs" Link="Production\InterpolationPolicy.cs" />
+    <Compile Include="..\ALHProMobile\Services\VideoUpscalePolicy.cs" Link="Production\VideoUpscalePolicy.cs" />
+    <Compile Include="..\ALHProMobile\Services\InferenceHistory.cs" Link="Production\InferenceHistory.cs" />
+    <Compile Include="..\ALHProMobile\Services\InferenceMemoryPolicy.cs" Link="Production\InferenceMemoryPolicy.cs" />
+    <Compile Include="..\ALHProMobile\Services\VideoTileReuse.cs" Link="Production\VideoTileReuse.cs" />
+    <Compile Include="..\ALHProMobile\Services\RifeBackendCache.cs" Link="Production\RifeBackendCache.cs" />
+    <Compile Include="..\ALHProMobile\Services\RifeModelSpec.cs" Link="Production\RifeModelSpec.cs" />
+    <Compile Include="..\ALHProMobile\Services\RifePolicy.cs" Link="Production\RifePolicy.cs" />
+    <Compile Include="..\ALHProMobile\Services\BlurPreScalePolicy.cs" Link="Production\BlurPreScalePolicy.cs" />
+  </ItemGroup>
+</Project>

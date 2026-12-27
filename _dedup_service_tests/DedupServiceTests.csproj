@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>12.0</LangVersion>
+    <RootNamespace>ALH.DedupServiceTests</RootNamespace>
+    <AssemblyName>ALH.DedupServiceTests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="SkiaSharp" Version="2.88.8" />
+    <!-- 直接链接生产纯逻辑/原生接线源码做行为与 ABI 测试（不复制实现） -->
+    <Compile Include="..\ALHProMobile\Services\DedupCore.cs" Link="Production\DedupCore.cs" />
+    <Compile Include="..\ALHProMobile\Services\AlhFlowService.cs" Link="Production\AlhFlowService.cs" />
+    <Compile Include="..\ALHProMobile\Services\JobMetrics.cs" />
+    <Compile Include="..\ALHProMobile\Services\InterpolationPolicy.cs" Link="Production\InterpolationPolicy.cs" />
+  </ItemGroup>
+</Project>

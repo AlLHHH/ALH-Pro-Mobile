@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:ui' show FrameTiming;
 import 'package:flutter/foundation.dart'
-    show LicenseEntryWithLineBreaks, LicenseRegistry;
+    show LicenseEntryWithLineBreaks, LicenseRegistry, mapEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -18,7 +18,7 @@ import 'support_panel.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.1.3';
+const fallbackVersion = '1.1.4';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -179,6 +179,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   }
 
   final _dockSource = DockSource();
+  bool _safeGraphics = false;
+  bool get _showGlass => !_safeGraphics && x['liquidGlass'] == true;
   Timer? _hardwareTimer;
   int _hardwareGeneration = 0;
   bool get _hardwarePending {
@@ -190,17 +192,19 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   void _refreshHardwareWhenReady({int attempt = 0}) {
     _hardwareTimer?.cancel();
     final generation = ++_hardwareGeneration;
-    if (paused || !_hardwarePending || (attempt >= 8 && tab != 3)) return;
+    if (paused || tab != 3 || !_hardwarePending) return;
     // 慢驱动只在设置页继续低频刷新，离开页面或切后台即停止。
     final delay = Duration(
       milliseconds: attempt < 4 ? 500 : (attempt < 8 ? 2000 : 5000),
     );
     _hardwareTimer = Timer(delay, () async {
-      if (attempt >= 8 && tab != 3) return;
+      if (tab != 3 || paused || !mounted) return;
       try {
         final hw = await api.call('hardware');
         if (!mounted || paused || generation != _hardwareGeneration) return;
-        if (hw is Map) {
+        // Driver discovery may return the same pending state for several
+        // seconds. Only repaint the page and its glass backdrop on a change.
+        if (hw is Map && !mapEquals(info['hardware'] as Map?, hw)) {
           setState(() => info = {...info, 'hardware': hw});
         }
       } catch (_) {
@@ -227,6 +231,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _watchFrames(false);
     _dockSource.dispose();
+    _bootNotice?.cancel();
     _hardwareTimer?.cancel();
     _nextUpdate?.cancel();
     _retryUpdate?.cancel();
@@ -263,13 +268,27 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     }
   }
 
+  int _bootAttempt = 0;
+  Timer? _bootNotice;
+
   Future<void> init() async {
+    final attempt = ++_bootAttempt;
+    if (failure != null) setState(() => failure = null);
+    // Keep accepting a slow response until the user explicitly retries.
+    _bootNotice?.cancel();
+    final notice = Timer(const Duration(seconds: 12), () {
+      if (mounted && attempt == _bootAttempt) {
+        setState(() => failure = '启动时间较长，正在读取本机设置。可以继续等待或重试。');
+      }
+    });
+    _bootNotice = notice;
     try {
       final value = await api.call('init');
-      if (!mounted) return;
+      if (!mounted || attempt != _bootAttempt) return;
       setState(() {
         failure = null;
         info = value;
+        _safeGraphics = info['safeGraphics'] == true;
         final saved = AppRelease.fromCache(info['announcement']);
         releases.value = (
           release: saved,
@@ -300,7 +319,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         readCache();
       }
     } catch (e) {
-      if (mounted) setState(() => failure = errorText(e));
+      if (mounted && attempt == _bootAttempt) {
+        setState(() => failure = errorText(e));
+      }
+    } finally {
+      notice.cancel();
     }
   }
 
@@ -675,7 +698,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       if (item is! Map) continue;
       final uri = item['uri'];
       final mime = item['mime'];
-      if (uri is String && uri.isNotEmpty && mime is String && mime.isNotEmpty) {
+      if (uri is String &&
+          uri.isNotEmpty &&
+          mime is String &&
+          mime.isNotEmpty) {
         items.add({'uri': uri, 'mime': mime});
       }
     }
@@ -833,6 +859,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     final isExtra = defaults.containsKey(key);
     void update() {
       if (isExtra) {
+        if (key == 'liquidGlass') _safeGraphics = false;
         x[key] = value;
       } else {
         prefs[key] = value;
@@ -890,7 +917,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     final current = resolvedVideoBitrateKbps(x, page);
     final initial = current > 0
         ? current
-        : ((x['lastBitrateKbps$page'] as int?) ?? videoBitrateDefaultCustomKbps);
+        : ((x['lastBitrateKbps$page'] as int?) ??
+              videoBitrateDefaultCustomKbps);
     final picked = await showPanelSheet<int>(
       context: nav.currentContext!,
       builder: (_) => _CustomBitrateSheet(initialKbps: initial),
@@ -959,8 +987,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     if (i == tab || i < 0 || i >= titles.length) return;
     // Selection is committed on release, even if the OS suppresses animation frames.
     setState(() => tab = i);
+    _refreshHardwareWhenReady();
     if (i == 3) {
-      _refreshHardwareWhenReady();
       unawaited(readCache());
       unawaited(readBackground());
     }
@@ -1191,10 +1219,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           ),
           child: BounceMotion(
             enabled: x['sliderBounce'] != false,
-            child: HelpHints(
-              visible: x['hideHelp'] != true,
-              child: child!,
-            ),
+            child: HelpHints(visible: x['hideHelp'] != true, child: child!),
           ),
         );
       },
@@ -1225,7 +1250,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                               ),
                             )
                           : prefs.isEmpty
-                          ? const SizedBox.expand()
+                          ? _bootAttempt > 1
+                                ? const Center(child: Text('正在重新读取设置…'))
+                                : const SizedBox.expand()
                           : agreement
                           ? terms(true)
                           : Builder(builder: home),
@@ -1305,7 +1332,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     source: _dockSource,
                     selected: tab,
                     onSelect: go,
-                    glass: x['liquidGlass'] == true,
+                    glass: _showGlass,
                   ),
                 ),
               ),
@@ -1435,6 +1462,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       onChanged: (v) => change(key, values == null ? v + offset : values[v]),
     );
   }
+
   Widget toggle(String label, String key) =>
       Toggle(label, value: prefs[key] ?? x[key], change: (v) => change(key, v));
   Widget slider(
@@ -1503,6 +1531,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   Widget _progressPanel(BuildContext context, int i) {
     final image = i == 0;
+    // A null value runs a continuous indeterminate ticker, even when the
+    // user has disabled animations or paused at the model-loading stage.
+    final progress = ((job['pct'] as num?) ?? 0).clamp(0, 100) / 100;
+    final waiting =
+        progress == 0 &&
+        job['paused'] != true &&
+        !MediaQuery.disableAnimationsOf(context);
     final device = (job['device'] as String? ?? '').trim();
     final eta = (job['eta'] as String? ?? '').trim();
     final rate = !image ? (job['outputRate'] as String? ?? '') : '';
@@ -1580,9 +1615,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       children: [
         Text(job['message'] ?? ''),
         const SizedBox(height: 10),
-        LinearProgressIndicator(
-          value: job['pct'] == 0 ? null : (job['pct'] as num) / 100,
-          borderRadius: BorderRadius.circular(6),
+        RepaintBoundary(
+          child: LinearProgressIndicator(
+            value: waiting ? null : progress,
+            borderRadius: BorderRadius.circular(6),
+          ),
         ),
         if (job['paused'] != true && eta.isNotEmpty) ...[
           const SizedBox(height: 8),
@@ -1940,7 +1977,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     index: resolvedVideoBitrateKbps(x, i) > 0
                         ? 4
                         : (x['export$i'] as int),
-                    onHelp: () => showHelp(nav.currentContext!, videoEncodingHelp),
+                    onHelp: () =>
+                        showHelp(nav.currentContext!, videoEncodingHelp),
                     onChanged: (v) {
                       if (v < 4) {
                         changeBatch({
@@ -2006,7 +2044,12 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                               videoBitrateModeOptions,
                               sheet: true,
                             ),
-                            select('关键帧间隔', 'gop$i', videoGopOptions, sheet: true),
+                            select(
+                              '关键帧间隔',
+                              'gop$i',
+                              videoGopOptions,
+                              sheet: true,
+                            ),
                           ],
                         ),
                       ],
@@ -2173,7 +2216,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     title: '动效与手势',
                     children: [
                       option('界面动画', 'animations'),
-                      option('液态玻璃', 'liquidGlass'),
+                      Toggle(
+                        '液态玻璃',
+                        value: _showGlass,
+                        change: (v) => apply('liquidGlass', v),
+                      ),
+                      if (_safeGraphics && x['liquidGlass'] == true)
+                        const Hint('上次启动异常，本次暂时关闭液态玻璃。可手动重新开启。'),
                       Toggle(
                         '丝滑回弹',
                         value: BounceMotion.of(context),
@@ -2286,7 +2335,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
               ),
               if (info['hardware'] case final Map hw) HardwareSummary(hw),
               Reveal(
-                show: prefs['backend'] == 3 &&
+                show:
+                    prefs['backend'] == 3 &&
                     info['hardware']?['npuPending'] != true &&
                     info['hardware']?['npuReady'] == false,
                 child: const Padding(
@@ -2316,7 +2366,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                           if (!mounted) return;
                           if (res is Map && res['hardware'] is Map) {
                             setState(
-                              () => info = {...info, 'hardware': res['hardware']},
+                              () =>
+                                  info = {...info, 'hardware': res['hardware']},
                             );
                             _refreshHardwareWhenReady();
                           }
@@ -2583,7 +2634,9 @@ class _CustomBitrateSheetState extends State<_CustomBitrateSheet> {
     return SafeArea(
       top: false,
       child: Padding(
-        padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxHeight: MediaQuery.sizeOf(context).height * .82,

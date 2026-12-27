@@ -4,10 +4,10 @@ import 'package:flutter/rendering.dart';
 import 'dock_metrics.dart';
 
 // 动态折射只作用于图标。静止、拖动与低动效模式共用同一片镜面。
-const dockRefractionBand = .70;
+const dockRefractionBand = .84;
 const dockBlurSigma = 8.0;
 const dockGlassIor = 1.34;
-const dockGlassThickness = .36;
+const dockGlassThickness = .39;
 const dockDispersion = .072;
 const dockLensBlur = .075;
 

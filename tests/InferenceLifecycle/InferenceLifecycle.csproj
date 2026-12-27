@@ -26,10 +26,14 @@
     <Compile Include="../../ALHProMobile/Services/BoundedFlow.cs" Link="BoundedFlow.cs" />
     <Compile Include="../../ALHProMobile/Services/PlaneLayout.cs" Link="PlaneLayout.cs" />
     <Compile Include="../../ALHProMobile/Services/FrameTimebase.cs" Link="FrameTimebase.cs" />
+    <Compile Include="../../ALHProMobile/Services/FrameLogThrottle.cs" Link="FrameLogThrottle.cs" />
     <Compile Include="../../ALHProMobile/Services/DedupCore.cs" Link="DedupCore.cs" />
     <Compile Include="../../ALHProMobile/Services/StreamingDedup.cs" Link="StreamingDedup.cs" />
     <Compile Include="../../ALHProMobile/Services/CodecDeadline.cs" Link="CodecDeadline.cs" />
     <Compile Include="../../ALHProMobile/Services/BatchLifetime.cs" Link="BatchLifetime.cs" />
+    <Compile Include="../../ALHProMobile/Services/JobPause.cs" Link="JobPause.cs" />
+    <Compile Include="../../ALHProMobile/Services/ProgressEta.cs" Link="ProgressEta.cs" />
+    <Compile Include="../../ALHProMobile/Services/ProgressPlan.cs" Link="ProgressPlan.cs" />
     <Compile Include="../../ALHProMobile/Services/JobMetrics.cs" Link="JobMetrics.cs" />
     <Compile Include="../../ALHProMobile/Services/MediaBatch.cs" Link="MediaBatch.cs" />
     <Compile Include="../../ALHProMobile/Services/VideoUpscalePolicy.cs" Link="VideoUpscalePolicy.cs" />

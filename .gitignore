@@ -51,6 +51,25 @@ Thumbs.db
 /_*.py
 /_*.cs
 /_*/
+# Maintained host suites. Keep scratch reports and generated outputs private.
+!/_timebase_service_tests/
+/_timebase_service_tests/*
+!/_timebase_service_tests/TimebaseServiceTests.csproj
+!/_timebase_service_tests/Program.cs
+!/_dedup_service_tests/
+/_dedup_service_tests/*
+!/_dedup_service_tests/DedupServiceTests.csproj
+!/_dedup_service_tests/Program.cs
+!/_dedup_service_tests/ProductionStubs.cs
+!/_service_perf_tests/
+/_service_perf_tests/*
+!/_service_perf_tests/ServicePerfTests.csproj
+!/_service_perf_tests/Program.cs
+!/_rife_phase2_tests/
+/_rife_phase2_tests/*
+!/_rife_phase2_tests/RifePhase2Tests.csproj
+!/_rife_phase2_tests/Program.cs
+!/_rife_phase2_tests/Stubs.cs
 /bench/
 /ACCEL_PLAN.md
 /AUDIT_*.md
