@@ -259,7 +259,7 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
     final to = (dragAnchor + delta.dx / step).clamp(0.0, titles.length - 1.0);
     if (to == position.value) return;
     if (e is PointerMoveEvent &&
-        position.value == position.value.roundToDouble() &&
+        (position.value - position.value.roundToDouble()).abs() < 1e-6 &&
         (to - position.value).abs() * step < .5)
       return;
     _track();

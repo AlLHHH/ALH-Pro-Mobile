@@ -360,6 +360,7 @@ void main() {
   });
 
   final pill = find.byKey(const ValueKey('selection-capsule'));
+  final slotWidth = (316 - 8) / titles.length;
   Widget fixture({
     bool glass = true,
     bool reduce = false,
@@ -439,7 +440,7 @@ void main() {
       expect(selected, [2]);
       await t.pump();
       await t.pump(const Duration(milliseconds: 145));
-      expect(t.getCenter(pill).dx, closeTo(center.dx + 77, .001));
+      expect(t.getCenter(pill).dx, closeTo(center.dx + slotWidth, .001));
       await t.pumpAndSettle();
       await t.pumpWidget(const SizedBox());
     }
@@ -464,7 +465,10 @@ void main() {
         if (i == 1) expect(bend(), greaterThan(0));
       }
       final fast = t.getRect(pill);
-      expect(fast.width - held.width, inInclusiveRange(10, 14));
+      expect(
+        (fast.width - held.width) / slotWidth,
+        inInclusiveRange(10 / 77, 14 / 77),
+      );
       expect(bend(), greaterThan(.7));
       for (var i = 1; i <= n; i++) {
         final next = center + Offset(60 * (n - i) / n, 0);
@@ -489,7 +493,7 @@ void main() {
   testWidgets('松手回到身后的格子时柔和起步，顺势吸附保留滑动速度', (t) async {
     for (final ms in [8, 11, 16]) {
       final firstStep = <double>[];
-      for (final dx in [36.0, 41.0]) {
+      for (final dx in [slotWidth / 2 - 2.5, slotWidth / 2 + 2.5]) {
         await t.pumpWidget(fixture());
         final center = t.getCenter(pill);
         final finger = await t.startGesture(center);
@@ -500,8 +504,8 @@ void main() {
         }
         await finger.up();
         await t.pump();
-        final end = center.dx + (dx > 38.5 ? 77 : 0);
-        var remaining = 36.0;
+        final end = center.dx + (dx > slotWidth / 2 ? slotWidth : 0);
+        var remaining = slotWidth / 2 - 2.5;
         for (var elapsed = 0; elapsed < 150; elapsed += ms) {
           await t.pump(Duration(milliseconds: ms));
           final gap = (end - t.getCenter(pill).dx).abs();
@@ -526,7 +530,7 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 22));
     final caught = t.getCenter(pill);
-    expect(caught.dx, inExclusiveRange(center.dx + 42, center.dx + 77));
+    expect(caught.dx, inExclusiveRange(center.dx + 42, center.dx + slotWidth));
     final next = await t.startGesture(caught - const Offset(9, 0));
     await t.pump();
     await t.pump(const Duration(milliseconds: 250));
@@ -580,7 +584,7 @@ void main() {
         await t.pump(frame);
         final h = height();
         final width = t.getSize(pill).width;
-        expect(width, inInclusiveRange(rest.width, rest.width * 1.32));
+        expect(width, inInclusiveRange(rest.width - .001, rest.width * 1.32));
         if (width < previousWidth) settling = true;
         if (settling) {
           expect(width, lessThanOrEqualTo(previousWidth + .001));
@@ -632,8 +636,9 @@ void main() {
     await t.pump();
     await t.pump(const Duration(milliseconds: 290));
     final held = t.getRect(pill);
-    expect(held.center, before.center);
-    expect(before.size, const Size(77, 48));
+    expect((held.center - before.center).distance, lessThan(.001));
+    expect(before.width, closeTo(slotWidth, .001));
+    expect(before.height, 48);
     expect(held.height, closeTo(60, .01));
     expect(held.width / before.width, closeTo(1.25, .01));
     expect(t.getSize(find.byType(Dock)), const Size(316, 56));
@@ -857,7 +862,7 @@ void main() {
             of: find.byType(GlassSelection),
             matching: find.byType(Text),
           ),
-          findsNWidgets(4),
+          findsNWidgets(titles.length),
         );
         final stack = t.widget<Stack>(
           find.ancestor(of: lens, matching: find.byType(Stack)).first,
@@ -1007,7 +1012,8 @@ void main() {
       expect(height, rest.height);
       expect(previousOpacity, 0);
       await t.pumpAndSettle();
-      expect(t.getSize(pill), rest.size);
+      expect(t.getSize(pill).width, closeTo(rest.width, .001));
+      expect(t.getSize(pill).height, rest.height);
       expect(commits, 1);
     },
   );

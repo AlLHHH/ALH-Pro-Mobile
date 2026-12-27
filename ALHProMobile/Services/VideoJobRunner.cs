@@ -24,6 +24,8 @@ public static class VideoJobRunner
 		{
 			return RunInterpAsync(spec, outputPath, progress, ct);
 		}
+		if (spec.Kind == VideoJobKind.MotionBlur)
+			return RunCoreAsync(spec.Clone().Normalize(), outputPath, progress, ct);
 		return RunUpscaleAsync(spec, outputPath, progress, ct);
 	}
 
@@ -92,7 +94,12 @@ public static class VideoJobRunner
 
 	public static string DefaultOutputPath(VideoJobSpec spec, string jobId)
 	{
-		string text = ((spec != null && spec.Kind == VideoJobKind.Interpolate) ? "vidout_interp_" : "vidout_upscale_");
+		string text = spec?.Kind switch
+		{
+			VideoJobKind.Interpolate => "vidout_interp_",
+			VideoJobKind.MotionBlur => "vidout_blur_",
+			_ => "vidout_upscale_"
+		};
 		string text2 = ((jobId == null) ? Guid.NewGuid().ToString("N") : jobId.Replace("/", "").Replace("\\", ""));
 		return Path.Combine(FileSystem.CacheDirectory, text + text2 + ".mp4");
 	}

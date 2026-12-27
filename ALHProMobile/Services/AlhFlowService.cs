@@ -63,6 +63,9 @@ public static class AlhFlowService
 
 	private static int _v2Unavailable;
 
+	// v1 distributes samples uniformly and ignores the requested exposure.
+	internal static bool SupportsExposureTimes => Volatile.Read(ref _v2Unavailable) == 0;
+
 	private static int _v2Warned;
 
 	[StructLayout(LayoutKind.Sequential)]

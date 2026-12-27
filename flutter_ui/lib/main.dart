@@ -3,6 +3,7 @@ import 'dart:ui' show FrameTiming;
 import 'package:flutter/foundation.dart'
     show LicenseEntryWithLineBreaks, LicenseRegistry, mapEquals;
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'engine.dart';
@@ -15,10 +16,11 @@ import 'dock_metrics.dart';
 import 'kyant_dock.dart';
 import 'page_slide.dart';
 import 'support_panel.dart';
+import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.1.4';
+const fallbackVersion = '1.2.0';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -81,7 +83,7 @@ class Studio extends StatefulWidget {
 class _StudioState extends State<Studio> with WidgetsBindingObserver {
   final nav = GlobalKey<NavigatorState>();
   final messenger = GlobalKey<ScaffoldMessengerState>();
-  final files = List.generate(3, (_) => <MapData>[]);
+  final files = List.generate(settingsPage, (_) => <MapData>[]);
   MapData prefs = {}, x = {...defaults}, info = {}, job = {};
   int tab = 0;
   String? failure, cache;
@@ -118,7 +120,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   bool get reduceMotion =>
       x['animations'] == false ||
       (running && x['reduceMotionWhileProcessing'] == true);
-  final lastJobs = List.generate(3, (_) => <String, dynamic>{});
+  final lastJobs = List.generate(settingsPage, (_) => <String, dynamic>{});
   bool processing(int page) => running && job['page'] == page;
   bool get busy => running || locked;
   void acceptStatus(MapData state) {
@@ -179,6 +181,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   }
 
   final _dockSource = DockSource();
+  final _jpegControl = GlobalKey();
   bool _safeGraphics = false;
   bool get _showGlass => !_safeGraphics && x['liquidGlass'] == true;
   Timer? _hardwareTimer;
@@ -192,13 +195,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   void _refreshHardwareWhenReady({int attempt = 0}) {
     _hardwareTimer?.cancel();
     final generation = ++_hardwareGeneration;
-    if (paused || tab != 3 || !_hardwarePending) return;
+    if (paused || tab != settingsPage || !_hardwarePending) return;
     // 慢驱动只在设置页继续低频刷新，离开页面或切后台即停止。
     final delay = Duration(
       milliseconds: attempt < 4 ? 500 : (attempt < 8 ? 2000 : 5000),
     );
     _hardwareTimer = Timer(delay, () async {
-      if (tab != 3 || paused || !mounted) return;
+      if (tab != settingsPage || paused || !mounted) return;
       try {
         final hw = await api.call('hardware');
         if (!mounted || paused || generation != _hardwareGeneration) return;
@@ -254,7 +257,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       flush();
     } else {
       if (running) poll();
-      if (tab == 3) {
+      if (tab == settingsPage) {
         readBackground();
         readCache();
       }
@@ -304,8 +307,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         );
         acceptStatus(MapData.from(info['status']));
         x = readOptions(info['extra']);
+        if (info['alh'] == false) x['blurAlgorithm'] = 0;
         if (running && job['page'] is int)
-          tab = (job['page'] as int).clamp(0, 2);
+          tab = (job['page'] as int).clamp(0, settingsPage - 1);
       });
       _queueStartupCheck();
       if (running) {
@@ -315,7 +319,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       }
       _refreshHardwareWhenReady();
       readBackground();
-      if (tab == 3) {
+      if (tab == settingsPage) {
         readCache();
       }
     } catch (e) {
@@ -668,6 +672,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     String text,
     String label, {
     bool dismiss = true,
+    VoidCallback? onCompatible,
   }) => DialogRoute<bool>(
     animationStyle: motionStyle(nav.currentContext!),
     context: nav.currentContext!,
@@ -681,6 +686,14 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
           TextButton(
             onPressed: () => Navigator.pop(c, false),
             child: const Text('取消'),
+          ),
+        if (onCompatible != null)
+          TextButton(
+            onPressed: () {
+              onCompatible();
+              Navigator.pop(c, true);
+            },
+            child: const Text('本机兼容'),
           ),
         FilledButton(
           onPressed: () => Navigator.pop(c, true),
@@ -745,9 +758,54 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _snoozeSupport(bool engaged) async {
+    try {
+      await api.call('snoozeSupport', engaged);
+    } catch (_) {
+      // Optional reminders must not interrupt viewing or saving the result.
+    }
+  }
+
+  Future<void> _sponsor() => guard(() async {
+    if (await api.native('sponsor') == true) await _snoozeSupport(true);
+  });
+
+  Future<void> _saveSponsor() => guard(() async {
+    if (await api.native('saveSponsor') == true) {
+      if (mounted) toast('赞赏码已保存到相册');
+      await _snoozeSupport(true);
+    }
+  });
+
+  Future<void> _offerSupport(int id, int page) async {
+    bool ready() => mounted && !paused && !running && !locked && tab == page &&
+        _pickingPage == null && nav.currentState?.canPop() == false;
+    if (!ready()) return;
+    try {
+      if (await api.call('claimSupport', id) != true || !ready()) return;
+    } catch (_) {
+      return;
+    }
+    final later = await nav.currentState!.push(
+      DialogRoute<bool>(
+        context: nav.currentContext!,
+        animationStyle: motionStyle(nav.currentContext!),
+        barrierColor: const Color(0x660d0e15),
+        builder: (_) => SupportDialog(
+          safeGraphics: _safeGraphics,
+          onSponsor: _sponsor,
+          onSave: _saveSponsor,
+          onQrViewed: () => unawaited(_snoozeSupport(true)),
+        ),
+      ),
+    );
+    if (later == true && mounted) await _snoozeSupport(false);
+  }
+
   Future<void> _showResultDialog(String message, List<MapData> outputs) async {
-    final action = await nav.currentState!.push(
-      DialogRoute<String>(
+    final page = tab;
+    final supportId = job['supportId'];
+    final route = DialogRoute<String>(
         animationStyle: motionStyle(nav.currentContext!),
         context: nav.currentContext!,
         builder: (c) => AlertDialog(
@@ -786,13 +844,16 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             ),
           ],
         ),
-      ),
     );
+    final action = await nav.currentState!.push(route);
     if (!mounted) return;
     if (action == 'open') {
       await openOutput(outputs);
     } else if (action == 'share') {
       await shareOutputs(outputs);
+    } else if (action == 'ok' && supportId is int && supportId > 0) {
+      await route.completed;
+      await _offerSupport(supportId, page);
     }
   }
 
@@ -822,13 +883,25 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   }
 
   Future<void> askApproval(int id, String question) async {
-    final route = confirmation('确认超分尺寸', question, '按此尺寸处理');
+    bool compatible = false;
+    final route = confirmation(
+      '确认超分尺寸',
+      question,
+      '按此尺寸处理',
+      onCompatible: job['hasCompatibleSize'] == true
+          ? () => compatible = true
+          : null,
+    );
     approvalRoute = route;
     try {
       final answer = await nav.currentState!.push(route);
       if (!mounted || approvalRoute != route) return;
       approvalRoute = null;
-      await api.call('answer', {'id': id, 'accepted': answer ?? false});
+      await api.call('answer', {
+        'id': id,
+        'accepted': answer ?? false,
+        if (compatible && answer == true) 'compatible': true,
+      });
     } catch (e) {
       if (mounted && approvalId == id) {
         approvalId = null;
@@ -873,6 +946,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     } else {
       update();
     }
+    if (key == 'jpeg' && value == 1) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _revealJpegControl());
+    }
     if (key == 'muteUpdates') _scheduleUpdate();
     if (isExtra) {
       save?.cancel();
@@ -896,6 +972,36 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             if (mounted && key == 'logs' && value == true) await reloadLog();
           })
           .catchError((Object e) => toast(e));
+    }
+  }
+
+  // The list scrolls under the floating dock. Reveal only the covered part
+  // on an explicit switch to JPG, without moving a restored page on startup.
+  void _revealJpegControl() {
+    final ctx = _jpegControl.currentContext;
+    if (!mounted || tab != 0 || x['jpeg'] != 1 || ctx == null) return;
+    final box = ctx.findRenderObject();
+    final position = Scrollable.maybeOf(ctx)?.position;
+    if (box is! RenderBox ||
+        !box.hasSize ||
+        position == null ||
+        !position.hasContentDimensions ||
+        position.isScrollingNotifier.value) {
+      return;
+    }
+    final viewport = RenderAbstractViewport.of(box);
+    final end = viewport.getOffsetToReveal(box, 1).offset;
+    final target = end + DockMetrics.height + DockMetrics.bottom + 16;
+    if (target <= position.pixels) return;
+    final duration = motion(ctx, 300);
+    if (duration == Duration.zero) {
+      position.jumpTo(
+        target.clamp(position.minScrollExtent, position.maxScrollExtent),
+      );
+    } else {
+      unawaited(
+        position.animateTo(target, duration: duration, curve: settleCurve),
+      );
     }
   }
 
@@ -988,7 +1094,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     // Selection is committed on release, even if the OS suppresses animation frames.
     setState(() => tab = i);
     _refreshHardwareWhenReady();
-    if (i == 3) {
+    if (i == settingsPage) {
       unawaited(readCache());
       unawaited(readBackground());
     }
@@ -1116,7 +1222,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         }
       }
       if (!mounted) return;
-      if (tab == 3 && (!running || ++_cachePolls >= 5)) {
+      if (tab == settingsPage && (!running || ++_cachePolls >= 5)) {
         unawaited(readCache(periodic: running));
       }
       if (!running) {
@@ -1345,7 +1451,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   Widget _activePage(int i) => Column(
     key: ValueKey(i),
     children: [
-      if (running && i < 3 && !processing(i))
+      if (running && i < settingsPage && !processing(i))
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 7, 16, 0),
           child: otherTaskNotice(i),
@@ -1353,8 +1459,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       Expanded(
         child: PageList(
           page: i,
-          belowNotice: running && i < 3 && !processing(i),
-          children: [if (i < 3) ...task(i) else ...settings()],
+          belowNotice: running && i < settingsPage && !processing(i),
+          children: [if (i < settingsPage) ...task(i) else ...settings()],
         ),
       ),
     ],
@@ -1472,6 +1578,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     double max,
     int steps, {
     int places = 0,
+    String suffix = '',
   }) => Adjustment(
     key: ValueKey(key),
     label: label,
@@ -1480,6 +1587,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     max: max,
     steps: steps,
     places: places,
+    suffix: suffix,
     onChanged: (v) => change(
       key,
       places == 0 ? v.round() : double.parse(v.toStringAsFixed(places)),
@@ -1667,7 +1775,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             Expanded(
               child: OutlinedButton(
                 onPressed: () => control(false),
-                child: Text(job['paused'] ? '继续' : '暂停'),
+                child: Text(job['paused'] == true ? '继续' : '暂停'),
               ),
             ),
             const SizedBox(width: 10),
@@ -1710,7 +1818,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
   }
 
   List<Widget> task(int i) {
-    final image = i == 0, interp = i == 1;
+    final image = i == 0, interp = i == 1, blur = i == motionBlurPage;
     const ratios = [4, 3, 5]; // Stored mode values, with 50% as the default.
     final repair = prefs['repair'] as int? ?? 0;
     final fixedRepair = ratios.contains(repair);
@@ -1741,16 +1849,30 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             Panel(
               title: titles[i],
               children: [
-                Choice(
-                  key: ValueKey('scale$i'),
-                  label: interp ? '补帧倍率' : '放大倍率',
-                  items: const ['2×', '3×', '4×'],
-                  index: twoXOnly ? 0 : x['scale$i'] as int,
-                  disabled: twoXOnly ? const {1, 2} : const {},
-                  onChanged: (v) {
-                    if (!twoXOnly) change('scale$i', v);
-                  },
-                ),
+                if (blur) ...[
+                  select(
+                    '算法',
+                    'blurAlgorithm',
+                    blurAlgorithms,
+                    disabled: info['alh'] == false ? const {1} : const {},
+                    help: () => showHelp(nav.currentContext!, motionBlurHelp),
+                  ),
+                  if (info['alh'] == false) const Hint('当前设备无法使用 ALH，已选用快速算法。'),
+                  slider('模糊率', 'blurRate', 0, 100, 100, suffix: '%'),
+                  slider('融合效果', 'blurBlend', 0, 100, 100, suffix: '%'),
+                  select('方向', 'blurDirection', blurDirections),
+                  const Hint('保留原片分辨率与帧率，自动保护静止区域和转场。'),
+                ] else
+                  Choice(
+                    key: ValueKey('scale$i'),
+                    label: interp ? '补帧倍率' : '放大倍率',
+                    items: const ['2×', '3×', '4×'],
+                    index: twoXOnly ? 0 : x['scale$i'] as int,
+                    disabled: twoXOnly ? const {1, 2} : const {},
+                    onChanged: (v) {
+                      if (!twoXOnly) change('scale$i', v);
+                    },
+                  ),
                 if (image) ...[
                   select(
                     '超分模型',
@@ -1832,7 +1954,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     show: x['scene'],
                     child: slider('转场阈值', 'sceneCut', 0, 100, 100),
                   ),
-                ] else ...[
+                ] else if (!blur) ...[
                   select(
                     '超分模型',
                     'videoModel',
@@ -1967,9 +2089,14 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             Panel(
               animate: image,
               children: [
-                if (image)
-                  select('输出格式', 'jpeg', ['PNG', 'JPG'])
-                else
+                if (image) ...[
+                  select('输出格式', 'jpeg', ['PNG', 'JPG']),
+                  if (x['jpeg'] == 1)
+                    KeyedSubtree(
+                      key: _jpegControl,
+                      child: slider('JPG 质量', 'jpegQuality', 1, 100, 99),
+                    ),
+                ] else
                   Choice(
                     key: ValueKey('export$i'),
                     label: '视频码率 / 画质',
@@ -2057,6 +2184,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   ),
                 ],
                 if (i == 2) toggle('保留音频', 'keepAudio'),
+                if (blur) toggle('保留音频', 'blurKeepAudio'),
               ],
             ),
           ],
@@ -2269,12 +2397,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       child: Column(
         children: [
           SupportPanel(
-            onSponsor: () => guard(() async {
-              await api.native('sponsor');
-            }),
-            onSave: () => guard(() async {
-              if (await api.native('saveSponsor') == true) toast('赞赏码已保存到相册');
-            }),
+            onSponsor: _sponsor,
+            onSave: _saveSponsor,
+            onQrViewed: () => unawaited(_snoozeSupport(true)),
           ),
           Reveal(
             show:

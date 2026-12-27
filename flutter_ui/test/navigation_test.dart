@@ -149,7 +149,9 @@ void main() {
         for (var i = 0; i < t.widgetList(tiles).length; i++)
           t
               .widget<Text>(
-                find.descendant(of: tiles.at(i), matching: find.byType(Text)).first,
+                find
+                    .descendant(of: tiles.at(i), matching: find.byType(Text))
+                    .first,
               )
               .data,
       ];
@@ -217,8 +219,17 @@ void main() {
     t,
   ) async {
     await start(t);
-    for (final i in [1, 2, 3, 1, 0, 3, 0, 2, 1]) {
-      await t.tap(find.text(['图片放大', '视频补帧', '视频超分', '设置'][i]).last);
+    for (final i in [
+      for (int i = 1; i < titles.length; i++) i,
+      1,
+      0,
+      settingsPage,
+      if (settingsPage > 3) 3,
+      0,
+      2,
+      1,
+    ]) {
+      await t.tap(find.text(titles[i]).last);
       await t.pump(const Duration(milliseconds: 8));
       expect(find.byKey(PageStorageKey('page-$i')), findsOneWidget);
       expect(t.takeException(), isNull);

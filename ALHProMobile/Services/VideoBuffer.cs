@@ -119,6 +119,14 @@ internal sealed class VideoBuffer : IDisposable
         W = bitmap.Width;
         H = bitmap.Height;
     }
+    // The encoder may retain this buffer after the next pair is rendered.
+    internal VideoBuffer(int w, int h, VideoPool pool)
+    {
+        this.pool = pool;
+        W = w;
+        H = h;
+        Planes = pool.RentPlanar(checked(w * h * 3 / 2));
+    }
     internal VideoBuffer(byte[] planes, int offset, int w, int h, VideoPool pool)
     {
         this.pool = pool;

@@ -9,6 +9,7 @@ internal sealed record VideoUpscalePlan(int SourceW, int SourceH, double Scale, 
 	int W, int H, int EncoderFps, bool MemoryLimited, bool EncoderLimited, long RequiredBytes)
 {
 	internal bool SoftwareHevc { get; init; }
+	internal bool LocalPlayback { get; init; }
 	internal bool NeedsApproval => W != RequestedW || H != RequestedH;
 	internal long Pixels => (long)W * H;
 	internal bool UseX2 => W <= 2 * SourceW && H <= 2 * SourceH;
@@ -47,7 +48,10 @@ internal sealed record VideoUpscalePlan(int SourceW, int SourceH, double Scale, 
 
 internal static class VideoUpscalePolicy
 {
-	internal const int MaxInputSide = 4096;
+	// Admit 5K/8K and panoramic sources by area. The decoder and the full
+	// pipeline peak still have to fit, independent of aspect ratio.
+	internal const int MaxInputSide = 16_888;
+	internal const long MaxInputPixels = 35_651_584;
 	// Stored video IDs 0..2 are shared with photos. Photo ID 4 (x4plus)
 	// must never be selected by a video job.
 	// Legacy video IDs 3/4 (old light/sharp ArtCNN) both migrate to the single light model.
@@ -90,17 +94,34 @@ internal static class VideoUpscalePolicy
 	// the reference, reconstruction, coding trees and per-thread workspaces.
 	internal static long HevcReserve(long pixels) => checked(32 * MiB + 12 * pixels);
 
+	// Keep the approved geometry immutable. A compatible alternative must be
+	// separately selected and cannot upscale less than the original canvas.
+	internal static VideoUpscalePlan? PlaybackAlternative(VideoUpscalePlan target,
+		long? available, bool is64Bit, bool hasX2, bool largeWorkspace, Func<int,int,bool> supported)
+	{
+		if (!target.SoftwareHevc) return null;
+		try
+		{
+			bool Fits(int w, int h) => w <= target.W && h <= target.H && supported(w, h);
+			var option = Plan(target.SourceW, target.SourceH, target.Scale, target.EncoderFps,
+				available, is64Bit, hasX2, Fits, largeWorkspace: largeWorkspace);
+			return option.Pixels < target.Pixels ? option with { LocalPlayback = true } : null;
+		}
+		catch (InvalidOperationException) { return null; }
+	}
+
 	internal static VideoUpscalePlan Plan(int sw, int sh, double scale, int fps, long? available, bool is64Bit,
 		bool hasX2, Func<int, int, bool>? supports, Func<int, int, bool>? supportsSlow = null, bool softwareAvailable = false,
 		bool largeWorkspace = false)
 	{
 		if (sw < 2 || sh < 2) throw new InvalidOperationException("无法读取视频尺寸，请检查原片能否正常播放。");
-		if (Math.Max(sw, sh) > MaxInputSide)
-			throw new InvalidOperationException($"原片为 {sw}×{sh}，视频超分支持长边不超过 {MaxInputSide} 像素的原片。");
+		if (Math.Max(sw, sh) > MaxInputSide || (long)sw * sh > MaxInputPixels)
+			throw new InvalidOperationException($"原片为 {sw}×{sh}，视频超分支持长边至 {MaxInputSide} 像素、总像素至 {MaxInputPixels:N0}。");
 		if (!double.IsFinite(scale) || scale < 1 || scale > 4 || fps < 1)
 			throw new ArgumentOutOfRangeException(nameof(scale), "无效的超分倍率或帧率");
 		static int Even(double n) => Math.Max(2, (int)Math.Round(n / 2) * 2);
-		int rw = Even(sw * scale), rh = Even(sh * scale);
+		int rw = Math.Max((sw + 1) & ~1, Even(sw * scale));
+		int rh = Math.Max((sh + 1) & ~1, Even(sh * scale));
 		long source = (long)sw * sh;
 		long budget = Math.Min(available ?? long.MaxValue, is64Bit ? long.MaxValue : 640 * MiB);
 		// Scale the video canvas budget with measured available memory on 64-bit devices.
@@ -121,24 +142,21 @@ internal static class VideoUpscalePolicy
 			bool useSoftware = false;
 			if (supports != null && !supports(w, h))
 			{
-				if (supportsSlow?.Invoke(w, h) == true)
-				{
-					// Only the MediaFormat key changes. The stream retains all source PTS.
-					rate = Math.Min(fps, 24);
-				}
-				else if (softwareAvailable && FitsSoftwareHevc(w, h, fps))
+				bool fitsSoftware = softwareAvailable && FitsSoftwareHevc(w, h, fps);
+				if (fitsSoftware && peak + HevcReserve(pixels) <= budget)
 				{
 					peak += HevcReserve(pixels);
-					if (peak > budget)
-					{
-						memoryLimited = true;
-						return null;
-					}
 					useSoftware = true;
+				}
+				else if (supportsSlow?.Invoke(w, h) == true)
+				{
+					// Even this fallback needs a supported geometry and a real stream test.
+					rate = Math.Min(fps, 24);
 				}
 				else
 				{
-					encoderLimited = true;
+					if (fitsSoftware) memoryLimited = true;
+					else encoderLimited = true;
 					return null;
 				}
 			}

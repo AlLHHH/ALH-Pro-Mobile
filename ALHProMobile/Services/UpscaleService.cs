@@ -307,14 +307,13 @@ public static class UpscaleService
 
 	public const int NativeScale = 4;
 
-	public const int MaxInputSide = VideoUpscalePolicy.MaxInputSide;
+	public const int MaxInputSide = PhotoSizePolicy.MaxSide;
 
-	public const int MaxOutputSide = 4096;
+	public const int MaxOutputSide = PhotoSizePolicy.MaxSide;
 
-	public const long ComposeBudgetBytes = 167772160L;
+	public const long ComposeBudgetBytes = PhotoSizePolicy.MaxBytes;
 
-	/// <summary>视频超分允许的源长边(与缩放解码上限一致)。超过它不再静默预缩,而是明确拒绝。</summary>
-	public const int VideoMaxSourceSide = MaxInputSide;
+	public const int VideoMaxSourceSide = VideoUpscalePolicy.MaxInputSide;
 
 	public static UpscaleModel Current => ModelList[Math.Clamp(AppSettings.UpscaleModel, 0, ModelList.Length - 1)];
 
@@ -946,6 +945,7 @@ public static class UpscaleService
 				bool gateForcedCpu = false;
 				bool fallbackFromManualNpu = false;
 				bool adreno = !emulatorBlocked && DeviceCapabilities.Adreno != AdrenoClass.Other;
+				bool watchDriver = adreno || (!emulatorBlocked && gpu && DeviceCapabilities.Mali != MaliClass.Other);
 				string npuVariant = useX2 ? "#x2" : useX3 ? "#x3" : "#native";
 				string npuGateKey = NpuGateKey(model, npuVariant);
 				if (tryNpu && !emulatorBlocked && !manualNpu && UpscaleNpuWatch.Recover(model.Key))
@@ -960,14 +960,10 @@ public static class UpscaleService
 					if (manualNpu) fallbackFromManualNpu = true;
 					AppDebug.LogD($"超分 NPU 本会话已停用({model.Key}{npuVariant}: {npuDeadWhy})，改走 GPU/CPU");
 				}
-				if (gpu && adreno && !manualGpu && UpscaleGpuWatch.Recover(model.Key))
+				if (gpu && !manualNpu && !manualGpu && UpscaleGpuWatch.Recover(model.Key))
 				{
-					if (!manualNpu)
-					{
-						gateForcedCpu = true;
-						gpu = false;
-						AppDebug.Log("上次超分在长时间等待 GPU 时中断，本次自动模式改用 CPU，不改动推理设备设置。");
-					}
+					_gateDead[GateKey(model)] = "上次 GPU 推理失败或中断，本次自动模式跳过 GPU";
+					_gpuGateDead = true;
 				}
 				if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
 				{
@@ -1027,7 +1023,7 @@ public static class UpscaleService
 					{
 						try
 						{
-							using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
+							using var watch = gpu && watchDriver ? new UpscaleGpuWatch(model.Key) : null;
 							autoCacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: true) + probeSuffix;
 						}
 						catch (Exception exCacheKey)
@@ -1136,7 +1132,7 @@ public static class UpscaleService
 						{
 							try
 							{
-								using var watch = gpu && adreno ? new UpscaleGpuWatch(model.Key) : null;
+								using var watch = gpu && watchDriver ? new UpscaleGpuWatch(model.Key) : null;
 								cacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: useAutoKey) + probeSuffix;
 							}
 							catch (Exception exCacheKey)
@@ -1225,7 +1221,7 @@ public static class UpscaleService
 						bool gpuFp16 = true;
 						bool gpuMixed = false;
 						double cpuMs1 = 0, cpuMs2 = 0, gpuMs1 = 0, gpuMs2 = 0;
-						using var probeWatch = adreno ? new UpscaleGpuWatch(model.Key) : null;
+						using var probeWatch = watchDriver ? new UpscaleGpuWatch(model.Key) : null;
 						// Some drivers miscompute half-precision arithmetic. Keep the
 						// lower-bandwidth storage option only if the FP32 check passes.
 						foreach (int precision in new[] { 0, 1, 2 })
@@ -1975,15 +1971,38 @@ public static class UpscaleService
 		}
 	}
 
-	private static NcnnNet NcnnForSize(int w, int h, UpscaleRunner runner, int cpuThreads)
+	private static void QuarantineGpu(UpscaleRunner runner)
+	{
+		string key = GateKey(runner.Model);
+		bool first;
+		lock (_lock)
+		{
+			first = _gateDead.TryAdd(key, "GPU 实际分块推理失败");
+			_gpuGateDead = true;
+			// Only detach this model's Vulkan nets. Other frames may still own them.
+			for (int i = _netOrder.Count; i > 0; i--)
+			{
+				var entry = _netOrder.Dequeue();
+				if (entry.backend > 0 && entry.model == runner.NcnnParam)
+				{
+					if (_ncnnNets.Remove(entry, out var net)) _retired.Add(net);
+				}
+				else _netOrder.Enqueue(entry);
+			}
+		}
+		if (first) UpscaleGpuWatch.RememberFailure(runner.Model.Key);
+	}
+
+	private static NcnnNet NcnnForSize(int w, int h, UpscaleRunner runner, int cpuThreads, bool gpu)
 	{
 		(int, string, int, int) tuple;
 		bool disablePool;
-		bool gpu = runner.UseGpu;
 		bool mixed = gpu && runner.GpuMixed;
+		bool Blocked() => gpu && _gpuGateDead && _gateDead.ContainsKey(GateKey(runner.Model));
 		int threads = !gpu && cpuThreads > 0 ? cpuThreads : DeviceCapabilities.NcnnThreads;
 		lock (_lock)
 		{
+			if (Blocked()) throw new InvalidOperationException("超分 GPU 已停用");
 			// One repeating CPU shape owns a local allocator. A single unpooled
 			// net serves every edge shape, so odd edges cannot grow the pool.
 			bool warm = _compactCache && !gpu && !runner.Model.ResidualAdd && _cpuPoolShape == (w, h);
@@ -2005,6 +2024,11 @@ public static class UpscaleService
 		}
 		lock (_lock)
 		{
+			if (Blocked())
+			{
+				_retired.Add(ncnnNet);
+				throw new InvalidOperationException("超分 GPU 建网期间已停用");
+			}
 			if (_ncnnNets.TryGetValue(tuple, out NcnnNet existing))
 			{
 				_retired.Add(ncnnNet);
@@ -2131,8 +2155,18 @@ public static class UpscaleService
 			{
 				if (_retired.Count > 0)
 				{
-					list = new List<NcnnNet>(_retired);
-					_retired.Clear();
+					// A failed driver may still own work from another tile. Release its
+					// Vulkan resources only after the last renderer exits.
+					if (betweenTiles && _gpuGateDead)
+					{
+						list = _retired.FindAll(net => !net.VulkanActive);
+						_retired.RemoveAll(net => !net.VulkanActive);
+					}
+					else
+					{
+						list = new List<NcnnNet>(_retired);
+						_retired.Clear();
+					}
 				}
 				if (_retiredNpu.Count > 0)
 				{
@@ -2187,7 +2221,7 @@ public static class UpscaleService
 		return "关";
 	}
 
-	public static async Task<(int w, int h)> UpscaleAsync(string input, string output, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, bool jpeg = false, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = ComposeBudgetBytes, BlurRepairMode blurRepairMode = BlurRepairMode.Auto, UpscaleRunner? runnerOverride = null)
+	public static async Task<(int w, int h)> UpscaleAsync(string input, string output, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, bool jpeg = false, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = -1, BlurRepairMode blurRepairMode = BlurRepairMode.Auto, UpscaleRunner? runnerOverride = null, int jpegQuality = PhotoJpegQuality.Default)
 	{
 		lock (_lock)
 		{
@@ -2204,8 +2238,8 @@ public static class UpscaleService
 					JobMetrics.Stage("准备图片模型");
 				}
 				double clampedScale = ClampModelScale(scale, modelIndex, video: false);
-				using var src = DecodeForProcessing(input, clampedScale, maxOutputSide, maxComposeBytes);
-				var plan = PlanPhoto(src, clampedScale, blurRepairMode, ct, ModelList[Math.Clamp(modelIndex < 0 ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)].NativeScale);
+				using var src = DecodeForProcessing(input, clampedScale, maxOutputSide, maxComposeBytes, out var canvas);
+				var plan = PlanPhoto(src, clampedScale, blurRepairMode, ct, canvas, ModelList[Math.Clamp(modelIndex < 0 ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)].NativeScale);
 				bool canUseOverride = runnerOverride != null && (plan?.ApplyPreScale != true || runnerOverride.NativeScale >= 4);
 				runner = canUseOverride
 					? runnerOverride
@@ -2216,13 +2250,24 @@ public static class UpscaleService
 				if (runnerOverride == null && plan?.ApplyPreScale != true)
 					runner = SelectForInput(runner, buffer, src.Width, src.Height, AppSettings.PerfGear,
 						(int)Math.Round(clampedScale * 100));
-				using var bmp = RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, maxOutputSide, blurRepairMode, plan, trackMetrics, buffer);
+				// Only stream jobs without a whole-frame filter. Alpha, repair
+				// passes and JPEG must retain their original processing paths.
+				using var strips = !jpeg && Math.Max(canvas.w, canvas.h) > 4096 &&
+					plan?.ApplyPreScale != true && denoise == 0 && clarity == 0 && sharpen == 0 &&
+					unsharp == 0 && dehaze == 0 && detail == 0 && deblur == 0
+					? new PhotoStripPng(output, canvas.w, canvas.h) : null;
+				using var bmp = RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, canvas, blurRepairMode, plan, trackMetrics, buffer, strips);
 				JobPause.Wait(ct);
 				if (runnerOverride == null) JobMetrics.Stage("保存图片");
 				progress?.Report((99, "保存…"));
-				SaveBmp(bmp, output, jpeg);
+				if (strips?.Started == true)
+				{
+					strips.Complete(ct);
+					AppDebug.Log($"[图片分条] 保存完成 {canvas.w}×{canvas.h}");
+				}
+				else SaveBmp(bmp, output, jpeg, jpegQuality);
 				if (!ct.IsCancellationRequested) SaveTiming(buffer);
-				return (bmp.Width, bmp.Height);
+				return strips?.Started == true ? canvas : (bmp.Width, bmp.Height);
 			}, ct);
 			progress?.Report((100, "完成"));
 			return result;
@@ -2239,7 +2284,7 @@ public static class UpscaleService
 		}
 	}
 
-	public static async Task<SKBitmap> UpscaleToBitmapAsync(string input, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = ComposeBudgetBytes, BlurRepairMode blurRepairMode = BlurRepairMode.Auto)
+	public static async Task<SKBitmap> UpscaleToBitmapAsync(string input, double scale, int denoise = 0, int clarity = 0, int sharpen = 0, int unsharp = 0, int dehaze = 0, int detail = 0, int deblur = 0, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int modelIndex = -1, int maxOutputSide = MaxOutputSide, long maxComposeBytes = -1, BlurRepairMode blurRepairMode = BlurRepairMode.Auto)
 	{
 		lock (_lock)
 		{
@@ -2251,10 +2296,10 @@ public static class UpscaleService
 			return await Task.Run(async () =>
 			{
 				double clampedScale = ClampModelScale(scale, modelIndex, video: false);
-				using var src = DecodeForProcessing(input, clampedScale, maxOutputSide, maxComposeBytes);
-				var plan = PlanPhoto(src, clampedScale, blurRepairMode, ct, ModelList[Math.Clamp(modelIndex < 0 ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)].NativeScale);
+				using var src = DecodeForProcessing(input, clampedScale, maxOutputSide, maxComposeBytes, out var canvas);
+				var plan = PlanPhoto(src, clampedScale, blurRepairMode, ct, canvas, ModelList[Math.Clamp(modelIndex < 0 ? AppSettings.UpscaleModel : modelIndex, 0, ModelList.Length - 1)].NativeScale);
 				runner = await GetRunnerAsync(clampedScale, modelIndex, ct, preferNative4x: plan?.ApplyPreScale == true);
-				return RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, maxOutputSide, blurRepairMode, plan);
+				return RunCoreOnBitmap(src, clampedScale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, canvas, blurRepairMode, plan);
 			}, ct);
 		}
 		finally
@@ -2313,38 +2358,28 @@ public static class UpscaleService
 	{
 		return Task.Run(delegate
 		{
-			bool downscaled;
-			SKBitmap sKBitmap = FrameTools.DecodeScaled(input, 4096, out downscaled);
+			var sKBitmap = DecodeForProcessing(input, 1, MaxOutputSide, -1, out _);
 			return Enhance(sKBitmap, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, HasTransparency(sKBitmap) ? sKBitmap : null);
 		}, ct);
 	}
 
-	public static Task EnhanceAsync(string input, string output, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, bool jpeg, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken))
+	public static Task EnhanceAsync(string input, string output, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, bool jpeg, IProgress<(int pct, string msg)>? progress = null, CancellationToken ct = default(CancellationToken), int jpegQuality = PhotoJpegQuality.Default)
 	{
 		return Task.Run(delegate
 		{
-			bool downscaled;
-			SKBitmap sKBitmap = FrameTools.DecodeScaled(input, 4096, out downscaled);
-			if (downscaled)
-			{
-				AppDebug.Log($"⚠ 本次仅增强同样按 {4096} 上限缩小输入({sKBitmap.Width}×{sKBitmap.Height})" + " —— 与超分共用同一规则,所以输出分辨率会跟着变");
-			}
+			var sKBitmap = DecodeForProcessing(input, 1, MaxOutputSide, -1, out _);
 			using SKBitmap bmp = Enhance(sKBitmap, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, HasTransparency(sKBitmap) ? sKBitmap : null);
-			SaveBmp(bmp, output, jpeg);
+			SaveBmp(bmp, output, jpeg, jpegQuality);
 		}, ct);
 	}
 
-	/// <summary>
-	/// 图片页/旧调用口径:按整帧 160MB 预算预缩 + 输出长边 4096 上限。
-	/// 视频作业不走这里,改用 <see cref="VideoUpscalePolicy"/> 的“源尺寸 × 倍率”口径。
-	/// </summary>
+	internal static long PhotoBudget(bool parallel = false) =>
+		PhotoSizePolicy.Budget(MemoryGuard.AvailableBytes(), System.Environment.Is64BitProcess, parallel);
+
 	public static (int w, int h) OutputSize(int srcW, int srcH, double scale, int modelIndex = -1)
 	{
-		(int w, int h) tuple = DecodeSize(srcW, srcH, scale, MaxInputSide, ComposeBudgetBytes, MaxOutputSide);
-		int item = tuple.w;
-		int item2 = tuple.h;
-		double num = EffectiveScale(item, item2, scale, MaxOutputSide);
-		return (w: Math.Max(1, (int)Math.Round((double)item * num)), h: Math.Max(1, (int)Math.Round((double)item2 * num)));
+		var plan = PhotoSizePolicy.Plan(srcW, srcH, ClampModelScale(scale, modelIndex), PhotoBudget());
+		return (plan.W, plan.H);
 	}
 
 	/// <summary>是否还有正在推理/编码超分的使用者(图片放大页、另一作业)。用于判断能否安全释放常驻网络。</summary>
@@ -2368,32 +2403,19 @@ public static class UpscaleService
 		{
 			return (w: Math.Max(1, srcW), h: Math.Max(1, srcH));
 		}
-		if (modelScale < 1)
-		{
-			modelScale = 4;
-		}
-		if (maxInputSide < 1)
-		{
-			maxInputSide = MaxInputSide;
-		}
-		double val = Math.Min(1.0, (double)maxInputSide / (double)Math.Max(srcW, srcH));
-		if (maxComposeBytes > 0)
-		{
-			long num = (long)srcW * (long)srcH;
-			double actualScale = EffectiveScale(srcW, srcH, modelScale, maxOutputSide);
-			double num2 = actualScale * actualScale * 4.0;
-			val = Math.Min(val, Math.Sqrt((double)maxComposeBytes / (num2 * (double)num)));
-		}
-		return (w: Math.Max(1, (int)Math.Round((double)srcW * val)), h: Math.Max(1, (int)Math.Round((double)srcH * val)));
+		var plan = PhotoSizePolicy.Plan(srcW, srcH, modelScale < 1 ? 4 : Math.Min(modelScale, 4),
+			maxComposeBytes > 0 ? maxComposeBytes : ComposeBudgetBytes, maxOutputSide);
+		if (maxInputSide <= 0 || plan.DecodeSide <= maxInputSide) return (plan.InputW, plan.InputH);
+		var smaller = PhotoSizePolicy.Plan(srcW, srcH, 1, ComposeBudgetBytes, maxInputSide);
+		return (smaller.InputW, smaller.InputH);
 	}
 
-	/// <summary>旧口径:图片页默认 4096 输出上限。视频作业传 0(不设上限),尺寸由 VideoUpscalePolicy 另判。</summary>
 	public static double EffectiveScale(int srcW, int srcH, double scale)
 	{
 		return EffectiveScale(srcW, srcH, scale, MaxOutputSide);
 	}
 
-	/// <summary>maxOutputSide 传 0 表示不设输出长边上限(视频作业走这条);图片页默认仍 4096。</summary>
+	/// <summary>maxOutputSide 传 0 表示不设输出长边上限(视频作业走这条);图片另按可用内存限制总像素。</summary>
 	public static double EffectiveScale(int srcW, int srcH, double scale, int maxOutputSide)
 	{
 		if (scale <= 1.0)
@@ -2411,7 +2433,7 @@ public static class UpscaleService
 
 	// Plan before loading weights. In auto mode a clean 2× image must not
 	// pay for two ArtCNN passes or a full 4× intermediate on every tile.
-	private static BlurPreScalePlan? PlanPhoto(SKBitmap src, double requested, BlurRepairMode mode, CancellationToken ct, int modelNativeScale = 4)
+	private static BlurPreScalePlan? PlanPhoto(SKBitmap src, double requested, BlurRepairMode mode, CancellationToken ct, (int w, int h) canvas, int modelNativeScale = 4)
 	{
 		ct.ThrowIfCancellationRequested();
 		if (mode == BlurRepairMode.Off) return null;
@@ -2424,14 +2446,14 @@ public static class UpscaleService
 		double edge = mode == BlurRepairMode.Auto
 			? BlurPreScalePolicy.EstimateBlurWidth(ToGray8(src), src.Width, src.Height) : 0;
 		ct.ThrowIfCancellationRequested();
-		return BlurPreScalePolicy.Plan(src.Width, src.Height, Math.Clamp(requested, 1.0, 4.0), mode, edge);
+		return BlurPreScalePolicy.Plan(src.Width, src.Height, Math.Clamp(requested, 1.0, 4.0), mode, edge, canvas);
 	}
 
 	/// <summary>
 	/// 自动按模糊程度选比例，固定缩放绕过检测，关闭时直接超分。
 	/// 透明图 Alpha 只在最终输出尺寸按原始 Alpha 合成一次。
 	/// </summary>
-	private static SKBitmap RunCoreOnBitmap(SKBitmap src, double requested, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, int maxOutputSide, BlurRepairMode blurRepairMode, BlurPreScalePlan? plan, bool trackMetrics = true, VideoTileBuffer? buffer = null)
+	private static SKBitmap RunCoreOnBitmap(SKBitmap src, double requested, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, (int w, int h) canvas, BlurRepairMode blurRepairMode, BlurPreScalePlan? plan, bool trackMetrics = true, VideoTileBuffer? buffer = null, PhotoStripPng? strips = null)
 	{
 		int width = src.Width;
 		int height = src.Height;
@@ -2441,22 +2463,18 @@ public static class UpscaleService
 		{
 			return RunBlurPlan(src, plan, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, out _, out _, trackMetrics);
 		}
-		double num = EffectiveScale(width, height, req, maxOutputSide);
-		(int, int) result = OutSize(width, height, num);
-		if (num > 1.0)
-		{
-			AppDebug.LogD($"输出尺寸: {result.Item1}×{result.Item2} · 模型 {runner.NativeScale}x" + ((num < req - 1E-06) ? $" · 受输出上限 {(maxOutputSide > 0 ? maxOutputSide.ToString() : "无")}px 限制" : "") + ((requested > (double)runner.NativeScale) ? " · 超出模型上限的部分是插值" : ""));
-			progress?.Report((3, $"输出 {result.Item1}×{result.Item2}"));
-		}
-		SKBitmap bmp = RunCoreInner(src, num, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, progress, ct, tileBuffer: buffer, trackMetrics: trackMetrics);
-		return bmp;
+		double scale = Math.Min(req, Math.Max((double)canvas.w / width, (double)canvas.h / height));
+		AppDebug.LogD($"输出尺寸 {canvas.w}×{canvas.h} · 模型 {runner.NativeScale}x");
+		progress?.Report((3, $"输出 {canvas.w}×{canvas.h}"));
+		return RunCoreInner(src, scale, runner, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur,
+			progress, ct, tileBuffer: buffer, imageTarget: canvas, trackMetrics: trackMetrics, strips: strips);
 	}
 
 	private static void LogBlurPlan(UpscaleRunner runner, BlurPreScalePlan plan, BlurRepairMode mode)
 	{
 		try
 		{
-			string cap = plan.OutputCapped ? $"（请求 {plan.DesiredOutputWidth}×{plan.DesiredOutputHeight}，受 4096/内存保护）" : "";
+			string cap = plan.OutputCapped ? $"（请求 {plan.DesiredOutputWidth}×{plan.DesiredOutputHeight}，受画布或可用内存限制）" : "";
 			AppDebug.LogD($"模糊检测: E={plan.EdgeWidthPx:0.0}px · 模式={AppSettings.BlurRepairModeName((int)mode)} · 严重度={plan.Severity} · 两步法={plan.UsesTwoStep} · 输出 {plan.OutputWidth}×{plan.OutputHeight}{cap}");
 			AppDebug.Log(plan.Message);
 			if (runner.Model.Key == "lsdir-r3" && plan.Severity != BlurSeverity.None)
@@ -2548,29 +2566,18 @@ public static class UpscaleService
 		return gray;
 	}
 
-	/// <summary>
-	/// 解码一帧待超分图。maxComposeBytes 是“整帧内存预算”;视频分块路径传 0 =
-	/// 不按整帧预算预缩(分块内存只取决于块大小),避免 4K/1440p 先被抹掉细节再放大。
-	/// </summary>
-	private static SKBitmap DecodeForProcessing(string input, double requested, int maxOutputSide, long maxComposeBytes)
+	private static SKBitmap DecodeForProcessing(string input, double requested, int maxOutputSide,
+		long maxComposeBytes, out (int w, int h) canvas)
 	{
-		bool downscaled;
-		SKBitmap sKBitmap = FrameTools.DecodeScaled(input, MaxInputSide, out downscaled);
-		int width = sKBitmap.Width;
-		int height = sKBitmap.Height;
-		var (num, num2) = DecodeSize(width, height, requested, MaxInputSide, maxComposeBytes, maxOutputSide);
-		if (num != width || num2 != height)
-		{
-			SKBitmap sKBitmap2 = ResizeTo(sKBitmap, num, num2);
-			sKBitmap.Dispose();
-			sKBitmap = sKBitmap2;
-			AppDebug.LogD($"原图 {width}×{height} → 按整帧内存预算缩到 {sKBitmap.Width}×{sKBitmap.Height}(视频分块路径不走这一步)");
-		}
-		else if (downscaled)
-		{
-			AppDebug.LogD($"原图 {width}×{height} 超过长边 {MaxInputSide}:按上限缩放解码");
-		}
-		return sKBitmap;
+		var (w, h) = FrameTools.PhotoDimensions(input);
+		var size = PhotoSizePolicy.Plan(w, h, requested,
+			maxComposeBytes < 0 ? PhotoBudget() : maxComposeBytes == 0 ? ComposeBudgetBytes : maxComposeBytes, maxOutputSide);
+		canvas = (size.W, size.H);
+		MemoryGuard.Require(checked(size.InputPixels * 8 + (64L << 20)), "图片解码");
+		if (size.Limited) AppDebug.Log($"[图片] {w}×{h} 按可用内存与画布上限输出 {size.W}×{size.H}");
+		var decoded = FrameTools.DecodeScaled(input, size.DecodeSide, out _);
+		if (decoded.Width == size.InputW && decoded.Height == size.InputH) return decoded;
+		using (decoded) return ResizeTo(decoded, size.InputW, size.InputH);
 	}
 
 	private static (int w, int h) OutSize(int sw, int sh, double scale)
@@ -2585,7 +2592,7 @@ public static class UpscaleService
 
 	private static long _tileLayoutLogKey;
 
-	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, SKBitmap? nextFrame = null, int videoTileSize = 0, bool trackMetrics = true)
+	private static SKBitmap RunCoreInner(SKBitmap src, double scale, UpscaleRunner runner, int denoise, int clarity, int sharpen, int unsharp, int dehaze, int detail, int deblur, IProgress<(int pct, string msg)>? progress, CancellationToken ct, SKBitmap? alphaRefOverride = null, bool skipEnhance = false, VideoUpscalePlan? videoTarget = null, VideoTileBuffer? tileBuffer = null, (int w, int h)? imageTarget = null, SKBitmap? nextFrame = null, int videoTileSize = 0, bool trackMetrics = true, PhotoStripPng? strips = null)
 	{
 		int width = src.Width;
 		int height = src.Height;
@@ -2595,7 +2602,7 @@ public static class UpscaleService
 		bool flag = videoTarget == null && HasTransparency(src);
 		// Blur-repair passes have their own restoration and may run twice.
 		// Never enhance their intermediate or a premultiplied transparent edge.
-		bool correctAnime = !flag && imageTarget == null;
+		bool correctAnime = !flag && !skipEnhance;
 		bool tightenEdges = correctAnime && runner.Model.Key == "artcnn-c4f32-ds";
 		long canvasBytes = checked((long)item * item2 * 4);
 		long canvases = canvasBytes * (flag ? 3 : 2);
@@ -2734,8 +2741,19 @@ public static class UpscaleService
 		// num5/num6 是“目标像素 / 源像素”;相邻块共用同一取整公式,边界严格对齐。
 		double num5 = (double)item / (double)width;
 		double num6 = (double)item2 / (double)height;
+		int multiple = item / width;
+		bool reconstruct = correctAnime && runner.Model.Key == "animevideov3" &&
+			src.ColorType == SKColorType.Bgra8888 && multiple is >= 2 and <= 4 &&
+			item == width * multiple && item2 == height * multiple;
+		if (flag || reconstruct || videoTarget != null || num3 <= 1) strips = null;
+		int canvasRows = strips == null ? item2 : PhotoStripPng.WindowHeight(item2, tileH, num6);
+		if (strips != null)
+		{
+			canvases = checked((long)item * canvasRows * 4 + item * 3 + 1);
+			AppDebug.LogD($"[图片分条] {item}×{item2}，滚动画布 {canvasRows} 行");
+		}
 		MemoryGuard.Require(canvases + (64L << 20), "超分", refresh: false);
-		SKBitmap sKBitmap3 = new SKBitmap(new SKImageInfo(item, item2, SKColorType.Bgra8888, SKAlphaType.Opaque));
+		SKBitmap sKBitmap3 = new SKBitmap(new SKImageInfo(item, canvasRows, SKColorType.Bgra8888, SKAlphaType.Opaque));
 		// 所有分块(含直写)都覆盖完整目标矩形且输出不透明,无需先整幅清黑再覆盖一次。
 		int num7 = 0;
 		long extraTileBytes = (usePadded
@@ -2777,8 +2795,10 @@ public static class UpscaleService
 			if (photo && trackMetrics) JobMetrics.Stage("图片分块推理");
 			try
 			{
+				int stripTop = 0;
 				for (int i = 0; i < num3; i++)
 				{
+					int paintedBottom = stripTop;
 					for (int j = 0; j < num2; j++)
 					{
 						if (photo) JobPause.Wait(ct);
@@ -2884,6 +2904,16 @@ public static class UpscaleService
 							int num30 = (int)Math.Round((double)(num9 + num26) * num6);
 							int seamX = (num4 > 1 && j > 0) ? (int)Math.Round((double)(num8 + num12) * num5) : num27;
 							int seamY = (num4 > 1 && i > 0) ? (int)Math.Round((double)(num9 + num13) * num6) : num28;
+							if (strips != null)
+							{
+								// Round on the full canvas before translating to the window.
+								paintedBottom = num30;
+								num28 -= stripTop;
+								num30 -= stripTop;
+								seamY -= stripTop;
+								if (num28 < 0 || num30 > canvasRows)
+									throw new InvalidDataException("图片分条重叠范围异常");
+							}
 							bool capturedHit = hit;
 							bool capturedKeep = keep;
 							bool capturedResidual = runner.ResidualAdd;
@@ -2994,6 +3024,15 @@ public static class UpscaleService
 							progress?.Report((5 + (int)(85.0 * (double)num7 / (double)num4), $"分块 {num7}/{num4}"));
 						}
 					}
+					if (strips != null)
+					{
+						WaitPendingComposite();
+						sKCanvas3.Flush();
+						int next = i + 1 == num3 ? item2 : (int)Math.Round((i + 1) * stepY * num6);
+						strips.WriteRows(WritableCanvas(sKBitmap3), sKBitmap3.RowBytes, next, paintedBottom, ct);
+						sKBitmap3.NotifyPixelsChanged();
+						stripTop = next;
+					}
 				}
 				WaitPendingComposite();
 			}
@@ -3003,10 +3042,7 @@ public static class UpscaleService
 				tileBuffer.TrimAlt();
 			}
 			// Run once on the finished canvas, after all seams and cached tiles.
-			int multiple = item / width;
-			if (correctAnime && runner.Model.Key == "animevideov3" &&
-				src.ColorType == SKColorType.Bgra8888 && multiple is >= 2 and <= 4 &&
-				item == width * multiple && item2 == height * multiple)
+			if (reconstruct)
 			{
 				sKCanvas3.Flush();
 				AnimeReconstruction.Apply(src.GetPixelSpan(), src.RowBytes, width, height,
@@ -3027,6 +3063,9 @@ public static class UpscaleService
 		if (tileBuffer.Trial is { } trial && trial.Device == runner.Device &&
 			timing.Accept(JobThrottle.TimingSnapshot(), ct.IsCancellationRequested, tileBuffer.InferenceCalls, num4))
 			trial.Observe(tileBuffer.InferenceMs, width, height);
+		// Streamed rows have already been composed and written. The caller
+		// owns the window only for disposal and finalizes the PNG separately.
+		if (strips != null) return sKBitmap3;
 		SKBitmap bmp = sKBitmap3;
 		// 目标画布就是 item×item2,这里只是兜底(理论上永远不触发);保留以防尺寸约定被后续改动破坏。
 		if (bmp.Width != item || bmp.Height != item2)
@@ -3117,8 +3156,8 @@ public static class UpscaleService
 				}
 				bool watch = gpu && DeviceCapabilities.Adreno != AdrenoClass.Other;
 				bool watchMali = gpu && !watch && DeviceCapabilities.Mali != MaliClass.Other;
-				using var guard = watch ? new UpscaleGpuWatch(runner.Model.Key) : null;
-				var ncnnNet = NcnnForSize(width, height, runner, buffer.CpuThreads);
+				using var guard = watch || watchMali ? new UpscaleGpuWatch(runner.Model.Key) : null;
+				var ncnnNet = NcnnForSize(width, height, runner, buffer.CpuThreads, gpu);
 				ct.ThrowIfCancellationRequested();
 				bool wasForeground = JobThrottle.Resumed;
 				long bgEpoch = JobThrottle.BackgroundTransitions;
@@ -3187,21 +3226,15 @@ public static class UpscaleService
 			}
 			catch (Exception ex) when (gpu && ex is InvalidOperationException or ExternalException)
 			{
+				QuarantineGpu(runner);
 				ct.ThrowIfCancellationRequested();
 				beforeFallback?.Invoke();
 				runner.UseGpu = false;
 				runner.TimingKey = "";
 				runner.GpuMixed = false;
 				outputIsNhwc = false;
-				_gateDead[GateKey(runner.Model)] = "GPU 实际分块推理失败";
 				buffer.Trial = null;
-				_gpuGateDead = true;
 				buffer.Reuse.Clear();
-				if (Volatile.Read(ref _inFlight) <= 1)
-				{
-					RetireNets();
-					FlushRetired(betweenTiles: true);
-				}
 				AppDebug.Log($"超分 GPU 异常（{width}×{height}，{ex.GetType().Name}），切换 CPU 重算当前块");
 			}
 		}
@@ -3943,13 +3976,12 @@ public static class UpscaleService
 		return sKBitmap;
 	}
 
-	private static void SaveBmp(SKBitmap bmp, string output, bool jpeg)
+	private static void SaveBmp(SKBitmap bmp, string output, bool jpeg, int jpegQuality)
 	{
-		using SKImage sKImage = SKImage.FromBitmap(bmp);
-		using SKData sKData = sKImage.Encode(jpeg ? SKEncodedImageFormat.Jpeg : SKEncodedImageFormat.Png, jpeg ? 92 : 100);
 		using FileStream fileStream = File.Create(output);
-		sKData.SaveTo(fileStream);
-		AppDebug.Log("保存完成: " + output + " · " + AppDebug.SizeText(sKData.Size));
+		if (!bmp.Encode(fileStream, jpeg ? SKEncodedImageFormat.Jpeg : SKEncodedImageFormat.Png, jpeg ? PhotoJpegQuality.Resolve(jpegQuality) : 100)
+			|| fileStream.Position == 0) throw new IOException($"无法保存 {bmp.Width}×{bmp.Height} 图片");
+		AppDebug.Log("保存完成: " + output + " · " + AppDebug.SizeText(fileStream.Position));
 	}
 
 	private unsafe static bool HasTransparency(SKBitmap bmp)

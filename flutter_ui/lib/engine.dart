@@ -17,7 +17,11 @@ class Engine {
       channel.invokeMethod(action, data);
 }
 
-const titles = ['图片放大', '视频补帧', '视频超分', '设置'];
+const titles = ['图片放大', '视频补帧', '视频超分', '运动模糊', '设置'];
+const motionBlurPage = 3;
+final settingsPage = titles.length - 1;
+const blurAlgorithms = ['快速', '高质量 (ALH)'];
+const blurDirections = ['向前', '向后', '前后'];
 const videoTiles = [0, 128, 256, 384, 512];
 // 智能去重显示顺序：保守 · 均衡 · 激进；后端仍沿用 0=均衡、1=激进、2=保守。
 const smartOptions = ['保守', '均衡', '激进'];
@@ -153,20 +157,34 @@ const _legacyDefaults = <String, dynamic>{
   'detail': 0,
   'deblur': 0,
 };
+const defaultJpegQuality = 92;
 const defaults = <String, dynamic>{
   ..._legacyDefaults,
+  'jpegQuality': defaultJpegQuality,
+  'blurAlgorithm': 0,
+  'blurRate': 50,
+  'blurBlend': 80,
+  'blurDirection': 2,
+  'blurKeepAudio': true,
+  'export3': 2,
   'codec1': 0,
   'codec2': 0,
+  'codec3': 0,
   'bitrate1': 0,
   'bitrate2': 0,
+  'bitrate3': 0,
   'bitrateKbps1': 0,
   'bitrateKbps2': 0,
+  'bitrateKbps3': 0,
   'lastBitrateKbps1': videoBitrateDefaultCustomKbps,
   'lastBitrateKbps2': videoBitrateDefaultCustomKbps,
+  'lastBitrateKbps3': videoBitrateDefaultCustomKbps,
   'bitrateMode1': 0,
   'bitrateMode2': 0,
+  'bitrateMode3': 0,
   'gop1': 1,
   'gop2': 1,
+  'gop3': 1,
 };
 
 // Restore only settings whose type and range match the controls and native
@@ -185,22 +203,33 @@ MapData readOptions(Object? text) {
 
 MapData restoreOptions(MapData saved) {
   const integers = {
+    'blurAlgorithm': (0, 1),
+    'blurRate': (0, 100),
+    'blurBlend': (0, 100),
+    'blurDirection': (0, 2),
+    'export3': (0, 3),
     'scale0': (0, 2),
     'scale1': (0, 2),
     'scale2': (0, 2),
     'jpeg': (0, 1),
+    'jpegQuality': (1, 100),
     'export1': (0, 3),
     'export2': (0, 3),
     'codec1': (0, 3),
     'codec2': (0, 3),
+    'codec3': (0, 3),
     'bitrate1': (0, 14),
     'bitrate2': (0, 14),
+    'bitrate3': (0, 14),
     'lastBitrateKbps1': (videoBitrateMinKbps, videoBitrateMaxKbps),
     'lastBitrateKbps2': (videoBitrateMinKbps, videoBitrateMaxKbps),
+    'lastBitrateKbps3': (videoBitrateMinKbps, videoBitrateMaxKbps),
     'bitrateMode1': (0, 3),
     'bitrateMode2': (0, 3),
+    'bitrateMode3': (0, 3),
     'gop1': (0, 4),
     'gop2': (0, 4),
+    'gop3': (0, 4),
     'videoTile': (0, 4),
     'sceneCut': (0, 100),
     'mode': (0, 2),
@@ -232,7 +261,10 @@ MapData restoreOptions(MapData saved) {
   for (final key in defaults.keys) {
     final value = saved[key];
     if (value is bool && defaults[key] is bool) options[key] = value;
-    if ((key == 'bitrateKbps1' || key == 'bitrateKbps2') && value is int) {
+    if ((key == 'bitrateKbps1' ||
+            key == 'bitrateKbps2' ||
+            key == 'bitrateKbps3') &&
+        value is int) {
       if (value == 0 ||
           (value >= videoBitrateMinKbps && value <= videoBitrateMaxKbps)) {
         options[key] = value;
@@ -249,7 +281,7 @@ MapData restoreOptions(MapData saved) {
     }
   }
   if (!legacy) {
-    for (final page in [1, 2]) {
+    for (final page in [1, 2, motionBlurPage]) {
       final hasDirect = saved.containsKey('bitrateKbps$page');
       final legacyIdx = saved['bitrate$page'];
       if (!hasDirect &&
@@ -284,19 +316,30 @@ bool is2xOnlyModel(int page, MapData prefs) =>
     (page == 2 && videoModel(prefs['videoModel']) == videoCompactModel);
 
 MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
-  final rawScale = 2 + (x['scale$page'] as int);
+  if (page < 0 || page >= settingsPage) {
+    throw RangeError.range(page, 0, settingsPage - 1, 'page');
+  }
+  final rawScale = page == motionBlurPage ? 1 : 2 + (x['scale$page'] as int);
   final scale = is2xOnlyModel(page, prefs) ? 2 : rawScale;
   final half = prefs['rife'] == 0 && prefs['quality'] == 2;
   return {
     'page': page,
     'files': [for (final f in files) f['uri']],
-    'jpeg': x['jpeg'] == 1,
     if (page == 0) ...{
+      'jpeg': x['jpeg'] == 1,
+      if (x['jpeg'] == 1) 'jpegQuality': x['jpegQuality'] ?? defaultJpegQuality,
       'photoModel': prefs['photoModel'],
       'repair': prefs['repair'],
     },
     'spec': {
-      if (page != 1) 'UpscaleScale': scale,
+      if (page == 0 || page == 2) 'UpscaleScale': scale,
+      if (page == motionBlurPage) ...{
+        'BlurAlgorithm': x['blurAlgorithm'],
+        'BlurRate': x['blurRate'],
+        'BlurBlend': x['blurBlend'],
+        'BlurDirection': x['blurDirection'],
+        'KeepAudio': x['blurKeepAudio'],
+      },
       if (page == 0)
         for (final k in [
           'denoise',

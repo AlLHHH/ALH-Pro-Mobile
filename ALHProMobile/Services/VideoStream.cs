@@ -4,9 +4,26 @@ namespace ALHProMobile.Services;
 
 public static partial class VideoService
 {
+    private static unsafe SKBitmap PadFrame(SKBitmap rgb, VideoPool pool)
+    {
+        int w = rgb.Width, h = rgb.Height;
+        var padded = pool.RentBitmap(checked(w + (w & 1)), checked(h + (h & 1)));
+        try
+        {
+            if (rgb.ColorType != SKColorType.Bgra8888 || padded.GetPixels() == 0 ||
+                padded.RowBytes != padded.Width * 4) throw new InvalidOperationException("视频对齐缓冲无效");
+            PlaneLayout.PadBgra(rgb.GetPixelSpan(), rgb.RowBytes, w, h,
+                new Span<byte>((void*)padded.GetPixels(), checked(padded.RowBytes * padded.Height)));
+            padded.NotifyPixelsChanged();
+            GC.KeepAlive(rgb);
+            return padded;
+        }
+        catch { padded.Dispose(); throw; }
+    }
+
     private static IEnumerable<VideoBuffer> DecodeFrames(string input, double fps, int total,
         VideoPool pool, bool planar, StreamingDedup? detector, IProgress<(int pct, string msg)>? progress,
-        CancellationToken token)
+        CancellationToken token, bool alignEven)
     {
         var decoder = MediaFrameIO.FrameExtractor.Open(input, fps, total);
         var cache = new Queue<VideoBuffer>();
@@ -112,7 +129,18 @@ public static partial class VideoService
                 {
                     var batch = decoder.NextBatch("", 1, null, 0, 0, token);
                     if (batch.Count == 0) return null;
-                    var frame = new VideoBuffer(batch[0], decoder, pool);
+                    var decoded = batch[0];
+                    if (alignEven && decoded.Bmp is { } rgb && ((rgb.Width | rgb.Height) & 1) != 0)
+                    {
+                        using (rgb)
+                        {
+                            var padded = PadFrame(rgb, pool);
+                            decoded = decoded with { Bmp = padded, Width = padded.Width, Height = padded.Height };
+                            if (index == 0)
+                                AppDebug.LogD($"[解码] {rgb.Width}×{rgb.Height} 复制边缘至 {padded.Width}×{padded.Height}，保留完整画面");
+                        }
+                    }
+                    var frame = new VideoBuffer(decoded, decoder, pool);
                     if (frame.Index != index++ || frame.W < 1 || frame.H < 1)
                     {
                         frame.Dispose();

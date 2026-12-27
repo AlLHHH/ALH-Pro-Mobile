@@ -114,7 +114,7 @@ void main() {
     api.safeGraphics = false;
     await open(t, api);
     expect(t.widget<Dock>(find.byType(Dock)).glass, isTrue);
-    await t.tap(dockTab(3));
+    await t.tap(dockTab(settingsPage));
     await tick(t);
     expect(api.hardwareReads, greaterThan(0));
     await t.tap(dockTab(0));
@@ -129,7 +129,7 @@ void main() {
     final api = RegressionDevice()
       ..hardware = {'npuPending': true, 'npuReady': false};
     await open(t, api);
-    await t.tap(dockTab(3));
+    await t.tap(dockTab(settingsPage));
     await t.pumpAndSettle();
     final dock = t.widget<Dock>(find.byType(Dock));
     final reads = api.hardwareReads;
@@ -150,7 +150,7 @@ void main() {
       ..hardware = {'npuPending': true, 'npuReady': false};
     api.prefs['backend'] = 3;
     await open(t, api);
-    await t.tap(dockTab(3));
+    await t.tap(dockTab(settingsPage));
     await t.pumpAndSettle();
     expect(find.text('NPU: 检测中'), findsOneWidget);
     expect(find.textContaining('未检测到可用硬件 NPU'), findsNothing);
@@ -241,7 +241,7 @@ void main() {
         t.element(find.byType(Dock, skipOffstage: false)),
       ).disableAnimations;
       expect(reduced(), isTrue);
-      await t.tap(dockTab(3));
+      await t.tap(dockTab(settingsPage));
       await t.pumpAndSettle();
       await t.tap(find.text('主题和样式'));
       await t.pumpAndSettle();
@@ -294,7 +294,7 @@ void main() {
         MediaQuery.of(t.element(find.byType(Dock))).disableAnimations,
         false,
       );
-      await t.tap(dockTab(3));
+      await t.tap(dockTab(settingsPage));
       await t.pumpAndSettle();
       await t.tap(find.text('主题和样式'));
       await t.pumpAndSettle();
@@ -447,7 +447,7 @@ void main() {
       await open(t, api);
       final old = Completer<String>();
       api.nextUsage = old;
-      await t.tap(dockTab(3));
+      await t.tap(dockTab(settingsPage));
       await t.pumpAndSettle();
       await t.ensureVisible(find.text('缓存占用'));
       api.usage = '3MB';
@@ -478,7 +478,7 @@ void main() {
       ..notifications = true;
     api.status['pending'] = '';
     await open(t, api);
-    await t.tap(dockTab(3));
+    await t.tap(dockTab(settingsPage));
     await t.pumpAndSettle();
     await t.ensureVisible(find.text('全速'));
     await t.pumpAndSettle();
@@ -558,6 +558,13 @@ void main() {
   );
   test('the entire valid saved form survives a restart', () {
     final values = <String, dynamic>{
+      ...defaults,
+      'blurAlgorithm': 1,
+      'blurRate': 41,
+      'blurBlend': 67,
+      'blurDirection': 1,
+      'codec3': 2,
+      'export3': 3,
       for (final key in defaults.keys)
         if (defaults[key] is bool) key: !(defaults[key] as bool),
       'scale0': 2,
@@ -603,6 +610,25 @@ void main() {
     await t.tap(find.text('知道了'));
     await tick(t);
     expect(find.text('处理结果'), findsNothing);
+  });
+  testWidgets('compatible dimensions apply only to the current video', (
+    t,
+  ) async {
+    final api = RegressionDevice()..ask(27);
+    api.status['hasCompatibleSize'] = true;
+    await open(t, api);
+    await t.tap(find.text('本机兼容'));
+    await tick(t);
+    expect(api.answers, [
+      {'id': 27, 'accepted': true, 'compatible': true},
+    ]);
+    api.ask(28);
+    await tick(t);
+    expect(find.text('本机兼容'), findsNothing);
+    await t.tap(find.text('按此尺寸处理'));
+    await tick(t);
+    expect(api.answers.last, {'id': 28, 'accepted': true});
+    await t.pumpWidget(const SizedBox());
   });
   testWidgets('a replaced prompt never approves the wrong resize', (t) async {
     final api = RegressionDevice()..ask(1);

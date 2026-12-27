@@ -30,12 +30,19 @@
     <Compile Include="../../ALHProMobile/Services/DedupCore.cs" Link="DedupCore.cs" />
     <Compile Include="../../ALHProMobile/Services/StreamingDedup.cs" Link="StreamingDedup.cs" />
     <Compile Include="../../ALHProMobile/Services/CodecDeadline.cs" Link="CodecDeadline.cs" />
+    <Compile Include="../../ALHProMobile/Services/MotionExposure.cs" Link="MotionExposure.cs" />
+    <Compile Include="../../ALHProMobile/Services/PhotoSizePolicy.cs" Link="PhotoSizePolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/PhotoJpegQuality.cs" Link="PhotoJpegQuality.cs" />
+    <Compile Include="../../ALHProMobile/Services/PhotoStripPng.cs" Link="PhotoStripPng.cs" />
+    <Compile Include="../../ALHProMobile/Services/FrameSignature.cs" Link="FrameSignature.cs" />
+    <Compile Include="../../ALHProMobile/Services/EncoderContinuity.cs" Link="EncoderContinuity.cs" />
     <Compile Include="../../ALHProMobile/Services/BatchLifetime.cs" Link="BatchLifetime.cs" />
     <Compile Include="../../ALHProMobile/Services/JobPause.cs" Link="JobPause.cs" />
     <Compile Include="../../ALHProMobile/Services/ProgressEta.cs" Link="ProgressEta.cs" />
     <Compile Include="../../ALHProMobile/Services/ProgressPlan.cs" Link="ProgressPlan.cs" />
     <Compile Include="../../ALHProMobile/Services/JobMetrics.cs" Link="JobMetrics.cs" />
     <Compile Include="../../ALHProMobile/Services/MediaBatch.cs" Link="MediaBatch.cs" />
+    <Compile Include="../../ALHProMobile/Services/SupportReminder.cs" Link="SupportReminder.cs" />
     <Compile Include="../../ALHProMobile/Services/VideoUpscalePolicy.cs" Link="VideoUpscalePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/VideoTileReuse.cs" Link="VideoTileReuse.cs" />
     <Compile Include="../../ALHProMobile/Services/GpuQualify.cs" Link="GpuQualify.cs" />

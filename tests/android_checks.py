@@ -111,6 +111,12 @@ def inspect(apk, expected_cert):
         and f"launchable-activity: name='{PKG}.FlutterHome'" in badging,
         "Package, version, minimum SDK or launcher mismatch",
     )
+    manifest = command(build / "aapt.exe", "dump", "xmltree", apk, "AndroidManifest.xml")
+    authorities = set(re.findall(r'android:authorities[^=]*="([^"]+)"', manifest))
+    for suffix in ("engine", "share"):
+        scoped = {a for a in authorities if a.endswith("." + suffix)}
+        require(scoped == {PKG + "." + suffix}, f"Provider mismatch for {suffix}: {scoped}")
+    print("PASS isolated providers", PKG)
     require("application-debuggable" not in badging, "Expected a release configuration")
     require(
         f"version: {version}+{code}"
@@ -309,6 +315,49 @@ def native(apk, tmp):
     )
 
 
+def hevc_geometry(apk, tmp, device, remote):
+    """Check the APK's actual HEVC fallback, including strides and odd block edges."""
+    ndk = newest(SDK / "ndk", "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe")
+    clang = ndk / "toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe"
+    with zipfile.ZipFile(apk) as archive:
+        (tmp / "libalhhevc.so").write_bytes(archive.read("lib/x86_64/libalhhevc.so"))
+    command(clang, "--target=x86_64-linux-android24", "-O2",
+            ROOT / "ALHProMobile/Native/softhevc/smoke.c", "-L" + str(tmp),
+            "-lalhhevc", "-o", tmp / "geometry")
+    for file in ("libalhhevc.so", "geometry"):
+        device("push", tmp / file, remote + "/" + file)
+    device("shell", "chmod", "700", remote + "/geometry")
+    for w, h, fps in [(5120, 2880, 120), (2160, 2160, 240), (386, 722, 30)]:
+        path = tmp / "geometry.hevc"
+        raw = tmp / "geometry.yuv"
+        device("shell", f"cd {remote} && LD_LIBRARY_PATH=. ./geometry {w} {h} 3 out.hevc 1 {fps}", timeout=180)
+        device("pull", remote + "/out.hevc", path)
+        size = command("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                       "stream=width,height", "-of", "csv=p=0", path)
+        require(size == f"{w},{h}", f"Wrong HEVC dimensions {size}")
+        command("ffmpeg", "-y", "-v", "error", "-xerror", "-i", path, "-fps_mode", "passthrough",
+                "-pix_fmt", "yuv420p", "-f", "rawvideo", raw)
+        area = w * h
+        frame_size = area * 3 // 2
+        require(raw.stat().st_size == 3 * frame_size, "Wrong HEVC frame count")
+        with raw.open("rb") as stream:
+            for i in range(3):
+                frame = stream.read(frame_size)
+                for y in range(0, h, 9):
+                    for x in range(0, w, 31):
+                        if not (4 <= (x + i * 13) % 37 <= 32 and 4 <= y % 60 <= 55):
+                            continue
+                        expected = 16 + ((x + i * 13) // 37 + y // 60) % 9 * 24
+                        require(abs(frame[y*w+x] - expected) <= 20, f"Luma mismatch {x},{y}")
+                for y in (4, h//2-5):
+                    for x in (4, w//2-5):
+                        offset = area + y*w//2+x
+                        require(abs(frame[offset] - (72 if x < w//4 else 176)) <= 12 and
+                                abs(frame[offset+area//4] - (196 if y < h//4 else 96)) <= 12,
+                                "Chroma plane mismatch")
+        print(f"PASS HEVC {w}x{h} @{fps}, 3 frames, decoded luma and chroma", flush=True)
+
+
 def launch_events(log):
     """Package-limited launch timeline from an isolated, freshly cleared log."""
     events = {}
@@ -445,21 +494,28 @@ def smoke(apk, avd, port, media, starts=2):
             for turn in range(starts):
                 pid = start_cold(device)
 
-                def screen():
+                def screen(home=False):
+                    # am start -W can return while the launcher is still on top.
+                    # Observe both transitions, keeping the same PID and ANR checks.
+                    deadline = time.monotonic() + 12
                     path = remote + "/" + uuid.uuid4().hex + ".xml"
-                    device("shell", "uiautomator", "dump", path)
-                    xml = device("exec-out", "cat", path)
-                    require(
-                        PKG in xml
-                        and any(
-                            s in xml
-                            for s in ["使用协议", "视频补帧", "图片放大", "更新详情"]
-                        ),
-                        "No recognizable Flutter screen",
-                    )
+                    while True:
+                        device("shell", "uiautomator", "dump", path)
+                        xml = device("exec-out", "cat", path)
+                        packages = set(re.findall(r'package="([^"]+)"', xml))
+                        if home and packages and PKG not in packages:
+                            return
+                        if not home and PKG in packages and any(
+                            s in xml for s in ["使用协议", "视频补帧", "图片放大", "更新详情"]
+                        ):
+                            return
+                        require(time.monotonic() < deadline,
+                                f"Screen timeout home={home}, packages={sorted(packages)}")
+                        time.sleep(0.25)
 
                 screen()
                 device("shell", "input", "keyevent", "KEYCODE_HOME")
+                screen(home=True)
                 resume = device(
                     "shell", "am", "start", "-W", "-n", PKG + "/.FlutterHome"
                 )
@@ -480,6 +536,7 @@ def smoke(apk, avd, port, media, starts=2):
             if media:
                 from media_smoke import run_media
 
+                hevc_geometry(apk, tmp, device, remote)
                 run_media(device, command, tmp, remote)
                 require(
                     device("shell", "pidof", PKG) == pid,
@@ -497,7 +554,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--media",
         action="store_true",
-        help="Exercise all three media tools in the test profile",
+        help="Exercise all four media tools and both blur algorithms in the test profile",
     )
     parser.add_argument(
         "--cert",

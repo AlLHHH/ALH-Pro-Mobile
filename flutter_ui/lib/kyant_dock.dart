@@ -353,6 +353,7 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
       data.addAll({
         'id': _id!,
         'scaleX': _scaleX,
+        'slots': titles.length,
         'scaleY': _scaleY,
         'trayScale': DockMetrics.trayScale(
           widget.extent.width,

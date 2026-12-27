@@ -78,7 +78,7 @@ Future<void> closeStudio(WidgetTester t) async {
 }
 
 void main() {
-  for (final page in [0, 1, 2]) {
+  for (final page in [0, 1, 2, motionBlurPage]) {
     testWidgets('工具 $page 滚动后整个开始按钮可移出悬浮底栏并正常提交', (t) async {
       final api = FaultDevice();
       await open(t, api);
@@ -210,7 +210,7 @@ void main() {
     });
   }
 
-  for (final page in [0, 1, 2]) {
+  for (final page in [0, 1, 2, motionBlurPage]) {
     testWidgets('工具 $page 选择器失败重开、同一素材去重、权限等待期间连点只提交一次', (t) async {
       final api = FaultDevice()..failPicker = true;
       await open(t, api);

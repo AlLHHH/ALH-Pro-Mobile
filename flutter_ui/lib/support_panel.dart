@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'widgets.dart';
 
@@ -9,14 +10,18 @@ class SupportPanel extends StatelessWidget {
     super.key,
     required this.onSponsor,
     required this.onSave,
+    this.onClose,
+    this.onQrViewed,
   });
 
   final VoidCallback onSponsor, onSave;
+  final VoidCallback? onClose, onQrViewed;
 
   Future<void> _showQr(BuildContext context) => showDialog<void>(
     animationStyle: motionStyle(context),
     context: context,
-    builder: (context) => _SponsorQrDialog(onSave: onSave),
+    builder: (context) =>
+        _SponsorQrDialog(onSave: onSave, onViewed: onQrViewed),
   );
 
   @override
@@ -24,6 +29,13 @@ class SupportPanel extends StatelessWidget {
     final scaled = MediaQuery.textScalerOf(context).scale(14);
     return Panel(
       title: '支持开发者',
+      trailing: onClose == null
+          ? null
+          : IconButton(
+              tooltip: '关闭',
+              onPressed: onClose,
+              icon: const Icon(Icons.close_rounded, size: 20),
+            ),
       children: [
         LayoutBuilder(
           builder: (context, box) {
@@ -157,10 +169,61 @@ class _SupportAction extends StatelessWidget {
   }
 }
 
-class _SponsorQrDialog extends StatelessWidget {
-  const _SponsorQrDialog({required this.onSave});
+class _SponsorQrDialog extends StatefulWidget {
+  const _SponsorQrDialog({required this.onSave, this.onViewed});
 
   final VoidCallback onSave;
+  final VoidCallback? onViewed;
+
+  @override
+  State<_SponsorQrDialog> createState() => _SponsorQrDialogState();
+}
+
+class _SponsorQrDialogState extends State<_SponsorQrDialog>
+    with WidgetsBindingObserver {
+  Timer? _viewTimer;
+  bool _loaded = false, _viewed = false, _current = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _current = ModalRoute.isCurrentOf(context) == true;
+    _trackVisibility();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) =>
+      _trackVisibility();
+
+  // Count five continuous seconds with the full image actually on screen.
+  // A thumbnail, failed decode, covered route or background time never counts.
+  void _trackVisibility() {
+    if (!_loaded || _viewed || widget.onViewed == null) return;
+    if (!_current ||
+        WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+      _viewTimer?.cancel();
+      _viewTimer = null;
+      return;
+    }
+    _viewTimer ??= Timer(const Duration(seconds: 5), () {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      _viewed = true;
+      widget.onViewed?.call();
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _viewTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -211,6 +274,17 @@ class _SponsorQrDialog extends StatelessWidget {
                             'assets/zanshang.jpg',
                             fit: BoxFit.contain,
                             semanticLabel: '赞赏码',
+                            frameBuilder: (_, child, frame, _) {
+                              if (frame != null && !_loaded) {
+                                _loaded = true;
+                                WidgetsBinding.instance.addPostFrameCallback((
+                                  _,
+                                ) {
+                                  if (mounted) _trackVisibility();
+                                });
+                              }
+                              return child;
+                            },
                           ),
                         ),
                       ),
@@ -227,7 +301,7 @@ class _SponsorQrDialog extends StatelessWidget {
                   label: '保存赞赏码',
                   onPressed: () {
                     Navigator.of(context).pop();
-                    onSave();
+                    widget.onSave();
                   },
                 ),
               ),

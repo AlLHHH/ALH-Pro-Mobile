@@ -23,11 +23,16 @@ public sealed class FlutterEndpoint : ContentProvider
 
     private static readonly object Gate = new();
     private static CancellationTokenSource active;
-    private static TaskCompletionSource<bool> approval;
+    private enum SizeChoice { Cancel, Requested, Compatible }
+    private static TaskCompletionSource<SizeChoice> approval;
+    private static bool hasCompatibleSize;
     private static long approvalId;
     private static string question = "", last = "";
     private static IReadOnlyList<GallerySaver.SavedMedia> lastOutputs = Array.Empty<GallerySaver.SavedMedia>();
     private static int page = -1;
+    private static readonly SupportReminder Support = new();
+    private const string SupportCount = "support_success_batches";
+    private const string SupportAfter = "support_next_allowed";
     private const string AnnouncementKey = "flutter_release_announcement";
     private const string NotesKey = "flutter_release_notes_seen";
     private const string ExtraKey = "flutter_options_v1";
@@ -126,6 +131,24 @@ public sealed class FlutterEndpoint : ContentProvider
                 }
             case "hardware": return ReadHardwareInfo();
             case "status": return Status(includeHistory: p.ValueKind == JsonValueKind.True);
+            case "claimSupport":
+                lock (Gate)
+                {
+                    var now = DateTimeOffset.UtcNow;
+                    if (active != null || !Support.Claim(p.GetInt64(), now.ToUnixTimeSeconds(),
+                        Preferences.Default.Get(SupportAfter, 0L), () => Random.Shared.Next(2) == 0))
+                        return false;
+                    Preferences.Default.Set(SupportAfter, SupportReminder.NextAllowed(now, false));
+                    return true;
+                }
+            case "snoozeSupport":
+                lock (Gate)
+                {
+                    long until = SupportReminder.NextAllowed(DateTimeOffset.UtcNow, p.GetBoolean());
+                    if (until > Preferences.Default.Get(SupportAfter, 0L))
+                        Preferences.Default.Set(SupportAfter, until);
+                    return true;
+                }
             case "renderStats":
             {
                 // Keep the diagnostic local and numeric. Flutter build/raster durations
@@ -161,7 +184,9 @@ public sealed class FlutterEndpoint : ContentProvider
                     // an Activity that has just returned to the foreground.
                     return approval!=null && active is { IsCancellationRequested:false }
                         && p.GetProperty("id").GetInt64()==approvalId
-                        && approval.TrySetResult(p.GetProperty("accepted").GetBoolean());
+                        && approval.TrySetResult(!p.GetProperty("accepted").GetBoolean() ? SizeChoice.Cancel :
+                            hasCompatibleSize && p.TryGetProperty("compatible", out var choice) && choice.ValueKind == JsonValueKind.True
+                                ? SizeChoice.Compatible : SizeChoice.Requested);
                 }
             case "pause":
                 lock(Gate)
@@ -208,7 +233,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     return ReadSettings();
                 case "start":
                     if (p.ValueKind != JsonValueKind.Object || !p.TryGetProperty("page", out var pageArg) ||
-                        pageArg.ValueKind != JsonValueKind.Number || !pageArg.TryGetInt32(out int kind) || kind is <0 or >2 ||
+                        pageArg.ValueKind != JsonValueKind.Number || !pageArg.TryGetInt32(out int kind) || kind is <0 or >3 ||
                         !p.TryGetProperty("files", out var files) || files.ValueKind != JsonValueKind.Array || files.GetArrayLength()==0)
                         throw new ArgumentException("请选择文件");
                     foreach (var item in files.EnumerateArray())
@@ -240,6 +265,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     logStart = AppDebug.UiLogSequence;
                     var source = active = new CancellationTokenSource();
                     page = kind;
+                    Support.Clear();
                     last = "";
                     lastOutputs = Array.Empty<GallerySaver.SavedMedia>();
                     try
@@ -375,12 +401,13 @@ public sealed class FlutterEndpoint : ContentProvider
 			var metrics = active == null ? default : JobHost.CurrentExport;
             return new {
                 busy = active!=null, page, paused = JobPause.Paused,
+                supportId = active == null && !includeHistory ? Support.Pending : 0,
                 outputRate = metrics.Output ?? "", speed = metrics.Speed ?? "",
                 device = active != null ? JobMetrics.CurrentDevice : "",
                 eta = active != null && !active.IsCancellationRequested && !JobPause.Paused ? JobMetrics.EstimateEta(System.Environment.TickCount64, JobPause.TotalPausedMs) : "",
                 hint = active != null ? JobMetrics.CurrentHint : "",
                 pending = active is { IsCancellationRequested:false } && approval?.Task.IsCompleted==false ? TaskLogTail.Display(question) : "",
-                approvalId,
+                approvalId, hasCompatibleSize,
                 pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.Msg, active.IsCancellationRequested, JobPause.Paused)),
                 outputs = active == null && lastOutputs.Count > 0 ? lastOutputs.Select(o => new { uri = o.Uri, mime = o.Mime }).ToArray() : Array.Empty<object>(),
                 history = AppSettings.ShowLogPanel && (includeHistory || active == null) ? AppDebug.RecentTasks() : null,
@@ -396,7 +423,7 @@ public sealed class FlutterEndpoint : ContentProvider
 
     private static async Task RunAsync(int kind, JsonElement p, VideoJobSpec spec, CancellationTokenSource source)
     {
-        string title = new[]{"图片放大","视频补帧","视频超分"}[kind];
+        string title = new[]{"图片放大","视频补帧","视频超分","运动模糊"}[kind];
         string message = "已停止";
         IReadOnlyList<GallerySaver.SavedMedia> savedOutputs = Array.Empty<GallerySaver.SavedMedia>();
         var scratch = new List<string>();
@@ -406,6 +433,35 @@ public sealed class FlutterEndpoint : ContentProvider
             AppDebug.Log($"[批次] {title}，共 {p.GetProperty("files").GetArrayLength()} 项");
             var result = await MediaBatch.Start(title,kind!=0,source,async ct =>
             {
+                async Task<bool> ConfirmDimensions(List<string> notes, bool offerCompatibility = false)
+                {
+                    JobPause.Wait(ct);
+                    if(notes.Count>0)
+                    {
+                        var answer = new TaskCompletionSource<SizeChoice>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        lock(Gate)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            approvalId++;
+                            hasCompatibleSize = offerCompatibility;
+                            approval=answer;
+                            question=string.Join("\n",notes);
+                        }
+                        try
+                        {
+                            var selected = await answer.Task.WaitAsync(TimeSpan.FromMinutes(3), ct);
+                            if (selected == SizeChoice.Cancel) { source.Cancel(); ct.ThrowIfCancellationRequested(); }
+                            return selected == SizeChoice.Compatible;
+                        }
+                        catch(TimeoutException)
+                        {
+                            throw new TimeoutException("超分尺寸确认已超时，请重新开始处理。");
+                        }
+                        finally { lock(Gate) { approval=null; question=""; hasCompatibleSize=false; } }
+                    }
+                    return false;
+                }
+
                 var paths = new List<string>();
                 foreach(var input in p.GetProperty("files").EnumerateArray())
                 {
@@ -439,6 +495,9 @@ public sealed class FlutterEndpoint : ContentProvider
                 {
                     JobThrottle.ResetSamples();
                     bool jpeg = p.GetProperty("jpeg").GetBoolean();
+                    // Capture once for the whole batch, including parallel GPU/NPU workers.
+                    int jpegQuality = jpeg ? PhotoJpegQuality.FromJob(p) : PhotoJpegQuality.Default;
+                    string photoFormat = jpeg ? $"JPG 质量 {jpegQuality}" : "PNG";
                     int photoModel = Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex);
                     var repairMode = BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32());
                     var files = new List<string>();
@@ -457,22 +516,41 @@ public sealed class FlutterEndpoint : ContentProvider
                             MemoryGuard.AvailableBytes(refresh: true),
                             MemoryGuard.TrimRequested,
                             UpscaleService.ModelList[photoModel].LargeWorkspace);
+                        // Fix one budget before confirmation. Serialize large jobs rather than
+                        // silently reducing a photo to make room for a second accelerator.
+                        double scale = UpscaleService.ClampModelScale(spec.UpscaleScale, photoModel);
+                        long photoBudget = UpscaleService.PhotoBudget();
+                        long parallelBudget = allowDual ? UpscaleService.PhotoBudget(true) : 0;
+                        var photoNotes = new List<string>();
+                        long[] pixels = new long[paths.Count];
+                        for (int i = 0; i < paths.Count; ++i)
+                        {
+                            JobPause.Wait(ct);
+                            try
+                            {
+                                var (w, h) = FrameTools.PhotoDimensions(paths[i]);
+                                var size = PhotoSizePolicy.Plan(w, h, scale, photoBudget);
+                                pixels[i] = size.InputPixels;
+                                if (4L * size.W * size.H > parallelBudget) allowDual = false;
+                                if (size.Limited)
+                                    photoNotes.Add($"第 {i+1} 张  原图 {w}×{h}，受内存或画布限制，将输出 {size.W}×{size.H}");
+                            }
+                            catch (IOException) when (paths.Count > 1)
+                            {
+                                // Keep the usual per-item error reporting in the serial loop.
+                                allowDual = false;
+                            }
+                        }
+                        await ConfirmDimensions(photoNotes);
                         // Protect both prewarmed runners through all gaps between images.
                         using var batchRun = allowDual ? new VideoService.InferenceRun() : null;
                         UpscaleService.UpscaleRunner? npuRunner = null;
                         UpscaleService.UpscaleRunner? gpuRunner = null;
-                        long[] pixels = Array.Empty<long>();
                         if (allowDual)
                         {
                             npuRunner = await UpscaleService.PrewarmPrimaryPhotoRunnerAsync(spec.UpscaleScale, photoModel, ct);
                             if (npuRunner.UseNpu)
                             {
-                                pixels = new long[paths.Count];
-                                for (int i = 0; i < paths.Count; ++i)
-                                {
-                                    JobPause.Wait(ct);
-                                    pixels[i] = FrameTools.EstimatePhotoPixels(paths[i], spec.UpscaleScale);
-                                }
                                 if (PhotoBatchPlan.WorthColdProbe(pixels.Sum(), npuRunner.ProbeMsPerMPix, npuRunner.AuxReferenceMs))
                                 {
                                     gpuRunner = await UpscaleService.TryGetAuxGpuRunnerAsync(spec.UpscaleScale, photoModel, ct, npuMsPerMPix: npuRunner.ProbeMsPerMPix);
@@ -539,10 +617,10 @@ public sealed class FlutterEndpoint : ContentProvider
                                     long imageStart = ActiveTime();
                                     var size = await UpscaleService.UpscaleAsync(paths[idx], outputPaths[idx], spec.UpscaleScale,
                                         spec.Denoise, spec.Clarity, spec.Sharpen, spec.Unsharp, spec.Dehaze, spec.Detail, spec.Deblur,
-                                        jpeg, sink, ct, modelIndex: photoModel, blurRepairMode: repairMode, runnerOverride: workerRunner);
+                                        jpeg, sink, ct, modelIndex: photoModel, maxComposeBytes: photoBudget, blurRepairMode: repairMode, runnerOverride: workerRunner, jpegQuality: jpegQuality);
                                     orderedResults[idx] = outputPaths[idx];
                                     ReportAggregate(idx, 100, "图片处理完成");
-                                    AppDebug.Log($"[图片] 第 {idx + 1} 项({(isSecondary ? "GPU" : "NPU")})，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(outputPaths[idx]).Length)}，耗时 {ActiveTime() - imageStart} ms");
+                                    AppDebug.Log($"[图片] 第 {idx + 1} 项({(isSecondary ? "GPU" : "NPU")})，{size.w}×{size.h}，{photoFormat}，{AppDebug.SizeText(new FileInfo(outputPaths[idx]).Length)}，耗时 {ActiveTime() - imageStart} ms");
                                     return isSecondary ? workerRunner.UseGpu : workerRunner.UseNpu;
                                 }
                                 catch (Exception ex) when (ex is not System.OperationCanceledException)
@@ -580,10 +658,10 @@ public sealed class FlutterEndpoint : ContentProvider
                                     long imageStart = System.Environment.TickCount64;
                                     var size = await UpscaleService.UpscaleAsync(paths[i],output,spec.UpscaleScale,spec.Denoise,spec.Clarity,
                                         spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
-                                        modelIndex:photoModel,
-                                        blurRepairMode:repairMode);
+                                        modelIndex:photoModel, maxComposeBytes:photoBudget,
+                                        blurRepairMode:repairMode, jpegQuality:jpegQuality);
                                     files.Add(output);
-                                    AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{(jpeg ? "JPEG" : "PNG")}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                                    AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{photoFormat}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
                                 }
                                 catch(Exception ex) when(ex is not System.OperationCanceledException)
                                 {
@@ -604,6 +682,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     return (files,paths.Count-files.Count,0);
                 }
                 var jobs = new List<VideoJobSpec>();
+                var alternatives = new Dictionary<int,VideoUpscalePlan>();
                 var notes = new List<string>();
                 foreach(var path in paths)
                 {
@@ -621,32 +700,35 @@ public sealed class FlutterEndpoint : ContentProvider
                         int jobFps = meta.fps>0 ? Math.Max(1,(int)Math.Round(meta.fps)):30;
                         job.UpscalePlan = VideoService.PrepareUpscale(size.w,size.h,job.UpscaleScale,job.UpscaleModel, jobFps);
                         if(job.UpscalePlan.NeedsApproval) notes.Add($"第 {jobs.Count+1} 项  "+job.UpscalePlan.Adjustment);
+                        if (job.UpscalePlan.SoftwareHevc && job.VideoCodec == 0)
+                        {
+                            var model = UpscaleService.VideoModel(job.UpscaleModel);
+                            var playable = MediaFrameIO.PlaybackCodecCheck(jobFps);
+                            var alternative = VideoUpscalePolicy.PlaybackAlternative(job.UpscalePlan,
+                                MemoryGuard.AvailableBytes(), System.Environment.Is64BitProcess,
+                                model.X2Param.Length > 0, model.LargeWorkspace, (w,h) => playable(w,h,null));
+                            string info = $"第 {jobs.Count+1} 项  {job.UpscalePlan.W}×{job.UpscalePlan.H} 需用 H.265 软件编码，保留原帧率，本机可能无法流畅播放。";
+                            if (job.VideoBitrateKbps > 0 || job.VideoBitrateMode != 0) info += "软件编码按画质等级输出，手动码率设置不生效。";
+                            if (alternative != null)
+                            {
+                                alternatives.Add(jobs.Count, alternative);
+                                info += $"\n本机兼容  {alternative.W}×{alternative.H}，保留原帧率。";
+                            }
+                            notes.Add(info);
+                        }
                         if(VideoUpscalePolicy.HeavyJobWarning(job.UpscalePlan, meta.dur, jobFps, job.UpscaleModel) is string heavy)
                             notes.Add($"第 {jobs.Count+1} 项  "+heavy);
                     }
                     if(job.Validate() is {Length:>0} error) throw new InvalidOperationException(error);
                     jobs.Add(job);
                 }
-                JobPause.Wait(ct);
-                if(notes.Count>0)
+                if (await ConfirmDimensions(notes, alternatives.Count != 0))
                 {
-                    var answer = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    lock(Gate)
+                    foreach (var (index, plan) in alternatives)
                     {
-                        ct.ThrowIfCancellationRequested();
-                        approvalId++;
-                        approval=answer;
-                        question=string.Join("\n",notes);
+                        jobs[index].UpscalePlan = plan;
+                        AppDebug.Log($"[尺寸确认] 第 {index+1} 项选择本机兼容 {plan.W}×{plan.H}，保留原时间轴");
                     }
-                    try
-                    {
-                        if(!await answer.Task.WaitAsync(TimeSpan.FromMinutes(3),ct)) { source.Cancel(); ct.ThrowIfCancellationRequested(); }
-                    }
-                    catch(TimeoutException)
-                    {
-                        throw new TimeoutException("超分尺寸确认已超时，请重新开始处理。");
-                    }
-                    finally { lock(Gate) { approval=null; question=""; } }
                 }
                 var results=await VideoJobQueue.EnqueueBatchAsync(jobs, queued=>scratch.AddRange(queued.Select(j=>j.OutputPath)),ct);
                 var outputs=results.Where(x=>x.State==VideoJobState.Completed).Select(x=>x.OutputPath).ToList();
@@ -656,6 +738,25 @@ public sealed class FlutterEndpoint : ContentProvider
             });
             message = result.Message;
             savedOutputs = result.Outputs ?? Array.Empty<GallerySaver.SavedMedia>();
+            // Count once after publication, even when the UI is in the background.
+            // Preference errors must not turn a successful export into a failure.
+            lock (Gate)
+            {
+                try
+                {
+                    if (!source.IsCancellationRequested)
+                    {
+                        int count = Preferences.Default.Get(SupportCount, 0);
+                        int next = Support.Complete(result, p.GetProperty("files").GetArrayLength(), count);
+                        if (next != count) Preferences.Default.Set(SupportCount, next);
+                    }
+                }
+                catch (Exception error)
+                {
+                    Support.Clear();
+                    AppDebug.LogException("记录赞助提醒", error);
+                }
+            }
         }
         catch(Exception ex)
         {

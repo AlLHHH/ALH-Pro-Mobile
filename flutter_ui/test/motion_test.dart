@@ -295,7 +295,7 @@ void main() {
             (w) => w is CustomPaint && w.painter is DockGlyph,
           ),
         ),
-        findsNWidgets(4),
+        findsNWidgets(titles.length),
       );
       for (int i = 0; i < 14; i++) {
         await g.moveBy(Offset(i.isEven ? -.4 : .4, 0));

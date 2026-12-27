@@ -7,22 +7,21 @@ namespace ALHProMobile.Services;
 
 public static class FrameTools
 {
-	// Read the header only. Unsupported formats still go through the normal
-	// system decoder and participate in the batch at a neutral weight.
-	internal static long EstimatePhotoPixels(string path, double scale)
+	// Plan in displayed orientation. Only read headers before reserving a canvas.
+	internal static (int w, int h) PhotoDimensions(string path)
 	{
 		try
 		{
 			using var codec = SKCodec.Create(path);
 			if (codec != null && codec.Info.Width > 0 && codec.Info.Height > 0)
-			{
-				var size = UpscaleService.DecodeSize(codec.Info.Width, codec.Info.Height, scale,
-					UpscaleService.MaxInputSide, UpscaleService.ComposeBudgetBytes);
-				return (long)size.w * size.h;
-			}
+				return (uint)(codec.EncodedOrigin - 5) <= 3u
+					? (codec.Info.Height, codec.Info.Width) : (codec.Info.Width, codec.Info.Height);
 		}
 		catch (Exception ex) when (ex is not OutOfMemoryException) { }
-		return 1_000_000;
+		using var options = new BitmapFactory.Options { InJustDecodeBounds = true };
+		using var header = BitmapFactory.DecodeFile(path, options);
+		if (options.OutWidth < 1 || options.OutHeight < 1) throw new InvalidDataException("无法读取图片尺寸");
+		return (options.OutWidth, options.OutHeight);
 	}
 
 	public static SKBitmap Decode(string path)
@@ -73,24 +72,35 @@ public static class FrameTools
 		}
 		catch (Exception ex) when (ex is not OutOfMemoryException)
 		{
-			AppDebug.Log("⚠ 缩放解码异常(" + ex.GetType().Name + "),退回全尺寸解码: " + ex.Message.Split('\n')[0]);
+			AppDebug.Log("⚠ 缩放解码异常(" + ex.GetType().Name + "),改用系统采样解码: " + ex.Message.Split('\n')[0]);
 			return DecodeScaledFallback(path, maxSide, out downscaled);
 		}
 	}
 
 	private static SKBitmap DecodeScaledFallback(string path, int maxSide, out bool downscaled)
 	{
-		SKBitmap sKBitmap = Decode(path);
-		if (Math.Max(sKBitmap.Width, sKBitmap.Height) <= maxSide)
+		var (w, h) = PhotoDimensions(path);
+		int sample = PhotoSizePolicy.SampleSize(w, h, maxSide);
+		downscaled = sample > 1;
+		SKEncodedOrigin origin = SKEncodedOrigin.TopLeft;
+		try { using var codec = SKCodec.Create(path); if (codec != null) origin = codec.EncodedOrigin; }
+		catch (Exception ex) when (ex is not OutOfMemoryException) { }
+		var raw = DecodeWithSystem(path, sample);
+		SKBitmap? oriented = null;
+		try
 		{
-			downscaled = false;
-			return sKBitmap;
+			oriented = ApplyOrigin(raw, origin);
+			if (downscaled)
+			{
+				double ratio = (double)maxSide / Math.Max(w, h);
+				using var sampled = oriented;
+				return sampled.Resize(new SKImageInfo(Math.Max(1, (int)Math.Round(w * ratio)),
+					Math.Max(1, (int)Math.Round(h * ratio)), SKColorType.Bgra8888, SKAlphaType.Premul),
+					SKFilterQuality.High) ?? throw new InvalidOperationException("图片缩放失败");
+			}
+			return oriented;
 		}
-		using var original = sKBitmap;
-		double num = (double)maxSide / (double)Math.Max(sKBitmap.Width, sKBitmap.Height);
-		SKBitmap result = sKBitmap.Resize(new SKImageInfo(Math.Max(1, (int)Math.Round((double)sKBitmap.Width * num)), Math.Max(1, (int)Math.Round((double)sKBitmap.Height * num)), SKColorType.Bgra8888, SKAlphaType.Unpremul), SKFilterQuality.High) ?? throw new InvalidOperationException("图片缩放失败");
-		downscaled = true;
-		return result;
+		finally { if (!ReferenceEquals(raw, oriented)) raw.Dispose(); }
 	}
 
 	private static SKBitmap? TryDecodeWithSkia(string path)
@@ -164,10 +174,11 @@ public static class FrameTools
 		}
 	}
 
-	private static SKBitmap DecodeWithSystem(string path)
+	private static SKBitmap DecodeWithSystem(string path, int sample = 1)
 	{
 		using BitmapFactory.Options options = new BitmapFactory.Options
 		{
+			InSampleSize = sample,
 			InPreferredConfig = Bitmap.Config.Argb8888
 		};
 		using Bitmap bitmap = BitmapFactory.DecodeFile(path, options);

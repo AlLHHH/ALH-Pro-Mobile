@@ -152,7 +152,7 @@ void main() {
   }
 
   for (final mode in ['portrait', 'tablet', 'landscape', 'narrow']) {
-    testWidgets('四页切换适配 $mode 的安全区、字体和底栏', (t) async {
+    testWidgets('全部页面切换适配 $mode 的安全区、字体和底栏', (t) async {
       final size = switch (mode) {
         'portrait' => const Size(390, 844),
         'tablet' => const Size(1024, 1366),
@@ -173,7 +173,7 @@ void main() {
       api.prefs['theme'] = mode == 'landscape' ? 2 : 1;
       await t.pumpWidget(Studio(engine: api));
       await t.pumpAndSettle();
-      for (final slot in [1, 2, 3, 0]) {
+      for (final slot in [for (int i = 1; i < titles.length; i++) i, 0]) {
         final dock = find.byType(Dock);
         final rect = t.getRect(dock);
         expect(rect.width, lessThanOrEqualTo(380));
@@ -203,7 +203,8 @@ void main() {
           ),
         ),
       );
-      for (final slot in [2, 1, 3, 0]) {
+      final order = [2, 1, for (int i = 3; i < titles.length; i++) i, 0];
+      for (final slot in order) {
         final target = find.bySemanticsLabel(titles[slot]);
         final node = t.getSemantics(target);
         t.binding.renderViews.single.owner!.semanticsOwner!.performAction(
@@ -212,7 +213,7 @@ void main() {
         );
         await t.pumpAndSettle();
       }
-      expect(calls, [2, 1, 3, 0]);
+      expect(calls, order);
     });
   }
 }

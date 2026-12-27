@@ -9,6 +9,9 @@ static void Check(bool ok, string message)
 
 await RegressionMatrix.Run();
 InferenceHistoryTests.Run(Check);
+MotionExposureTests.Run(Check);
+SupportReminderTests.Run(Check);
+MediaCompatibilityTests.Run(Check);
 
 {
     string diskRoot = Directory.CreateTempSubdirectory("alh-disk-test-").FullName;
@@ -931,7 +934,9 @@ Console.WriteLine("PASS anime reconstruction, bounded luma, deterministic 2x/3x/
     catch (ArgumentException) { invalid = true; }
     Check(invalid, "Validate planar buffer length on tiny tiles");
     var upscaleSource = Service("UpscaleService");
-    Check(upscaleSource.Contains("correctAnime = !flag && imageTarget == null") &&
+    Check(upscaleSource.Contains("correctAnime = !flag && !skipEnhance") &&
+          upscaleSource.Contains("skipEnhance: true, imageTarget: (w, h)") &&
+          upscaleSource.Contains("imageTarget: canvas, trackMetrics: trackMetrics") &&
           upscaleSource.Contains("correctAnime && runner.Model.Key == \"artcnn-c4f32-ds\"") &&
           upscaleSource.Contains("AnimeReconstruction.PrepareEdges(array.AsSpan(0, num)") &&
           upscaleSource.Contains("correctAnime && runner.Model.Key == \"animevideov3\""),
@@ -991,7 +996,7 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
     Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && SoftwareHevc.Available") &&
           Service("MediaFrameIO").Contains("_software.Write(array, tailPlan[t]") &&
           Service("MediaFrameIO").Contains("StartMuxer(format, rotationDegrees, audioSource, ct)") &&
-          Service("MediaFrameIO").Contains("_software.Write(toYuv(), _timebase.PeekNextPtsUs()") &&
+          Service("MediaFrameIO").Contains("_software.Write(pixels, _timebase.PeekNextPtsUs()") &&
           Service("MediaFrameIO").Contains("_software?.Dispose()"), "HEVC fallback must reuse timebase, audio, orientation and cleanup");
     Check(Service("UpscaleService").Contains("AdrenoTilePolicy.Cap(device, cap, heavy") &&
           Service("UpscaleService").Contains("runner.Latency.Observe(") &&
@@ -1055,7 +1060,8 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
     }
     Reject(0,1080,2,free,null);
     Reject(int.MaxValue,1,2,free,null);
-    Reject(4097,2160,2,free,null);
+    Reject(VideoUpscalePolicy.MaxInputSide+1,2160,2,free,null);
+    Reject(8192,8192,2,free,null);
     Reject(1080,1080,double.NaN,free,null);
     Reject(2160,2160,2,0,null);
     Reject(2160,2160,2,free,(w,h) => w < 2160 || h < 2160);
@@ -1078,7 +1084,8 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
           Service("UpscaleService").Contains("(videoTarget.W, videoTarget.H)") &&
           Service("VideoService").Contains("target?.EncoderFps ??") &&
           Service("MediaFrameIO").Contains("CreateVideoSizeCheck") &&
-          Service("MediaFrameIO").Contains("video/hevc") && Service("VideoUpscalePlanning").Contains("TryRequestedSize") &&
+          Service("MediaFrameIO").Contains("video/hevc") && !Service("VideoUpscalePlanning").Contains("TryRequestedSize") &&
+          !Service("MediaFrameIO").Contains("WasProbed") && Service("MediaFrameIO").Contains("AllowsGeometry(cap.Video") &&
           Service("VideoService").Contains("int factor = interpolate ? opt.InterpFactor : 1") && !Service("VideoService").Contains("outFps = num7"), "Never substitute unapproved dimensions in queue or worker");
     for (int length = 128; length < 162; length++)
     {
@@ -1135,7 +1142,7 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
 }
 string rife = Service("RifeService"), pipeline = Service("VideoService"), native = Service("NcnnNet");
 var videoBufferSource = Service("VideoBuffer");
-Check(pipeline.Contains("planar = opt.Interpolate && !opt.Upscale && !opt.HasEnhance") &&
+Check(pipeline.Contains("planar = (opt.Interpolate || opt.Blur.HasValue) && !opt.Upscale && !opt.HasEnhance") &&
       pipeline.Contains("frame.Bitmap, frame.Planes, packet.Duration") &&
       pipeline.Contains("var rgbA = a.RifeBitmap()") && pipeline.Contains("left?.ReleaseRifeBitmap()") &&
       videoBufferSource.Contains("if (rifeRgb != null) return rifeRgb;") &&
@@ -1370,6 +1377,7 @@ var typeFlags = XDocument.Load(Path.Combine(app, "Platforms/Android/Resources/va
 Check(typeFlags.Descendants("integer").Single(e => (string)e.Attribute("name") == "job_fg_types").Value == "0x40002000",
     "Manifest must declare both specialUse and mediaProcessing");
 var foreground = File.ReadAllText(Path.Combine(app, "JobForegroundService.cs"));
+MediaCompatibilityTests.CheckBindings(Check, Service, foreground, endpoint);
 {
     var resultReceiver = File.ReadAllText(Path.Combine(app, "StopJobReceiver.cs"));
     var hostTargets = File.ReadAllText(Path.Combine(app, "..", "flutter_ui", "host.targets"));
@@ -1773,14 +1781,14 @@ JobMetrics.Reset("测试");
 JobMetrics.Infer("RIFE CPU", 2, 2, () => 1);
 try { JobMetrics.Infer<int>("超分 Vulkan", 4, 4, () => throw new InvalidOperationException("test")); }
 catch (InvalidOperationException) { }
-Check(JobMetrics.InferenceSummary().Contains("CPU 1 次，GPU 1 次，异常 1 次") &&
+Check(JobMetrics.InferenceSummary().Contains("CPU 1 次，GPU 1 次，NPU 0 次，异常 1 次") &&
       LogPrivacy.IsSafe(JobMetrics.InferenceSummary()), "Failed calls and successful probes count without private data");
 JobMetrics.Reset("测试");
 var sampledFrame = JobMetrics.FrameSample("超分", 11, 124, false, 9);
 Check(sampledFrame.Contains("第 11 帧") && sampledFrame.Contains("省略 9 条逐帧日志") &&
       LogPrivacy.IsSafe(sampledFrame) && !JobMetrics.FrameSample("超分", 1, 38, true, 0).Contains("省略"),
       "Log sampling reports omitted records rather than dropped frames");
-Check(JobMetrics.InferenceSummary().Contains("CPU 0 次，GPU 0 次，异常 0 次"), "No cross-batch timings");
+Check(JobMetrics.InferenceSummary().Contains("CPU 0 次，GPU 0 次，NPU 0 次，异常 0 次"), "No cross-batch timings");
 Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit matching, frozen flow budget");
 {
     long hd = 1920L * 1080;

@@ -106,13 +106,13 @@ void main() {
     (t) async {
       await open(t);
       final first = t.getCenter(tab(0));
-      final last = t.getCenter(tab(3));
+      final last = t.getCenter(tab(settingsPage));
       final color = t.widget<Text>(tab(0)).style!.color;
       final gesture = await t.startGesture(first);
       await gesture.moveTo(last);
       await t.pump();
       expect(selected(t), 0);
-      expect(t.widget<Text>(tab(3)).style!.color, color);
+      expect(t.widget<Text>(tab(settingsPage)).style!.color, color);
       expect(t.widget<Text>(tab(0)).style!.color, isNot(color));
       await gesture.cancel();
       await t.pumpAndSettle();
@@ -140,7 +140,7 @@ void main() {
       'header clears labels at rest and respects motion limits: $motion',
       (t) async {
         await open(t, motion: motion);
-        await t.tap(tab(3));
+        await t.tap(tab(settingsPage));
         await t.pumpAndSettle();
         final header = t.getRect(find.byType(Brand));
         final edge = find.byKey(const ValueKey('header-fade'));
@@ -168,7 +168,7 @@ void main() {
         await t.tap(tab(0));
         await t.pumpAndSettle();
         expect(t.renderObject(edge), paintsNothing);
-        await t.tap(tab(3));
+        await t.tap(tab(settingsPage));
         await t.pumpAndSettle();
         expect(
           t.renderObject(edge),
@@ -275,28 +275,37 @@ void main() {
     'reversing before completion retains positions and at most two pages',
     (t) async {
       await open(t);
-      await t.tap(tab(3));
+      await t.tap(tab(settingsPage));
       await t.pump();
       await t.pump(const Duration(milliseconds: 95));
       final screen = t.getTopLeft(body(0)).dx;
       await t.tap(tab(0));
       await t.pump();
       expect(t.getTopLeft(body(0)).dx, closeTo(screen, .1));
-      for (final i in [2, 1, 0, 3, 2, 1, 3]) {
+      for (final i in [
+        2,
+        1,
+        0,
+        3,
+        2,
+        1,
+        if (settingsPage > 3) 3,
+        settingsPage,
+      ]) {
         await t.tap(tab(i));
         await t.pump(const Duration(milliseconds: 16));
         expect(selected(t), i);
         expect(
           [
-            for (int n = 0; n < 4; n++)
+            for (int n = 0; n < titles.length; n++)
               if (body(n).evaluate().isNotEmpty) n,
           ].length,
           lessThanOrEqualTo(2),
         );
       }
       await t.pumpAndSettle();
-      expect(body(3), findsOneWidget);
-      expect(t.getTopLeft(body(3)).dx, 0);
+      expect(body(settingsPage), findsOneWidget);
+      expect(t.getTopLeft(body(settingsPage)).dx, 0);
     },
   );
   testWidgets('swipe opt-in is persistent and works in both directions', (
@@ -306,7 +315,7 @@ void main() {
     expect(restoreOptions({'swipePages': 'yes'})['swipePages'], false);
     await move(t, -159);
     expect(selected(t), 0);
-    await t.tap(tab(3));
+    await t.tap(tab(settingsPage));
     await t.pumpAndSettle();
     await t.tap(find.text('主题和样式'));
     await t.pumpAndSettle();

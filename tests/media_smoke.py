@@ -1,6 +1,8 @@
 """UI-driven image and video tests for the disposable AVD created by android_checks."""
 
 import json
+import os
+from pathlib import Path
 import re
 import time
 import uuid
@@ -13,6 +15,7 @@ def run_media(device, command, tmp, remote):
     )
     name = "qa" + uuid.uuid4().hex[:6]
     png = tmp / (name + ".png")
+    portrait = tmp / ("qt" + name[2:] + ".png")
     clip = tmp / (name + ".mp4")
     command(
         "ffmpeg",
@@ -21,11 +24,13 @@ def run_media(device, command, tmp, remote):
         "-f",
         "lavfi",
         "-i",
-        "testsrc=size=192x128:rate=1",
+        # Odd input axes, panorama with a real output beyond the old 4096 cap.
+        "testsrc=size=2111x63:rate=1",
         "-frames:v",
         "1",
         png,
     )
+    command("ffmpeg", "-v", "error", "-i", png, "-vf", "transpose=clock", portrait)
     command(
         "ffmpeg",
         "-v",
@@ -46,7 +51,27 @@ def run_media(device, command, tmp, remote):
         "aac",
         clip,
     )
-    for source in [png, clip]:
+    # A textured square moves eight pixels per frame over two shots.
+    # The fixed bars must not move or bleed into the inverted second shot.
+    motion = tmp / (name + "blur.mp4")
+    raw = tmp / "motion.yuv"
+    with raw.open("wb") as frames:
+        for i in range(12):
+            x = 24 + i * 8
+            plane = bytearray([28] * (192 * 128))
+            for y in range(12, 24):
+                for j in range(16, 176, 8):
+                    plane[y * 192 + j:y * 192 + j + 4] = bytes([220] * 4)
+            for y in range(44, 92):
+                for j in range(40):
+                    plane[y * 192 + x + j] = 220 - (32 if (j // 5 + y // 5) % 2 else 0)
+            frames.write(plane if i < 6 else bytes(248 - v for v in plane))
+            frames.write(bytes([128]) * (192 * 128 // 2))
+    command("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+            "-s", "192x128", "-r", "12", "-i", raw, "-i", clip,
+            "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-crf", "10",
+            "-c:a", "copy", motion)
+    for source in [png, portrait, clip, motion]:
         target = "/sdcard/Download/" + source.name
         device("push", source, target)
         device(
@@ -67,9 +92,19 @@ def run_media(device, command, tmp, remote):
     )
 
     def snapshot():
-        xml = remote + "/" + uuid.uuid4().hex + ".xml"
-        device("shell", "uiautomator", "dump", xml, timeout=25)
-        root = ET.fromstring(device("exec-out", "cat", xml))
+        # Busy transitions can return "null root node" with exit code zero
+        # and no file. Never reuse an old UI tree when retrying the dump.
+        for attempt in range(3):
+            xml = remote + "/" + uuid.uuid4().hex + ".xml"
+            diagnostic = device("shell", "uiautomator", "dump", xml, timeout=25)
+            content = device("exec-out", "cat", xml)
+            try:
+                root = ET.fromstring(content)
+                break
+            except ET.ParseError:
+                if attempt == 2:
+                    raise RuntimeError("UI dump failed: " + diagnostic[:200] + " " + content[:100])
+                time.sleep(0.5)
         return [
             (node.get("content-desc") or node.get("text") or "", node)
             for node in root.iter("node")
@@ -114,6 +149,7 @@ def run_media(device, command, tmp, remote):
                     "300",
                 )
             time.sleep(0.4)
+        print("Visible controls:", [s[:48] for s, _ in nodes if s], flush=True)
         raise RuntimeError("UI control unavailable: " + label)
 
     nodes = snapshot()
@@ -137,17 +173,17 @@ def run_media(device, command, tmp, remote):
         )
         return set(paths.splitlines())
 
-    def export(source, page=None):
-        print("Testing", page or "图片放大", flush=True)
-        if page:
-            tap(seek(page, exact=True))
-        picture = source == png
-        label = "选择图片" if picture else "选择视频"
-        # Use the first (2x) scale, independent of the restored tab settings.
-        tap(seek("2×", exact=True))
-        tap(seek(label))
-        tap(seek(source.name))
-        time.sleep(0.8)
+    batches, prompted = 0, False
+    screenshots = os.environ.get("ALH_TEST_SCREENSHOTS")
+
+    def screenshot(name):
+        if screenshots:
+            target = remote + "/" + name + ".png"
+            device("shell", "screencap", "-p", target)
+            device("pull", target, Path(screenshots) / (name + ".png"))
+
+    def start_batch(count):
+        nonlocal batches, prompted
         before = outputs()
         tap(seek("开始处理", scroll=True, attempts=8, above_dock=True))
         deadline = time.monotonic() + 150
@@ -159,16 +195,74 @@ def run_media(device, command, tmp, remote):
             ):
                 raise RuntimeError("Lost selected media while waiting for the batch")
             if find(nodes, "处理结果") is not None:
-                if find(nodes, "完成 1 个，失败 0 个") is None:
-                    raise RuntimeError("Batch did not report one successful item")
+                if find(nodes, f"完成 {count} 个，失败 0 个") is None:
+                    raise RuntimeError(f"Batch did not report {count} successful items")
                 tap(find(nodes, "知道了"))
+                batches += 1
+                nodes = snapshot()
+                later = find(nodes, "下次再说", exact=True)
+                if later is not None:
+                    support = find(nodes, "支持开发者", exact=True)
+                    if prompted or batches % 3 or support is None or find(nodes, "不再提醒") is not None:
+                        raise RuntimeError("Invalid support reminder schedule or actions")
+                    if int(re.findall(r"\d+", later.get("bounds"))[0]) >= int(re.findall(r"\d+", support.get("bounds"))[0]):
+                        raise RuntimeError("Reversed support actions")
+                    prompted = True
+                    screenshot("support")
+                    tap(support)
+                    options = snapshot()
+                    if find(options, "前往爱发电") is None or find(options, "保存赞赏码") is None:
+                        raise RuntimeError("Missing support options")
+                    screenshot("support-options")
+                    tap(find(options, "查看完整赞赏码"))
+                    seek("赞赏码", exact=True)
+                    time.sleep(5.3)
+                    # Both the full-screen modal barrier and close button have
+                    # the accessibility label 关闭. Pop exactly one route at a time.
+                    device("shell", "input", "keyevent", "KEYCODE_BACK")
+                    time.sleep(0.5)
+                    seek("查看完整赞赏码")
+                    device("shell", "input", "keyevent", "KEYCODE_BACK")
+                    time.sleep(0.5)
+                    seek("设置", exact=True)
+                    print(f"PASS sponsor dialog after batch {batches}, opened full QR for 5s", flush=True)
                 break
             time.sleep(1)
         else:
             raise RuntimeError("Timed out waiting for a batch result")
         created = outputs() - before
-        if len(created) != 1:
-            raise RuntimeError(f"Expected one published item, got {len(created)}")
+        if len(created) != count:
+            raise RuntimeError(f"Expected {count} published items, got {len(created)}")
+        return created
+
+    def export(source, page=None, algorithm=None, reuse=False, direction="前后"):
+        print("Testing", page or "图片放大", algorithm or "", direction if algorithm else "", flush=True)
+        if reuse:
+            device("shell", "input", "swipe", str(width // 2), str(height // 4),
+                   str(width // 2), str(height * 9 // 10), "300")
+            time.sleep(0.6)
+        elif page:
+            tap(seek(page, exact=True))
+        picture = source.suffix == ".png"
+        if source == portrait:
+            # The photo tab retains the last selection and scroll offset.
+            device("shell", "input", "swipe", str(width // 2), str(height // 4),
+                   str(width // 2), str(height * 9 // 10), "300")
+            time.sleep(.6)
+            if find(snapshot(), "选择图片") is None:
+                tap(seek("清空", exact=True))
+        label = "选择图片" if picture else "选择视频"
+        # Use the first (2x) scale, independent of the restored tab settings.
+        tap(seek(algorithm or "2×", exact=True))
+        if algorithm:
+            tap(seek(direction, exact=True))
+            if not reuse:
+                screenshot("motion-blur")
+        if not reuse:
+            tap(seek(label))
+            tap(seek(source.name, scroll=True, attempts=8))
+        time.sleep(0.8)
+        created = start_batch(1)
         out = tmp / ("result" + source.suffix)
         device("pull", created.pop(), out)
         data = json.loads(
@@ -189,13 +283,24 @@ def run_media(device, command, tmp, remote):
             raise RuntimeError("Video stream missing or duplicated")
         v = video[0]
         shape = v["width"], v["height"]
-        expected_shape = (384, 256) if picture or page == "视频超分" else (192, 128)
+        expected_shape = {png: (4222, 126), portrait: (126, 4222)}.get(
+            source, (384, 256) if page == "视频超分" else (192, 128)
+        )
         expected_frames = 1 if picture else (24 if page == "视频补帧" else 12)
         if shape != expected_shape or int(v["nb_read_frames"]) != expected_frames:
             raise RuntimeError(
                 f'Unexpected {page or "photo"} size or frame count: {shape}, {v["nb_read_frames"]}'
             )
+        log = device("shell", "logcat", "-d", "-s", "ALHPro:D")
+        for line in log.splitlines():
+            if "[画面校验]" in line or "[图片分条]" in line:
+                if f"{shape[0]}×{shape[1]}" in line:
+                    print(line, flush=True)
+        if source == portrait and "[图片分条] 保存完成 126×4222" not in log:
+            raise RuntimeError("The portrait job did not use the rolling PNG writer")
         if not picture:
+            if f"成片第 2 帧通过，{shape[0]}×{shape[1]}" not in log:
+                raise RuntimeError("The emulator did not verify the second encoded frame")
             if (
                 len(audio) != 1
                 or abs(float(v["duration"]) - 1) > 0.05
@@ -222,6 +327,59 @@ def run_media(device, command, tmp, remote):
                 abs(t - i / expected_frames) > 0.002 for i, t in enumerate(times)
             ):
                 raise RuntimeError("PTS gap, repeat or drift")
+        if algorithm:
+            planes = tmp / "decoded.yuv"
+            command("ffmpeg", "-y", "-v", "error", "-i", out, "-pix_fmt", "yuv420p",
+                    "-f", "rawvideo", planes)
+            values = planes.read_bytes()
+            ref = raw.read_bytes()
+            errors, front, back = [], [], []
+            for n in range(12):
+                base = n * 192 * 128 * 3 // 2
+                def delta(x, y):
+                    i = base + 192 * y + x
+                    return abs(values[i] - ref[i])
+                # A hard cut would contaminate the entire background.
+                still = sum(delta(x, y) for y in range(8, 32) for x in range(192))
+                if still / (24 * 192) > 5:
+                    raise RuntimeError(f"Static detail or cut changed on frame {n}")
+                if n not in (0, 5, 6, 11):
+                    x = 24 + n * 8
+                    front.extend(delta(x + 40, y) for y in range(48, 88))
+                    back.extend(delta(x - 1, y) for y in range(48, 88))
+                    errors.extend(delta(x + dx, y) for dx in (-1, 0, 39, 40)
+                                  for y in range(48, 88))
+            edge_change = sum(errors) / len(errors)
+            if edge_change < 6:
+                raise RuntimeError(f"{algorithm} produced no blur on moving edges: {edge_change}")
+            f, b = sum(front) / len(front), sum(back) / len(back)
+            if ((direction == "向前" and f < b + 6) or
+                    (direction == "向后" and b < f + 6) or
+                    (direction == "前后" and min(f, b) < 6)):
+                raise RuntimeError(f"Wrong trail {algorithm} {direction} front={f:.1f} back={b:.1f}")
+            print(f"PASS {algorithm} {direction} front={f:.1f} back={b:.1f}, static bars and cut", flush=True)
+        # Compare downsampled RGB on every original frame. The 2x interpolator
+        # preserves originals at even indices. Decode the inserted frames below.
+        def samples(path, interpolated=False):
+            raw = tmp / (path.stem + ".rgb")
+            select = "select=not(mod(n\\,2))," if interpolated else ""
+            command("ffmpeg", "-y", "-v", "error", "-xerror", "-i", path,
+                    "-vf", select + "scale=64:64:flags=area", "-fps_mode", "passthrough",
+                    "-pix_fmt", "rgb24", "-f", "rawvideo", raw)
+            return raw.read_bytes()
+
+        reference = samples(source)
+        actual = samples(out, page == "视频补帧")
+        step = 64 * 64 * 3
+        if len(reference) != len(actual) or not reference:
+            raise RuntimeError("Unexpected decoded RGB length")
+        worst = max(
+            sum(abs(a-b) for a,b in zip(reference[i:i+step], actual[i:i+step])) / step
+            for i in range(0, len(reference), step)
+        )
+        if worst > 24:
+            raise RuntimeError(f"Large visual mismatch in {shape}: RGB MAE {worst:.2f}")
+        print(f"PASS RGB comparison, worst frame MAE {worst:.2f}", flush=True)
         # Fully decode the result; metadata alone cannot detect a corrupt tail.
         command("ffmpeg", "-v", "error", "-xerror", "-i", out, "-f", "null", "-")
         print(
@@ -235,6 +393,76 @@ def run_media(device, command, tmp, remote):
             flush=True,
         )
 
+    def scroll_to_top():
+        device("shell", "input", "swipe", str(width//2), str(height//4),
+               str(width//2), str(height*4//5), "240")
+        time.sleep(0.6)
+
+    def quality_slider():
+        # A folded enhancement panel leaves only the JPEG slider on this page.
+        for _ in range(4):
+            nodes = snapshot()
+            for _, node in nodes:
+                if node.get("class") == "android.widget.SeekBar":
+                    left, top, right, bottom = map(int, re.findall(r"\d+", node.get("bounds")))
+                    if height*.14 < top < bottom < height*.85:
+                        return left, (top + bottom)//2, right
+            device("shell", "input", "swipe", str(width//3), str(height*7//10),
+                   str(width//3), str(height*45//100), "360")
+            time.sleep(0.5)
+        raise RuntimeError("JPEG quality control unavailable")
+
+    def jpeg_check(quality, count):
+        # Reuse the current selection so only the output setting changes.
+        scroll_to_top()
+        if quality == 92:
+            tap(seek("JPG", exact=True, scroll=True, above_dock=True))
+        elif count == 2:
+            tap(seek("继续添加"))
+            tap(seek(png.name))
+            time.sleep(0.8)
+        left, cy, right = quality_slider()
+        if quality != 92:
+            x = left + 4 if quality == 1 else right - 4
+            device("shell", "input", "tap", str(x), str(cy))
+            time.sleep(0.5)
+        expected = {(126, 4222)}
+        if count == 2:
+            expected.add((4222, 126))
+        for i, path in enumerate(sorted(start_batch(count))):
+            if not path.lower().endswith((".jpg", ".jpeg")):
+                raise RuntimeError(f"JPEG job published {path}")
+            dest = tmp / f"jpg-{quality}-{i}.jpg"
+            device("pull", path, dest)
+            raw = dest.read_bytes()
+            # Inspect the actual JPEG luminance quantizer, independent of UI
+            # status and file size. Q1, Q92 and Q100 map to 255, 3 and 1.
+            marker = raw.find(b"\xff\xdb")
+            if not raw.startswith(b"\xff\xd8") or marker < 0 or raw[marker+4] != 0:
+                raise RuntimeError("Missing 8-bit luminance quantization table")
+            table = raw[marker+5:marker+69]
+            if table[0] != {1: 255, 92: 3, 100: 1}[quality] or (quality == 100 and max(table) != 1):
+                raise RuntimeError(f"Wrong JPEG compression for quality {quality}: {list(table[:8])}")
+            dimensions = command("ffprobe", "-v", "error", "-select_streams", "v:0",
+                                 "-show_entries", "stream=width,height", "-of", "csv=p=0", dest)
+            shape = tuple(map(int, dimensions.split(",")))
+            if shape not in expected:
+                raise RuntimeError(f"Unexpected JPEG dimensions {shape}")
+            expected.remove(shape)
+            command("ffmpeg", "-v", "error", "-xerror", "-i", dest, "-f", "null", "-")
+            print(f"PASS JPG Q{quality} {shape} quantizer={table[0]} bytes={len(raw)}", flush=True)
+        if expected:
+            raise RuntimeError(f"Missing JPEG exports: {expected}")
+
     export(png)
     export(clip, "视频补帧")
     export(clip, "视频超分")
+    export(portrait, "图片放大")
+    jpeg_check(92, 1)
+    jpeg_check(1, 1)
+    jpeg_check(100, 2)
+    first = True
+    for algorithm in ("快速", "高质量 (ALH)"):
+        for direction in ("前后", "向前", "向后"):
+            export(motion, "运动模糊", algorithm, reuse=not first, direction=direction)
+            first = False

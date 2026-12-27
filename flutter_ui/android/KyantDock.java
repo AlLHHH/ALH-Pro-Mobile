@@ -301,17 +301,17 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             brush.setColor(Color.WHITE);
         }
 
-        private void row(Canvas canvas, PorterDuffColorFilter filter, float scale, float dpX) {
+        private void row(Canvas canvas, PorterDuffColorFilter filter, float scale, float dpX, int slots) {
             ink.setColorFilter(filter);
             if (scale == 1f) {
                 canvas.drawBitmap(symbols, null, bounds, ink);
                 return;
             }
-            float slot = (bounds.width() - 36 * dpX) / 4;
+            float slot = (bounds.width() - 36 * dpX) / slots;
             // Scaled symbols are recorded only in the cropped lens node.
             // Include its one-pixel border and the floor/ceil rounding margin.
             float reach = slot * .5f * scale + 2;
-            for (int i = 0; i < 4; i++) {
+            for (int i = 0; i < slots; i++) {
                 float x = 18 * dpX + (i + .5f) * slot;
                 if (x + reach < selection.left || x - reach > selection.right) continue;
                 canvas.save();
@@ -325,6 +325,8 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
         void paint(Canvas canvas, MethodCall call) {
             if (!canvas.isHardwareAccelerated()) throw new IllegalStateException("No GPU surface");
             final boolean dark = Boolean.TRUE.equals(call.argument("dark"));
+            final int slots = (int) number(call, "slots");
+            if (slots <= 0 || slots > 12) throw new IllegalArgumentException("Invalid dock slot count");
             final float progress = number(call, "pressure");
             final float bend = number(call, "bend");
             // Width and height round independently at fractional screen densities.
@@ -362,7 +364,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             canvas.drawRenderNode(tray);
             canvas.drawColor(surface);
             canvas.clipOutPath(bubble);
-            row(canvas, dark ? white : black, 1, dpX);
+            row(canvas, dark ? white : black, 1, dpX, slots);
             canvas.restore();
             canvas.save();
             canvas.clipOutPath(bubble);
@@ -376,7 +378,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             // there is still subpixel motion. No last-frame layer substitution.
             float blend = Math.min(1f, progress / .25f);
             blend = blend * blend * (3f - 2f * blend);
-            if (blend < 1f) row(canvas, accent, 1, dpX);
+            if (blend < 1f) row(canvas, accent, 1, dpX, slots);
             if (blend > .001f) {
                 // The seven-sample dispersion pass runs only inside the moving
                 // selection. Retain a 1px margin for subpixel placement.
@@ -392,7 +394,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                     contents.translate(-left, -top);
                     contents.drawRenderNode(tray);
                     contents.drawColor(surface);
-                    row(contents, accent, number(call, "symbolScale"), dpX);
+                    row(contents, accent, number(call, "symbolScale"), dpX, slots);
                 } finally { lens.endRecording(); }
                 if (lensPressure != progress || lensBend != bend || !lastLens.equals(local)) {
                     // Broaden the refracting rim without magnifying the centre

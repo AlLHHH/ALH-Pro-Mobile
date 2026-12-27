@@ -32,11 +32,11 @@ void main() {
     expect(parseBitrateMbps('  0.500 m  '), 500);
     expect(parseBitrateMbps('250Mbps'), 250000);
   });
-  for (final page in [0, 1, 2]) {
+  for (final page in [0, 1, 2, motionBlurPage]) {
     test('工具 $page 快照冻结素材顺序，模型和倍率互不串页', () {
       final models = page == 0
           ? photoModelValues
-          : page == 1
+          : page == 1 || page == motionBlurPage
           ? [0, 1]
           : videoModelValues;
       for (final model in models) {
@@ -51,6 +51,8 @@ void main() {
             ...defaults,
             'scale$page': step,
             'keepAudio': false,
+            'blurAlgorithm': model,
+            'blurDirection': step,
             'dedup': true,
             'clarity': 68,
           };
@@ -67,13 +69,20 @@ void main() {
           expect(job['files'], ['content://files/第二张', 'content://files/1']);
           expect(job.containsKey('photoModel'), page == 0);
           expect(spec.containsKey('Clarity'), page == 0);
-          expect(spec.containsKey('KeepAudio'), page == 2);
+          expect(
+            spec.containsKey('KeepAudio'),
+            page == 2 || page == motionBlurPage,
+          );
           expect(spec.containsKey('UpscaleTileSize'), page == 2);
           expect(spec.containsKey('VideoCodec'), page != 0);
           expect(spec.containsKey('Dedup'), page == 1);
           expect(spec.containsKey('InterpEngine'), page == 1);
-          expect(spec.containsKey('UpscaleScale'), page != 1);
-          if (page == 1) {
+          expect(spec.containsKey('UpscaleScale'), page == 0 || page == 2);
+          if (page == motionBlurPage) {
+            expect(spec['BlurAlgorithm'], model);
+            expect(spec['BlurDirection'], step);
+            expect(spec['KeepAudio'], true);
+          } else if (page == 1) {
             expect(spec['InterpEngine'], model);
             expect(spec['InterpFactor'], step + 2);
           } else {
@@ -119,10 +128,17 @@ void main() {
           jsonEncode(snapshot(page, FakeEngine().prefs, form, [])),
         );
         final spec = job['spec'] as Map;
-        expect(
-          spec[page == 1 ? 'InterpFactor' : 'UpscaleScale'],
-          inInclusiveRange(2, 4),
-        );
+        if (page == motionBlurPage) {
+          expect(spec['BlurAlgorithm'], inInclusiveRange(0, 1));
+          expect(spec['BlurDirection'], inInclusiveRange(0, 2));
+          expect(spec['BlurRate'], inInclusiveRange(0, 100));
+          expect(spec['BlurBlend'], inInclusiveRange(0, 100));
+        } else {
+          expect(
+            spec[page == 1 ? 'InterpFactor' : 'UpscaleScale'],
+            inInclusiveRange(2, 4),
+          );
+        }
         if (page == 0) continue;
         expect(spec['VideoKeyFrameSec'], isIn(videoGopValues));
         expect(spec['VideoCodec'], inInclusiveRange(0, 3));
@@ -133,14 +149,17 @@ void main() {
       }
     });
   }
-  for (final page in [1, 2]) {
+  for (final page in [1, 2, motionBlurPage]) {
     test('视频页 $page 旧码率各档迁移并保持显式自动优先', () {
       for (var i = 1; i < videoBitrateValues.length; i++) {
         final legacy = {'bitrate$page': i};
         final restored = restoreOptions(legacy);
         expect(restored['lastBitrateKbps$page'], videoBitrateValues[i]);
         expect(resolvedVideoBitrateKbps(restored, page), videoBitrateValues[i]);
-        expect(resolvedVideoBitrateKbps(restored, 3 - page), 0);
+        for (final other in [1, 2, motionBlurPage]) {
+          if (other != page)
+            expect(resolvedVideoBitrateKbps(restored, other), 0);
+        }
         expect(
           resolvedVideoBitrateKbps(
             restoreOptions({...legacy, 'bitrateKbps$page': 0}),

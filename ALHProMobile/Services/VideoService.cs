@@ -39,6 +39,8 @@ public static partial class VideoService
 		public int UpscaleTileSize { get; set; }
 		public bool KeepAudio { get; set; } = true;
 
+		internal MotionBlurSettings? Blur { get; set; }
+
 		public bool Interpolate { get; set; }
 
 		public int InterpFactor { get; set; } = 2;
@@ -657,7 +659,7 @@ public static partial class VideoService
 			long num = FreeBytes();
 			int probeBatch = ChooseBatchFrames(px, item3, opt, num, out _);
 			totalEst = MediaFrameIO.ProbeFrameCount(input, srcFps);
-			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
+			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || opt.Blur.HasValue || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
 				? MediaFrameIO.SourceBitrate(input, srcDur) : 0;
 			int bitrateFloor = opt.Interpolate
 				? VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality)
@@ -759,9 +761,19 @@ public static partial class VideoService
 				}
 				NcnnNet.ResetWarpStats();
 			}
+			if (opt.Blur is { Active: true } blurSettings)
+			{
+				inferenceBudget = checked(px * (blurSettings.HighQuality ? 72L : 6L) + (32L << 20));
+				MemoryGuard.Require(inferenceBudget, "运动模糊");
+				if (blurSettings.HighQuality)
+				{
+					NativeProbe.RequireAlh();
+					AlhFlowService.BeginRun(1);
+				}
+			}
 			// Original frames never need a lossy YUV -> RGB -> YUV round trip.
 			// Reserve RGB working space for RIFE even when decoding to I420.
-			bool planar = opt.Interpolate && !opt.Upscale && !opt.HasEnhance && ((srcW | srcH) & 1) == 0;
+			bool planar = (opt.Interpolate || opt.Blur.HasValue) && !opt.Upscale && !opt.HasEnhance && ((srcW | srcH) & 1) == 0;
 			bool parallel = !opt.Upscale || memoryPipe;
 			bool allowReuse = item3 * 4 <= MaxReuseBitmapBytes;
 			long reuseBudget = 0;
@@ -859,7 +871,7 @@ public static partial class VideoService
 			try
 			{
 				BoundedFlow.Run<VideoBuffer, VideoPacket>(
-					token => DecodeFrames(input, srcFps, totalEst, pool, planar, detector, progress, token),
+					token => DecodeFrames(input, srcFps, totalEst, pool, planar, detector, progress, token, alignEven: target == null),
 					Render, Encode, parallel, pipelineStop?.Token ?? ct);
 			}
 			catch (OperationCanceledException) when (stageFailure != null && !ct.IsCancellationRequested)
@@ -885,7 +897,8 @@ public static partial class VideoService
 					rotDeg, token, fpsTimeline, tags, frame.Bitmap, frame.Planes, frame.W, frame.H,
 					target != null, target?.SoftwareHevc == true, bitrateFloor, keepAudio: opt.KeepAudio,
 					videoCodec: opt.VideoCodec, bitrateKbps: opt.VideoBitrateKbps,
-					bitrateMode: opt.VideoBitrateMode, keyFrameSec: opt.VideoKeyFrameSec);
+					bitrateMode: opt.VideoBitrateMode, keyFrameSec: opt.VideoKeyFrameSec,
+					localPlayback: target?.LocalPlayback == true);
 				enc.FeedBorrowed(frame.Bitmap, frame.Planes, packet.Duration, packet.Last, token,
 					packet.RepeatOutput, packet.CacheOutput);
 				msEncode += Ms(started);
@@ -899,6 +912,7 @@ public static partial class VideoService
 				double lastDelta = nominal;
 				int factor = interpolate ? opt.InterpFactor : 1;
 				var span = new InterpolationSpan(factor);
+				MotionBlurRenderer? blur = null;
 				int lastPct = -1, reportedIndex = -1;
 				int completed = 0;
 				bool draining = false;
@@ -958,6 +972,13 @@ public static partial class VideoService
 						{
 							tags = next.Tags;
 							firstPts = next.Pts;
+							if (opt.Blur is { Active: true } settings)
+							{
+								long actual = checked((long)next.W * next.H);
+								if (actual > px)
+									MemoryGuard.Require(checked(actual * (settings.HighQuality ? 90L : 24L) + (64L << 20)), "运动模糊");
+								blur = new MotionBlurRenderer(settings, next.W, next.H);
+							}
 							AppDebug.LogD($"内存首帧就绪: {Ms(tTask)} ms，{next.W}×{next.H}，{(next.Planes == null ? "BGRA" : "I420")}");
 							if (target != null && (next.W != target.SourceW || next.H != target.SourceH))
 							{
@@ -1005,8 +1026,11 @@ public static partial class VideoService
 							firstPts, lastPts, lastDelta > nominal * 4 ? nominal : lastDelta) : nominal;
 						// Keep the last source picture for its true duration. Emit all
 						// factor slots here so the muxer never guesses a VFR tail length.
-						for (int i = 0; i < factor; i++)
-							SubmitEmit(left, tail / factor, i == factor - 1);
+						if (blur != null)
+							Expose(left, null, tail, true);
+						else
+							for (int i = 0; i < factor; i++)
+								SubmitEmit(left, tail / factor, i == factor - 1);
 					}
 				}
 				catch
@@ -1103,8 +1127,27 @@ public static partial class VideoService
 					if (suspend) stageDrained!.Wait(token);
 				}
 
+				void Expose(VideoBuffer a, VideoBuffer? b, double duration, bool last)
+				{
+					token.ThrowIfCancellationRequested();
+					JobPause.Wait(token);
+					long started = Stopwatch.GetTimestamp();
+					using var result = new VideoBuffer(a.W, a.H, pool);
+					blur!.Render(a, b, result.Planes!, nominal / Math.Max(duration, nominal), token);
+					msInterp += Ms(started);
+					SubmitEmit(result, duration, last);
+				}
+
 				void Pair(VideoBuffer a, VideoBuffer b)
 				{
+					if (blur != null)
+					{
+						double duration = span.Duration(0);
+						bool boundary = duration > 4 * nominal || StreamCut(a, b, opt.SceneCut / 100.0, history);
+						if (boundary) cutPairs++;
+						Expose(a, boundary || a.SamePixels(b) ? null : b, duration, false);
+						return;
+					}
 					int slots = span.Slots;
 					SubmitEmit(a, span.Duration(0), false, pairedUpscale ? b : null);
 					if (slots == 1) return;
@@ -1227,7 +1270,7 @@ public static partial class VideoService
 					int current = Math.Min(last ? totalSrc : leftIndex, totalEstSafe);
 					int currentEmitted = Volatile.Read(ref emitted);
 					int pct = PctIn(2, 98, current, totalEstSafe);
-					string stage = opt.Upscale ? "超分" : opt.Interpolate ? "补帧" : opt.HasEnhance ? "增强" : "输出";
+					string stage = opt.Blur.HasValue ? "运动模糊" : opt.Upscale ? "超分" : opt.Interpolate ? "补帧" : opt.HasEnhance ? "增强" : "输出";
 					JobMetrics.Stage(stage);
 					if (current != reportedIndex)
 					{
@@ -1337,6 +1380,11 @@ public static partial class VideoService
 			if (enc.AudioNote.Contains("无声", StringComparison.Ordinal) && !enc.AudioNote.Contains("没有音频轨", StringComparison.Ordinal))
 			{
 				AppDebug.Log("⚠ 输出视频没有声音(源音轨写入失败)");
+			}
+			if (opt.Blur.HasValue)
+			{
+				LogPhase("运动模糊", msInterp, emitted);
+				AppDebug.LogD($"运动模糊保护切镜或长停顿 {cutPairs} 次");
 			}
 			if (opt.Interpolate)
 			{
@@ -1491,7 +1539,7 @@ public static partial class VideoService
 			{
 			}
 			JobMetrics.EndVideo();
-			if (opt.Interpolate) AlhFlowService.EndRun();
+			if (opt.Interpolate || opt.Blur is { Active: true, HighQuality: true }) AlhFlowService.EndRun();
 			lock (_idleReleaseLock)
 			{
 				if (_inferenceRuns == 1 && !UpscaleService.AnyInFlight && !RifeService.AnyInFlight)
@@ -1548,6 +1596,7 @@ public static partial class VideoService
 	{
 		try
 		{
+			if (o.Blur is { } blur) return $"运动模糊 · {blur} · 保留源帧率";
 			string value = (o.SceneCutEnabled ? $"转场判定 {o.SceneCut}" : "转场判定 关");
 			string text = (o.Dedup ? (o.DedupLevel switch
 			{

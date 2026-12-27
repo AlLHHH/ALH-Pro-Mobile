@@ -99,7 +99,7 @@ Offset refractDockPoint(Offset p, Size size, double depth, double bend) {
 // splitting a glyph across rescaled slices or repainting the entire row
 // for each slice; the vector icons still refract at the capsule boundary.
 
-/// Sample the four small line icons just once. Straight lines also need
+/// Sample the small line icons just once. Straight lines also need
 /// intermediate points so that they can curve as they cross the rim.
 class DockGlyph extends CustomPainter {
   const DockGlyph(
@@ -171,6 +171,14 @@ class DockGlyph extends CustomPainter {
       ..lineTo(18.5, 11.1)
       ..moveTo(17.8, 8.7)
       ..lineTo(14.1, 12.4),
+    Path()
+      ..moveTo(3.5, 7)
+      ..lineTo(7, 7)
+      ..moveTo(1.5, 12)
+      ..lineTo(5.5, 12)
+      ..moveTo(3.5, 17)
+      ..lineTo(7, 17)
+      ..addOval(Rect.fromCircle(center: const Offset(15.2, 12), radius: 6.7)),
     Path()
       ..moveTo(3, 5)
       ..lineTo(7, 5)

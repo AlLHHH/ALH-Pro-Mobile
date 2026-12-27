@@ -24,6 +24,24 @@ internal static class PlaneLayout
 {
     internal const int I420 = 19, Nv12 = 21, Flexible = 0x7f420888;
 
+    // 4:2:0 requires even dimensions. Extend the boundary by a pixel instead
+    // of removing a row, shifting the whole image or reading beyond the crop.
+    internal static void PadBgra(ReadOnlySpan<byte> source, int stride, int w, int h, Span<byte> result)
+    {
+        int width = checked(w + (w & 1)), height = checked(h + (h & 1));
+        if (w <= 0 || h <= 0 || stride < w * 4L || (h-1L)*stride + w*4L > source.Length ||
+            (long)width * height > result.Length / 4)
+            throw new InvalidOperationException("奇数尺寸视频边缘缓冲不足");
+        int row = width * 4;
+        for (int y=0; y<h; y++)
+        {
+            var dst = result.Slice(y*row, row);
+            source.Slice(y*stride, w*4).CopyTo(dst);
+            if (width != w) dst.Slice(w*4-4,4).CopyTo(dst[(w*4)..]);
+        }
+        if (height != h) result.Slice((h-1)*row, row).CopyTo(result[(h*row)..]);
+    }
+
     internal static bool DirectEncode(int format, bool imageInput, bool keep, int w, int h, int stride) =>
         !imageInput && !keep && format is I420 or Nv12 && w > 0 && h > 0 &&
         ((w | h) & 1) == 0 && (long)w * h <= int.MaxValue / 4 && stride == 4L * w;

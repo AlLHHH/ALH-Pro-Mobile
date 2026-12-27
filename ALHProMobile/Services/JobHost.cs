@@ -99,6 +99,7 @@ public static class JobHost
 
 	private static long _lastNotify;
 	private static bool _dirty;
+	private static bool _controlChanged;
 	private static Timer? _pending;
 	private static TaskCompletionSource<string?>? _ready;
 	private static long _stopping;
@@ -134,7 +135,8 @@ public static class JobHost
 	{
 		if (owner == 0 || owner != _session || !JobForegroundService.InForegroundState) return;
 		_dirty = true;
-		long due = Math.Max(0, _lastNotify + 1000 - Environment.TickCount64);
+		int interval = JobMetrics.NotificationInterval(JobThrottle.Resumed, _controlChanged || JobPause.Paused || Stopping, Pct);
+		long due = Math.Max(0, _lastNotify + interval - Environment.TickCount64);
 		_pending ??= new Timer(_ =>
 		{
 			try { Flush(owner); }
@@ -149,6 +151,7 @@ public static class JobHost
 		{
 			if (_session == 0 || _depth == 0) return;
 			if (stopping) Interlocked.Exchange(ref _stopping, _session);
+			_controlChanged = true;
 			ScheduleLocked(_session);
 		}
 	}
@@ -166,6 +169,7 @@ public static class JobHost
 			long now = Environment.TickCount64;
 			if (now - _lastNotify < 1000) { ScheduleLocked(owner); return; }
 			_dirty = false;
+			_controlChanged = false;
 			_lastNotify = now;
 			bool paused = JobPause.Paused, stopping = Stopping;
 			string title = CompactNotification.Format(_title, _unitStage, _unitCur, _unitMax, Pct, paused, stopping);
@@ -316,7 +320,8 @@ public static class JobHost
 			_stop = stop;
 			_ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
 			_dirty = false;
-			_lastNotify = Environment.TickCount64 - 1000;
+			_controlChanged = false;
+			_lastNotify = Environment.TickCount64 - 4000;
 			JobMetrics.Reset(title);
 			long owner = _session;
 			JobMetrics.StageChanged = () => { lock (_gate) ScheduleLocked(owner); };
@@ -353,6 +358,7 @@ public static class JobHost
 			long previousUptime = SystemClock.UptimeMillis();
 			long previousPause = JobPause.TotalPausedMs, previousReports = 0;
 			long sleepBase = previousElapsed - previousUptime;
+			long lastRenewal = previousElapsed - JobMetrics.SleepRetryMs;
 			int running = 0;
 			_beat = new Timer(delegate
 			{
@@ -366,16 +372,21 @@ public static class JobHost
 						if (owner != _session || _depth == 0) return;
 						long now = SystemClock.ElapsedRealtime(), awake = SystemClock.UptimeMillis();
 						long pause = JobPause.TotalPausedMs;
-						delay = JobMetrics.HeartbeatGap(now - previousElapsed, awake - previousUptime,
-							JobPause.Paused || pause != previousPause);
+						bool interrupted = JobPause.Paused || pause != previousPause || Stopping;
+						delay = JobMetrics.HeartbeatGap(now - previousElapsed, awake - previousUptime, interrupted);
+						bool renew = JobMetrics.ShouldRenewLock(now - previousElapsed, awake - previousUptime,
+							interrupted, now - lastRenewal);
 						(previousElapsed, previousUptime, previousPause) = (now, awake, pause);
 						value = Reports - previousReports;
 						previousReports = Reports;
 						if (!JobForegroundService.InForegroundState) RearmService();
 						else ScheduleLocked(owner);
-						if (JobForegroundService.InForegroundState && !JobPause.Paused && !JobForegroundService.WakeLockHeld)
-							JobForegroundService.ResumeWakeLock();
-
+						if (JobForegroundService.InForegroundState && !JobPause.Paused && !Stopping &&
+							(renew || !JobForegroundService.WakeLockHeld))
+						{
+							lastRenewal = now;
+							JobForegroundService.ResumeWakeLock(owner, renew);
+						}
 					}
 					if (delay != null) AppDebug.LogD(delay);
 					long elapsed = SystemClock.ElapsedRealtime(), uptime = SystemClock.UptimeMillis();

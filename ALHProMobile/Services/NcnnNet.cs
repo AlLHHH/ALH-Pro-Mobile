@@ -28,6 +28,7 @@ public sealed class NcnnNet : IDisposable
 	private (int Width, int Height) _tileShape;
 
 	private readonly object _runLock = new object();
+	private bool _gpuFaulted;
 
 	// ncnn_net_get_option borrows Net::opt. Its owner is _net.
 	private readonly nint _opt;
@@ -198,11 +199,21 @@ public sealed class NcnnNet : IDisposable
 		// 都挂在同一张 net 的 option 上,并发跑会踩原生数据。这里按 net 串行,锁很轻(只包住一次推理)。
 		lock (_runLock)
 		{
-			int width = 0, height = 0, channels = 0;
-			var output = JobMetrics.Infer(VulkanActive ? "超分 Vulkan" : "超分 CPU", w, h,
-				() => InferenceThread.Invoke(() => RunCore(nchw, w, h, c, out width, out height, out channels, tileBuffer)));
-			(outW, outH, outC) = (width, height, channels);
-			return output;
+			// A caller already waiting on this net must not enter a failed driver again.
+			if (_gpuFaulted) throw new InvalidOperationException("超分 GPU 网络已停用");
+			try
+			{
+				int width = 0, height = 0, channels = 0;
+				var output = JobMetrics.Infer(VulkanActive ? "超分 Vulkan" : "超分 CPU", w, h,
+					() => InferenceThread.Invoke(() => RunCore(nchw, w, h, c, out width, out height, out channels, tileBuffer)));
+				(outW, outH, outC) = (width, height, channels);
+				return output;
+			}
+			catch (Exception ex) when (VulkanActive && ex is InvalidOperationException or ExternalException)
+			{
+				_gpuFaulted = true;
+				throw;
+			}
 		}
 	}
 

@@ -16,11 +16,25 @@ internal sealed class UpscaleGpuWatch : IDisposable
     bool ended, marked;
     static string Key(string model) => "upscale_pending_gpu_" + model;
 
+    // A normal return of another concurrent call must not erase a real failure.
+    static string FailureKey(string model) => "upscale_failed_gpu_" + model;
+
+    internal static void RememberFailure(string model)
+    {
+        try { Preferences.Default.Set(FailureKey(model), DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
+        catch (Exception) { }
+    }
+
     internal static bool Recover(string model)
+    {
+        bool interrupted = Consume(Key(model));
+        return Consume(FailureKey(model)) || interrupted;
+    }
+
+    static bool Consume(string key)
     {
         try
         {
-            var key = Key(model);
             var value = Preferences.Default.Get(key, 0L);
             if (value == 0) return false;
             Preferences.Default.Remove(key);

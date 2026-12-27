@@ -198,6 +198,16 @@ internal static class JobMetrics
 
     // Android elapsedRealtime includes deep sleep; uptimeMillis does not.
     // A late callback by itself cannot identify a particular OEM restriction.
+    // A delayed timer alone is not evidence of sleep. Compare Android's two
+    // monotonic clocks, and never cycle the lock during a user pause.
+    internal const int SleepRetryMs = 300_000;
+    internal static bool ShouldRenewLock(long elapsedMs, long awakeMs, bool interrupted, long sinceRetryMs) =>
+        !interrupted && sinceRetryMs >= SleepRetryMs && awakeMs >= 0 &&
+        elapsedMs >= awakeMs && elapsedMs - awakeMs >= 5000;
+
+    internal static int NotificationInterval(bool foreground, bool control, int percent) =>
+        foreground || control || percent >= 99 ? 1000 : 4000;
+
     internal static string? HeartbeatGap(long elapsedMs, long awakeMs, bool paused)
     {
         if (paused || awakeMs < 0 || elapsedMs < awakeMs) return null;
@@ -281,7 +291,8 @@ internal static class JobMetrics
     internal static string InferenceSummary()
     {
         long cpu = Interlocked.Read(ref cpuCalls), gpu = Interlocked.Read(ref gpuCalls);
-        long total = Interlocked.Read(ref inferMs), count = cpu + gpu;
-        return $"[推理统计] 含校验与测速，CPU {cpu} 次，GPU {gpu} 次，异常 {Interlocked.Read(ref failedCalls)} 次，累计 {total} ms，平均 {(count == 0 ? 0 : (double)total / count):0.0} ms，最长 {Interlocked.Read(ref maxInferMs)} ms";
+        long npu = Interlocked.Read(ref npuCalls);
+        long total = Interlocked.Read(ref inferMs), count = cpu + gpu + npu;
+        return $"[推理统计] 含校验与测速，CPU {cpu} 次，GPU {gpu} 次，NPU {npu} 次，异常 {Interlocked.Read(ref failedCalls)} 次，累计 {total} ms，平均 {(count == 0 ? 0 : (double)total / count):0.0} ms，最长 {Interlocked.Read(ref maxInferMs)} ms";
     }
 }

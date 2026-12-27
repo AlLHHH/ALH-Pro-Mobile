@@ -5,11 +5,12 @@ using System.Text.Json.Serialization;
 
 namespace ALHProMobile.Services;
 
-/// <summary>视频作业种类。补帧与超分是两个独立作业,互斥执行。</summary>
+/// <summary>视频作业种类。补帧、超分与运动模糊各自独立,互斥执行。</summary>
 public enum VideoJobKind
 {
 	Interpolate = 1,
-	Upscale = 2
+	Upscale = 2,
+	MotionBlur = 3
 }
 
 public enum VideoJobState
@@ -25,8 +26,7 @@ public enum VideoJobState
 }
 
 /// <summary>
-/// 一次视频作业的参数快照。界面层只通过 <see cref="CreateInterp"/> /
-/// <see cref="CreateUpscale"/> 构造,避免把补帧参数带进超分作业(或反过来)。
+/// 一次视频作业的参数快照。按作业类型隔离各工具的参数。
 /// 参数按现有 VideoService.VideoOptions 一一对应,老页面/老日志不受影响。
 /// </summary>
 public sealed class VideoJobSpec
@@ -155,8 +155,20 @@ public sealed class VideoJobSpec
 
 	public int Deblur { get; set; }
 
+	public int BlurAlgorithm { get; set; }
+	public int BlurRate { get; set; } = 50;
+	public int BlurBlend { get; set; } = 80;
+	public int BlurDirection { get; set; } = 2;
+
+	private MotionBlurSettings Blur => new(BlurAlgorithm, BlurRate, BlurBlend, BlurDirection);
+
 	[JsonIgnore]
-	public string KindName => ((Kind == VideoJobKind.Interpolate) ? "补帧" : "超分");
+	public string KindName => Kind switch
+	{
+		VideoJobKind.Interpolate => "补帧",
+		VideoJobKind.MotionBlur => "运动模糊",
+		_ => "超分"
+	};
 
 	public static VideoJobSpec CreateInterp(string inputPath, int factor = 2)
 	{
@@ -187,6 +199,14 @@ public sealed class VideoJobSpec
 	public VideoJobSpec Normalize()
 	{
 		SchemaVersion = CurrentSchemaVersion;
+		if (Kind == VideoJobKind.MotionBlur)
+		{
+			var blur = Blur;
+			BlurAlgorithm = blur.HighQuality ? 1 : 0;
+			BlurRate = blur.Rate;
+			BlurBlend = blur.Blend;
+			BlurDirection = (int)blur.Direction;
+		}
 		InputPath ??= "";
 		OutputPath ??= "";
 		VideoCodec = VideoExportEncoding.ClampCodec(VideoCodec);
@@ -232,7 +252,7 @@ public sealed class VideoJobSpec
 	/// <summary>返回空串表示参数可用;否则是给界面直接显示的中文原因。</summary>
 	public string Validate()
 	{
-		if (Kind != VideoJobKind.Interpolate && Kind != VideoJobKind.Upscale)
+		if (Kind != VideoJobKind.Interpolate && Kind != VideoJobKind.Upscale && Kind != VideoJobKind.MotionBlur)
 		{
 			return "作业类型不合法";
 		}
@@ -258,7 +278,7 @@ public sealed class VideoJobSpec
 				return "补帧倍数只支持 2x / 4x";
 			}
 		}
-		else if (double.IsNaN(UpscaleScale) || double.IsInfinity(UpscaleScale) || UpscaleScale < 1.0 || UpscaleScale > 4.0)
+		else if (Kind == VideoJobKind.Upscale && (!double.IsFinite(UpscaleScale) || UpscaleScale < 1.0 || UpscaleScale > 4.0))
 		{
 			return "超分倍率需在 1.0 ~ 4.0 之间";
 		}
@@ -278,6 +298,14 @@ public sealed class VideoJobSpec
 		videoOptions.VideoBitrateMode = VideoBitrateMode;
 		videoOptions.VideoKeyFrameSec = VideoKeyFrameSec;
 		videoOptions.VfrMode = VfrMode;
+		if (Kind == VideoJobKind.MotionBlur)
+		{
+			videoOptions.Blur = Blur;
+			videoOptions.UpscaleScale = 1;
+			videoOptions.KeepAudio = KeepAudio;
+			videoOptions.VfrMode = 1;
+			return videoOptions;
+		}
 		if (Kind == VideoJobKind.Interpolate)
 		{
 			videoOptions.Upscale = false;
@@ -372,6 +400,8 @@ public sealed class VideoJobSpec
 			}
 			return $"{InterpFactor}x · {dedup} · 转场 {(SceneCutEnabled ? SceneCut.ToString() : "关")} · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · {engine} · 输出保持源分辨率与源时间轴";
 		}
+		if (Kind == VideoJobKind.MotionBlur)
+			return $"{Blur} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 保留原片分辨率与帧率";
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.VideoModel(modelIndex).Label;
 		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 输出保持源帧率与源时间轴";

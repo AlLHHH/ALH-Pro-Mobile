@@ -9,7 +9,7 @@ namespace ALHProMobile.Services;
 internal sealed class TaskLogTail
 {
     internal const string End = "===== 任务结束 =====";
-    private readonly Queue<string>[] _lines = { new(), new(), new() };
+    private readonly Queue<string>[] _lines = { new(), new(), new(), new() };
     private int _current = -1;
 
     // Caller holds AppDebug's lock and passes only previously screened records.
@@ -25,7 +25,8 @@ internal sealed class TaskLogTail
         {
             int page = line.EndsWith(" · 图片放大 =====", StringComparison.Ordinal) ? 0 :
                 line.EndsWith(" · 视频补帧 =====", StringComparison.Ordinal) ? 1 :
-                line.EndsWith(" · 视频超分 =====", StringComparison.Ordinal) ? 2 : -1;
+                line.EndsWith(" · 视频超分 =====", StringComparison.Ordinal) ? 2 :
+                line.EndsWith(" · 运动模糊 =====", StringComparison.Ordinal) ? 3 : -1;
             if (page >= 0)
             {
                 _current = page;
@@ -44,7 +45,8 @@ internal sealed class TaskLogTail
         items.Enqueue(line);
         if (line.Contains("] · 信息 ===== 图片放大结束", StringComparison.Ordinal) ||
             line.Contains("] · 信息 ===== 视频补帧批量结束", StringComparison.Ordinal) ||
-            line.Contains("] · 信息 ===== 视频超分批量结束", StringComparison.Ordinal))
+            line.Contains("] · 信息 ===== 视频超分批量结束", StringComparison.Ordinal) ||
+            line.Contains("] · 信息 ===== 运动模糊批量结束", StringComparison.Ordinal))
             Finish();
     }
 

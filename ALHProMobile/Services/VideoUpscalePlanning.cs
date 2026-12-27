@@ -8,21 +8,14 @@ public static partial class VideoService
 	{
 		if (MemoryGuard.Constrained) TrimIdleInference();
 		var check = MediaFrameIO.CreateVideoSizeCheck(fps);
-		Func<int,int,bool>? slower = null;
-		bool originalRequest = true;
-		bool AllowSlow(int w, int h)
-		{
-			bool first = originalRequest;
-			originalRequest = false;
-			if (fps > 24 && (slower ??= MediaFrameIO.CreateVideoSizeCheck(24))?.Invoke(w,h) == true) return true;
-			return first && w == Math.Round(width * scale / 2) * 2 && h == Math.Round(height * scale / 2) * 2 &&
-				MediaFrameIO.TryRequestedSize(w,h);
-		}
+		// Configure/Start can succeed on an unsupported geometry and return striped
+		// frames. A lower nominal rate is eligible only on a declared geometry.
+		var slower = check != null && fps > 24 ? MediaFrameIO.CreateVideoSizeCheck(24) : null;
 		var m = UpscaleService.VideoModel(model);
 		scale = Math.Clamp(scale, 1.0, m.NativeScale);
 		return VideoUpscalePolicy.Plan(width, height, scale, fps, MemoryGuard.AvailableBytes(),
 			Environment.Is64BitProcess, m.X2Param.Length > 0, check,
-			check != null ? AllowSlow : null, SoftwareHevc.Available, largeWorkspace: m.LargeWorkspace);
+			slower, SoftwareHevc.Available, largeWorkspace: m.LargeWorkspace);
 	}
 
 	private static VideoUpscalePlan ResolveUpscale(VideoOptions opt, int width, int height, int fps, int model)

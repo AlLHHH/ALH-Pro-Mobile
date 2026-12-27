@@ -159,6 +159,24 @@ public static class MediaFrameIO
 			return frameExtractor;
 		}
 
+		internal static FrameExtractor OpenCheck(string path, double fps, byte[] scratch)
+		{
+			var reader = new FrameExtractor(path, fps)
+			{
+				TotalFrames = 2, MemoryMode = true,
+				RentPlanar = length => length == scratch.Length ? scratch :
+					throw new InvalidDataException("解码返回的画面尺寸与编码尺寸不一致")
+			};
+			try
+			{
+				// A retriever may rotate, scale or repeat a keyframe. Only raw
+				// decoder output is suitable for a like-for-like comparison.
+				reader.OpenCodec();
+				return reader;
+			}
+			catch { reader.Dispose(); throw; }
+		}
+
 		public static FrameExtractor OpenRetriever(string videoPath, double fpsHint)
 		{
 			FrameExtractor frameExtractor = new FrameExtractor(videoPath, fpsHint);
@@ -813,7 +831,9 @@ public static class MediaFrameIO
 
 		private int _audioTrackIndex = -1;
 
-		private bool _muxerStarted, _openedOutput;
+		private bool _muxerStarted, _openedOutput, _requirePlayback;
+		private FrameSignature? _firstReference, _secondReference;
+		private long _secondPts;
 
 		private bool _semiPlanar, _imageInput;
 
@@ -835,6 +855,10 @@ public static class MediaFrameIO
 
 		private int _tailHoldFrames;
 		private int _writtenVideoSamples;
+		private readonly EncoderContinuity _receipts = new();
+		private Action<CancellationToken>? _restart;
+		private byte[][]? _codecHeaders;
+		private bool _hasFinalPixels;
 
 		private readonly MediaCodec.BufferInfo _bufferInfo = new MediaCodec.BufferInfo();
 
@@ -883,13 +907,13 @@ public static class MediaFrameIO
 
 		public static FrameEncodeSession Open(string? firstFrame, string output, double fps, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)), SKBitmap? firstBitmap = null, byte[]? firstPlanes = null, int width = 0, int height = 0,
 			bool upscale = false, bool preferSoftware = false, int bitrateFloor = 0, bool keepAudio = true,
-			int videoCodec = 0, int bitrateKbps = 0, int bitrateMode = 0, int keyFrameSec = 0)
+			int videoCodec = 0, int bitrateKbps = 0, int bitrateMode = 0, int keyFrameSec = 0, bool localPlayback = false)
 		{
 			FrameEncodeSession frameEncodeSession = new FrameEncodeSession(output, fps, fpsTimeline);
 			try
 			{
 				frameEncodeSession.OpenCore(firstFrame, exportQuality, audioSource, rotationDegrees, ct, decodedTags, firstBitmap, firstPlanes, width, height, upscale, preferSoftware, bitrateFloor, keepAudio,
-					videoCodec, bitrateKbps, bitrateMode, keyFrameSec);
+					videoCodec, bitrateKbps, bitrateMode, keyFrameSec, localPlayback);
 				return frameEncodeSession;
 			}
 			catch
@@ -901,7 +925,7 @@ public static class MediaFrameIO
 
 		private void OpenCore(string? firstFrame, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, (int Std, int Trc, int Rng) decodedTags, SKBitmap? firstBitmap, byte[]? firstPlanes, int width, int height,
 			bool upscale, bool preferSoftware, int bitrateFloor, bool keepAudio,
-			int videoCodec, int bitrateKbps, int bitrateMode, int keyFrameSec)
+			int videoCodec, int bitrateKbps, int bitrateMode, int keyFrameSec, bool localPlayback)
 		{
 			ct.ThrowIfCancellationRequested();
 			int quality = VideoExportQuality.Clamp(exportQuality);
@@ -936,9 +960,18 @@ public static class MediaFrameIO
 				: null;
 			Bitmap firstDecoded = resized ?? bitmap;
 			using SKBitmap firstScaled = firstBitmap != null && (firstBitmap.Width != _w || firstBitmap.Height != _h) ? ScaleTo(firstBitmap, _w, _h) : null;
+			_requirePlayback = localPlayback;
 			var attempts = BuildEncodeAttempts(videoCodec);
-			_colorFormat = attempts[0].ColorFormat;
-			_semiPlanar = _colorFormat == PlaneLayout.Nv12;
+			if (localPlayback)
+			{
+				var matches = PlaybackCodecCheck(Math.Max(1, (int)Math.Round(_timebase.TimelineFps)));
+				attempts.RemoveAll(a => a.Risky || a.Software || a.Encoder == null ||
+					!matches(_w, _h, a.Encoder));
+				if (attempts.Count == 0) throw new InvalidOperationException("本机编解码能力已变化，请重新确认兼容尺寸。");
+			}
+			if (attempts.Count == 0 && (!SoftwareHevc.Available ||
+				!VideoUpscalePolicy.FitsSoftwareHevc(_w, _h, Math.Max(1, (int)Math.Round(_timebase.TimelineFps)))))
+				throw new InvalidOperationException($"没有支持 {_w}×{_h} 的编码器，请降低输出尺寸。");
 			bool skipFirst = false;
 			double formatWaitSeconds = 0.0;
 			string lastFailure = null;
@@ -952,6 +985,7 @@ public static class MediaFrameIO
 			int softAt = videoCodec switch
 			{
 				0 when preferSoftware => 0,
+				0 => attempts.FindIndex(a => a.Risky),
 				2 or 3 => attempts.FindIndex(a => a.Mime == VideoExportEncoding.Avc),
 				_ => attempts.Count
 			};
@@ -962,12 +996,14 @@ public static class MediaFrameIO
 			for (int i = 0; i <= attempts.Count; i++)
 			{
 				ct.ThrowIfCancellationRequested();
-				if (!_muxerStarted && SoftwareHevc.Available && i == softAt &&
+				if (!_muxerStarted && SoftwareHevc.Available && !localPlayback && i == softAt &&
 					VideoUpscalePolicy.FitsSoftwareHevc(_w, _h, nominal))
 				{
 					ReleaseEncoder();
 					try
 					{
+						if (videoCodec == 0 && !preferSoftware && i < attempts.Count)
+							AppDebug.Log($"[编码预检] 优先使用完整时间轴 {_timebase.TimelineFps:0.###} fps 的软件编码，避免硬编降频丢帧");
 						StartSoftware(nominal, quality, rotationDegrees, audioSource, ct);
 						skipFirst = false;
 						break;
@@ -1020,6 +1056,13 @@ public static class MediaFrameIO
 					{
 						throw new InvalidOperationException("这台设备没有可用的视频编码器" + ((wantEnc != null) ? (" " + wantEnc) : ""));
 					}
+					if (wantEnc == null)
+					{
+						using var info = _encoder.CodecInfo;
+						using var caps = info?.GetCapabilitiesForType(mime);
+						if (!AllowsGeometry(caps?.VideoCapabilities, _w, _h))
+							throw new InvalidOperationException($"默认编码器不支持 {_w}×{_h}");
+					}
 					// The codec may require a lower nominal rate. Budget bits for every
 					// frame on the actual timeline and respect this encoder's own cap.
 					int bitrateFps = Math.Max(_fps, (int)Math.Round(_timebase.TimelineFps));
@@ -1040,17 +1083,23 @@ public static class MediaFrameIO
 					if (num2 != requestedBitrate)
 						AppDebug.Log($"[编码] 编码器码率范围调整 {requestedBitrate / 1e6:0.###} → {num2 / 1e6:0.###} Mbps");
 					ConfigureEncoder(wantEnc, mime, num2, requestedBitrate, bitrateMode, quality, gopSec, ct);
-					if (!_imageInput)
+					// Start clean after the test stream. Reopen the same encoder, not a
+					// second default selected by MIME. Never reuse its muxer or buffers.
+					string codecName = _encoder.Name;
+					int formatId = _colorFormat;
+					_restart = token =>
 					{
-						using var layout = _encoder.InputFormat;
-						// A padded buffer cannot be submitted as packed I420/NV12.
-						if (SafeTag(layout, "stride") > _w || SafeTag(layout, "slice-height") > _h)
-						{
-							_imageInput = true;
-							_semiPlanar = false;
-							AppDebug.LogD("[编码] 输入带行填充，按编码器提供的平面步幅写入");
-						}
-					}
+						ReleaseEncoder();
+						token.ThrowIfCancellationRequested();
+						_encoder = MediaCodec.CreateByCodecName(codecName)
+							?? throw new InvalidOperationException("无法重新打开编码器");
+						_colorFormat = formatId;
+						_imageInput = formatId == PlaneLayout.Flexible;
+						_semiPlanar = formatId == PlaneLayout.Nv12;
+						ConfigureEncoder(codecName, mime, num2, requestedBitrate, bitrateMode, quality, gopSec, token);
+						CheckInputLayout();
+					};
+					CheckInputLayout();
 					string text2 = "?";
 					try
 					{
@@ -1082,6 +1131,7 @@ public static class MediaFrameIO
 				catch (Exception ex)
 				{
 					ct.ThrowIfCancellationRequested();
+					if (ex is OutOfMemoryException or MemoryBudgetException) throw;
 					lastEncoderName = DescribeEncoderName(_encoder);
 					lastColorFormats = DescribeEncoderColorFormats(_encoder, mime);
 					lastFailure = $"{wantEnc ?? "默认编码器"} 创建/配置/启动失败({ex.GetType().Name}: {ex.Message.Split('\n')[0]})";
@@ -1090,16 +1140,27 @@ public static class MediaFrameIO
 					ReleaseEncoder();
 					continue;
 				}
-				// 首帧像素转换/打包属于源数据阶段:抛错直接传播,不能当编码器故障重试。
 				ct.ThrowIfCancellationRequested();
-				byte[] firstBytes = BuildFirstFrameBytes(firstDecoded, firstScaled, firstBitmap, firstPlanes);
-				ct.ThrowIfCancellationRequested();
+				bool buildingSource = false;
 				bool gotFormat = false;
 				double waited = 0.0;
 				string prepFailure = null;
 				Exception prepException = null;
 				try
 				{
+					bool packedNv12 = _semiPlanar;
+					// Use only private storage for the test card. Source pixels may
+					// be on loan from another pipeline stage or needed for a retry.
+					_encoderScratch ??= new byte[checked(_w * _h * 3 / 2)];
+					TestStream(_encoderScratch, ct);
+					_restart(ct);
+					if (packedNv12 != _semiPlanar)
+						throw new InvalidOperationException("编码器重启后输入布局改变");
+					// A source conversion error is not an encoder failure.
+					buildingSource = true;
+					byte[] firstBytes = BuildFirstFrameBytes(firstDecoded, firstScaled, firstBitmap, firstPlanes);
+					_firstReference = new FrameSignature(firstBytes, _w, _h, _semiPlanar);
+					buildingSource = false;
 					int num4;
 					long inputDeadline = Android.OS.SystemClock.UptimeMillis() + 2500;
 					do
@@ -1154,7 +1215,7 @@ public static class MediaFrameIO
 				{
 					throw;
 				}
-				catch (Exception ex3)
+				catch (Exception ex3) when (!buildingSource && ex3 is not (OutOfMemoryException or MemoryBudgetException))
 				{
 					ct.ThrowIfCancellationRequested();
 					prepFailure = $"{wantEnc ?? "默认编码器"} 首帧/等待格式失败({ex3.GetType().Name}: {ex3.Message.Split('\n')[0]})";
@@ -1174,6 +1235,7 @@ public static class MediaFrameIO
 				try
 				{
 					using MediaFormat outputFormat = _encoder.OutputFormat;
+					_codecHeaders = GetHeaders(outputFormat, mime);
 					StartMuxer(outputFormat, rotationDegrees, audioSource, ct);
 					AppDebug.Log($"[编码] 已启用 {VideoExportEncoding.MimeDisplayName(mime)} · {DescribeEncoderName(_encoder)}");
 					break;
@@ -1205,7 +1267,171 @@ public static class MediaFrameIO
 			if (skipFirst)
 			{
 				_timebase.NoteAlreadyQueuedFirst(0L);
+				_receipts.Queue(0);
 			}
+			else
+			{
+				_restart = null;
+			}
+		}
+
+		private void CheckInputLayout()
+		{
+			if (_imageInput) return;
+			using var layout = _encoder.InputFormat;
+			if (SafeTag(layout, "stride") <= _w && SafeTag(layout, "slice-height") <= _h) return;
+			_imageInput = true;
+			_semiPlanar = false;
+			AppDebug.LogD("[编码] 输入带行填充，按编码器提供的平面步幅写入");
+		}
+
+		private static byte[][]? GetHeaders(MediaFormat format, string mime)
+		{
+			// A replacement keyframe is safe only with identical parameter sets.
+			if (mime != VideoExportEncoding.Avc && mime != VideoExportEncoding.Hevc) return null;
+			try
+			{
+				var sets = new byte[mime == VideoExportEncoding.Avc ? 2 : 1][];
+				for (int i = 0; i < sets.Length; i++)
+				{
+					using var data = format.GetByteBuffer("csd-" + i);
+					using var copy = data?.Duplicate();
+					if (copy == null || copy.Remaining() is <= 0 or > 1048576) return null;
+					sets[i] = new byte[copy.Remaining()];
+					copy.Get(sets[i]);
+				}
+				return sets;
+			}
+			catch (Exception e) when (e is not OutOfMemoryException) { return null; }
+		}
+
+		// Drive both sides of MediaCodec. Only the recovery path may write a
+		// sample to the real track, and only after checking the restart headers.
+		private void TestStream(byte[] pixels, CancellationToken ct, long? repairPts = null)
+		{
+			// Repair encodes the retained real last frame directly into the
+			// current muxer and must never see a test card or a second muxer.
+			using var movie = repairPts.HasValue ? null : new ProbeMovie();
+			FrameSignature? pattern = null;
+			if (movie != null)
+			{
+				FrameSignature.FillProbe(pixels, _w, _h, _semiPlanar);
+				pattern = new FrameSignature(pixels, _w, _h, _semiPlanar);
+			}
+			long deadline = Android.OS.SystemClock.UptimeMillis() + 8000;
+			var receipts = new EncoderContinuity();
+			int sent = 0;
+			bool inputEnded = false, formatSeen = false;
+			while (true)
+			{
+				CodecDeadline.Check(ct, Android.OS.SystemClock.UptimeMillis(), deadline, "编码多帧预检");
+				int input = inputEnded ? -1 : _encoder.DequeueInputBuffer(5000L);
+				if (input >= 0)
+				{
+					long pts = EncoderContinuity.ProbePts(sent, _timebase.TimelineFps);
+					if (sent == EncoderContinuity.ProbeFrames)
+					{
+						_encoder.QueueInputBuffer(input, 0, 0, pts, MediaCodecBufferFlags.EndOfStream);
+						inputEnded = true;
+					}
+					else
+					{
+						QueuePixels(input, pixels, -1, pts);
+						receipts.Queue(pts);
+						sent++;
+					}
+				}
+				int index = _encoder.DequeueOutputBuffer(_bufferInfo, input < 0 ? 10000L : 0L);
+				if (index == (int)MediaCodecInfoState.OutputFormatChanged)
+				{
+					using var format = _encoder.OutputFormat;
+					if (repairPts.HasValue && !EncoderContinuity.Compatible(_codecHeaders,
+						GetHeaders(format, format.GetString("mime") ?? "")))
+						throw new InvalidOperationException("重试编码参数集有变化，无法安全恢复尾帧");
+					movie?.Start(format);
+					formatSeen = true;
+					continue;
+				}
+				if (index < 0) continue;
+				try
+				{
+					var flags = _bufferInfo.Flags;
+					if (_bufferInfo.Size > 0 && (flags & MediaCodecBufferFlags.CodecConfig) == 0)
+					{
+						if (!formatSeen) throw new InvalidOperationException("编码预检缺少输出格式");
+						if (repairPts.HasValue)
+						{
+							if (((int)flags & 1) == 0 || _bufferInfo.PresentationTimeUs != 0)
+								throw new InvalidOperationException("尾帧恢复缺少独立关键帧");
+							ct.ThrowIfCancellationRequested();
+							_bufferInfo.Set(_bufferInfo.Offset, _bufferInfo.Size, repairPts.Value, (MediaCodecBufferFlags)1);
+							WriteSample(index);
+							return;
+						}
+						movie!.Append(_encoder, index, _bufferInfo);
+						receipts.Receive(_bufferInfo.PresentationTimeUs);
+					}
+					if ((flags & MediaCodecBufferFlags.EndOfStream) == 0) continue;
+					if (repairPts.HasValue || !inputEnded || !receipts.Complete(EncoderContinuity.ProbeFrames))
+						throw new InvalidOperationException("编码多帧预检未完整返回所有时间戳");
+					AppDebug.LogD($"[编码预检] {sent} 帧与结束信号通过，时间轴 {_timebase.TimelineFps:0.###} fps");
+					break;
+				}
+				finally { _encoder.ReleaseOutputBuffer(index, false); }
+			}
+			movie!.Finish();
+			ReleaseEncoder();
+			CheckPictures(movie.Path, pattern!, probe: true, ct);
+		}
+
+		private void CheckPictures(string path, FrameSignature expected, bool probe, CancellationToken ct)
+		{
+			string stage = probe ? "编码试片" : "成片";
+			using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+			timeout.CancelAfter(TimeSpan.FromSeconds(5));
+			try
+			{
+				ct.ThrowIfCancellationRequested();
+				_encoderScratch ??= new byte[checked(_w * _h * 3 / 2)];
+				using var reader = FrameExtractor.OpenCheck(path, _timebase.TimelineFps, _encoderScratch);
+				// Read one frame at a time: both frames share the same scratch array.
+				int count = probe || _secondReference != null ? 2 : 1;
+				for (int n = 0; n < count; n++)
+				{
+					var frames = reader.NextBatch("", 1, null, 0, 0, timeout.Token);
+					if (frames.Count == 0) throw new IOException("解码器未返回画面");
+					var frame = frames[0];
+					using var bmp = frame.Bmp;
+					if (frame.Width != _w || frame.Height != _h || frame.Planes == null)
+						throw new InvalidDataException($"{stage}回读尺寸 {frame.Width}×{frame.Height} 与 {_w}×{_h} 不一致");
+					if (!probe && n == 1)
+					{
+						// Arbitrary source timestamps can be rounded by MP4. Never
+						// compare unrelated frames across a scene change.
+						if (Math.Abs(frame.PtsUs - _secondPts) > 1000)
+						{
+							AppDebug.LogD("[画面校验] 第二帧时间戳未对齐，跳过该帧像素对照");
+							break;
+						}
+						expected = _secondReference!;
+					}
+					var decoded = new FrameSignature(frame.Planes, _w, _h, false);
+					if (!expected.Matches(decoded, probe, out var detail))
+						throw new InvalidDataException($"{stage}回读画面严重失真（{detail}），请改用兼容尺寸或其他编码器");
+					AppDebug.LogD($"[画面校验] {stage}第 {n+1} 帧通过，{_w}×{_h}，{detail}");
+				}
+			}
+			catch (Exception ex) when (ex is not (InvalidDataException or OutOfMemoryException or MemoryBudgetException))
+			{
+				ct.ThrowIfCancellationRequested();
+				// Full-size exports may deliberately exceed this device's decoder.
+				// A missing decoder is not evidence of corrupted pixels.
+				string reason = timeout.IsCancellationRequested ? "回读超时" : ex.Message.Split('\n')[0];
+				if (_requirePlayback)
+					throw new InvalidOperationException($"{stage}无法通过本机播放校验（{reason}）", ex);
+				AppDebug.Log($"⚠ [画面校验] 本机无法核验{stage} {_w}×{_h}（{reason}），保留原尺寸，建议使用支持该规格的播放器");
+			}
+			ct.ThrowIfCancellationRequested();
 		}
 
 		private void ConfigureEncoder(string? name, string mime, int bitrate, int requestedBitrate,
@@ -1311,6 +1537,7 @@ public static class MediaFrameIO
 			MemoryGuard.Require(VideoUpscalePolicy.HevcReserve((long)_w * _h), "HEVC 软件编码");
 			_colorFormat = PlaneLayout.I420;
 			_imageInput = _semiPlanar = false;
+			_firstReference = _secondReference = null;
 			AppDebug.Log($"[编码回退] 内置 H.265 软件编码，保留 {_w}×{_h} 与目标时间轴，按导出质量使用 QP {VideoExportQuality.SoftwareQp(quality)}，忽略手动码率和模式，关键帧间隔固定 2 秒");
 			if (_mat.Standard == 6)
 				AppDebug.Log("⚠ 内置 HEVC 仅支持 601/709 码流标记，保留 BT.2020 像素与容器标记，部分播放器可能偏色");
@@ -1442,24 +1669,29 @@ public static class MediaFrameIO
 			}
 		}
 
-		private List<(string? Encoder, int ColorFormat, bool Software, int Rate, string Mime)> BuildEncodeAttempts(int videoCodec)
+		private List<(string? Encoder, int ColorFormat, bool Software, int Rate, string Mime, bool Risky)> BuildEncodeAttempts(int videoCodec)
 		{
-			var attempts = new List<(string? Encoder, int ColorFormat, bool Software, int Rate, string Mime)>();
+			var attempts = new List<(string? Encoder, int ColorFormat, bool Software, int Rate, string Mime, bool Risky)>();
+			int nominal = Math.Max(1, (int)Math.Round(_timebase.TimelineFps));
 			// Hardware first. Some codecs under-report throughput or reject a supported
 			// rate at Configure. Retry nominal rates without changing frame count or PTS.
-			foreach (var cap in GetVideoEncoderCapabilities(videoCodec == 3))
+			var encoders = GetVideoEncoderCapabilities(videoCodec == 3);
+			foreach (var cap in encoders)
 			{
-				if (cap.Video != null)
+				if (!AllowsGeometry(cap.Video, _w, _h))
 				{
-					try { if (!cap.Video.IsSizeSupported(_w, _h) && !WasProbed(cap, _w, _h)) continue; }
-					catch { /* Unknown capability: try Configure. */ }
+					AppDebug.LogD($"[编码预检] 跳过不支持 {_w}×{_h} 的 {cap.Name}");
+					continue;
 				}
+				bool unsupported = false;
+				try { unsupported = cap.Video?.AreSizeAndRateSupported(_w, _h, nominal) == false; }
+				catch { /* The actual frame test decides when capability reports are unavailable. */ }
 				var rates = new[] { _fps, 120, 60, 30, 24, 15 }.Where(f => f <= _fps).Distinct();
 				int fallback = rates.FirstOrDefault(f => f < _fps && SupportsVideoSize(cap, _w, _h, f));
 				if (fallback == 0 && _fps > 30) fallback = 30;
 				foreach (int rate in new[] { _fps, fallback }.Where(f => f > 0).Distinct())
 					foreach (int format in cap.Formats)
-						attempts.Add((cap.Name, format, cap.Software, rate, cap.Mime));
+						attempts.Add((cap.Name, format, cap.Software, rate, cap.Mime, unsupported || rate != nominal));
 			}
 			if (videoCodec == 3 && !attempts.Any(a => a.Mime == VideoExportEncoding.Av1))
 				AppDebug.Log("[编码回退] AV1 需要 Android 14 及以上且设备支持当前尺寸的 AV1 编码，改试 H.265 / H.264");
@@ -1467,14 +1699,16 @@ public static class MediaFrameIO
 			// AV1 requires an enumerated encoder and Android 14 MP4 support.
 			void AddDefault(string mime)
 			{
-				if (attempts.Any(a => a.Mime == mime)) return;
+				// A MIME lookup must never reopen a codec excluded for its dimensions.
+				if (encoders.Any(c => c.Mime == mime)) return;
 				foreach (int rate in new[] { _fps, Math.Min(30, _fps) }.Distinct())
 					foreach (int format in new[] { PlaneLayout.Nv12, PlaneLayout.I420, PlaneLayout.Flexible })
-						attempts.Add((null, format, false, rate, mime));
+						attempts.Add((null, format, false, rate, mime, rate != nominal));
 			}
 			if (attempts.Count == 0 || videoCodec != 0) AddDefault(VideoExportEncoding.Avc);
 			if (videoCodec != 0) AddDefault(VideoExportEncoding.Hevc);
-			return attempts.OrderBy(a => VideoExportEncoding.CodecRank(videoCodec, a.Mime)).ToList();
+			return attempts.OrderBy(a => VideoExportEncoding.CodecRank(videoCodec, a.Mime))
+				.ThenBy(a => a.Risky).ToList();
 		}
 
 		private byte[] BuildFirstFrameBytes(Bitmap? firstDecoded, SKBitmap? firstScaled, SKBitmap? firstBitmap, byte[]? firstPlanes)
@@ -1680,6 +1914,8 @@ public static class MediaFrameIO
 		{
 			ct.ThrowIfCancellationRequested();
 			_duration[0] = duration;
+			// Every last-frame path below saves the exact packed YUV in _encoderScratch.
+			_hasFinalPixels = last;
 			if (planes != null && !_reportedPlanar)
 			{
 				_reportedPlanar = true;
@@ -1721,7 +1957,13 @@ public static class MediaFrameIO
 			FeedFrame(() => _encoderScratch = SkiaToYuv420(frame, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
 		}
 
-		private bool TryQueueDirect(int index, SKBitmap frame, long pts)
+		private void RememberSecond(ReadOnlySpan<byte> pixels, bool nv12, long pts)
+		{
+			_secondReference = new FrameSignature(pixels, _w, _h, nv12);
+			_secondPts = pts;
+		}
+
+		private unsafe bool TryQueueDirect(int index, SKBitmap frame, long pts)
 		{
 			int size = checked(_w * _h * 3 / 2);
 			using var input = _encoder.GetInputBuffer(index);
@@ -1732,6 +1974,8 @@ public static class MediaFrameIO
 			if (target == 0 || pixels == 0) return false;
 			// Synchronous row workers all finish before ownership returns to MediaCodec.
 			NativePackedYuv(pixels, target, _w, _h, _semiPlanar, _mat, frame.ColorType == SKColorType.Rgba8888);
+			if (_timebase.QueuedFrames == 1)
+				RememberSecond(new ReadOnlySpan<byte>((void*)target, size), _semiPlanar, pts);
 			GC.KeepAlive(frame);
 			GC.KeepAlive(input);
 			_encoder.QueueInputBuffer(index, 0, size, pts, MediaCodecBufferFlags.None);
@@ -1748,6 +1992,8 @@ public static class MediaFrameIO
 			int offset = Math.Max(0, planarOffset);
 			if (source.Length - offset < size) throw new InvalidOperationException("编码源画面长度不足");
 			var pixels = source.AsSpan(offset, size);
+			if (_muxerStarted && _timebase.QueuedFrames == 1 && ptsUs > 0 && _secondReference == null)
+				RememberSecond(pixels, planarOffset < 0 && _semiPlanar, ptsUs);
 			if (_imageInput)
 			{
 				using var image = _encoder.GetInputImage(index)
@@ -1803,7 +2049,10 @@ public static class MediaFrameIO
 			if (_software != null)
 			{
 				if (planarOffset > 0) throw new InvalidOperationException("HEVC 需要单帧 I420 输入");
-				_software.Write(toYuv(), _timebase.PeekNextPtsUs(), _muxer, _trackIndex, _bufferInfo, ct);
+				var pixels = toYuv();
+				_firstReference ??= new FrameSignature(pixels, _w, _h, false);
+				if (_timebase.QueuedFrames == 1) RememberSecond(pixels, false, _timebase.PeekNextPtsUs());
+				_software.Write(pixels, _timebase.PeekNextPtsUs(), _muxer, _trackIndex, _bufferInfo, ct);
 				_timebase.Commit(durations, i);
 				FedFrames++;
 				return;
@@ -1816,8 +2065,21 @@ public static class MediaFrameIO
 		private void CommitHardwareFrame(IReadOnlyList<double>? durations, int i, CancellationToken ct)
 		{
 			_timebase.Commit(durations, i);
+			_receipts.Queue(_timebase.LastQueuedPtsUs);
 			DrainEncoderOutputsNonBlocking(ct, Android.OS.SystemClock.UptimeMillis() + 5000);
 			FedFrames++;
+		}
+
+		private void WriteSample(int index)
+		{
+			using var output = _encoder.GetOutputBuffer(index)
+				?? throw new InvalidOperationException("缺少视频编码输出");
+			if (_bufferInfo.Offset < 0 || (long)_bufferInfo.Offset + _bufferInfo.Size > output.Capacity())
+				throw new InvalidOperationException("视频编码输出长度无效");
+			_muxer.WriteSampleData(_trackIndex, output, _bufferInfo);
+			_writtenVideoSamples++;
+			JobMetrics.Encoded();
+			_receipts.Receive(_bufferInfo.PresentationTimeUs);
 		}
 
 		private bool WriteOutput(int index)
@@ -1826,13 +2088,7 @@ public static class MediaFrameIO
 			{
 				if (_bufferInfo.Size > 0 && (_bufferInfo.Flags & MediaCodecBufferFlags.CodecConfig) == 0)
 				{
-					using var output = _encoder.GetOutputBuffer(index)
-						?? throw new InvalidOperationException("缺少视频编码输出");
-					if (_bufferInfo.Offset < 0 || (long)_bufferInfo.Offset + _bufferInfo.Size > output.Capacity())
-						throw new InvalidOperationException("视频编码输出长度无效");
-					_muxer.WriteSampleData(_trackIndex, output, _bufferInfo);
-					_writtenVideoSamples++;
-					JobMetrics.Encoded();
+					WriteSample(index);
 				}
 				return (_bufferInfo.Flags & MediaCodecBufferFlags.EndOfStream) != 0;
 			}
@@ -1950,6 +2206,19 @@ public static class MediaFrameIO
 				}
 				ct.ThrowIfCancellationRequested();
 				CodecDeadline.RequireComplete(eosIndex >= 0, received, _muxerStarted);
+				if (PreserveFrameCount && _hasFinalPixels && _encoderScratch != null &&
+					_restart != null && _codecHeaders != null &&
+					_receipts.MissingOnlyFinal(OutputFrames, _writtenVideoSamples, _timebase.LastQueuedPtsUs))
+				{
+					// No other output has to be decoded, recomputed or re-encoded.
+					AppDebug.Log("[编码恢复] 已确认仅末帧缺失，用保留的末帧原始像素重新编码");
+					bool packedNv12 = _semiPlanar;
+					_restart(ct);
+					if (_semiPlanar != packedNv12) throw new InvalidOperationException("无法恢复原尾帧像素布局");
+					TestStream(_encoderScratch, ct, _timebase.LastQueuedPtsUs);
+					if (!_receipts.Complete(OutputFrames)) throw new InvalidOperationException("尾帧恢复校验失败");
+					AppDebug.LogD($"[编码恢复] 已核对全部 {OutputFrames} 个时间戳");
+				}
 				if (_writtenVideoSamples != OutputFrames)
 					throw new InvalidOperationException($"编码器输出 {_writtenVideoSamples}/{OutputFrames} 帧，已拒绝发布残片");
 				ReleaseEncoder();
@@ -1993,6 +2262,15 @@ public static class MediaFrameIO
 				_muxerStarted = false;
 			}
 			ct.ThrowIfCancellationRequested();
+			// Drop the full native encoder workspace before requesting decoder
+			// surfaces for large HEVC exports. The muxer has already stopped.
+			_software?.Dispose();
+			_software = null;
+			_scaleScratch?.Dispose();
+			_scaleScratch = null;
+			JobMetrics.Stage("校验成片画面");
+			if (_firstReference == null) throw new InvalidOperationException("缺少视频首帧校验数据");
+			CheckPictures(_output, _firstReference, probe: false, ct);
 			_ok = true;
 			try
 			{
@@ -2962,6 +3240,7 @@ public static class MediaFrameIO
 	private static List<VideoEncoderCapability>? _videoCaps;
 
 	private static List<VideoEncoderCapability>? _av1Caps;
+	private static List<VideoEncoderCapability>? _playbackCaps;
 
 	private static List<VideoEncoderCapability> GetVideoEncoderCapabilities(bool includeAv1 = false)
 	{
@@ -2978,7 +3257,7 @@ public static class MediaFrameIO
 		}
 	}
 
-	private static List<VideoEncoderCapability> QueryVideoEncoderCapabilities(string mime)
+	private static List<VideoEncoderCapability> QueryVideoEncoderCapabilities(string mime, bool decoder = false)
 	{
 		List<VideoEncoderCapability> list = new List<VideoEncoderCapability>();
 		try
@@ -2989,7 +3268,7 @@ public static class MediaFrameIO
 				string name;
 				try
 				{
-					if (info == null || !info.IsEncoder) continue;
+					if (info == null || info.IsEncoder == decoder) continue;
 					name = info.Name ?? "";
 				}
 				catch
@@ -3040,7 +3319,7 @@ public static class MediaFrameIO
 				catch
 				{
 				}
-				if (formatsKnown && formats.Length == 0)
+				if (!decoder && formatsKnown && formats.Length == 0)
 				{
 					continue;
 				}
@@ -3115,7 +3394,7 @@ public static class MediaFrameIO
 		}
 		try
 		{
-			return video.AreSizeAndRateSupported(w, h, fps);
+			return video.IsSizeSupported(w, h) && video.AreSizeAndRateSupported(w, h, fps);
 		}
 		catch
 		{
@@ -3146,7 +3425,7 @@ public static class MediaFrameIO
 		}
 		if (!anyVideo)
 		{
-			return null;
+			return (w,h) => EncoderContinuity.AllowGeometry(w, h, null);
 		}
 		return (int w, int h) =>
 		{
@@ -3162,44 +3441,33 @@ public static class MediaFrameIO
 		};
 	}
 
-	// A negative capabilities table need not mean a real Configure will fail.
-	// Probe only the requested geometry, never every step in the size search.
-	private static readonly object ProbeGate = new();
-	private static (string Name, string Mime, int W, int H) _probed;
-	private static bool WasProbed(VideoEncoderCapability cap, int w, int h)
+	// A device that can encode a large MP4 may be unable to play it. Match
+	// hardware encoders and decoders of the SAME MIME at the actual frame rate.
+	internal static Func<int,int,string?,bool> PlaybackCodecCheck(int fps)
 	{
-		lock (ProbeGate) return _probed == (cap.Name, cap.Mime, w, h);
+		var encoders = GetVideoEncoderCapabilities().Where(c => !c.Software && c.Video != null).ToArray();
+		List<VideoEncoderCapability> decoders;
+		lock (_videoCapsLock)
+		{
+			decoders = _playbackCaps ??= QueryVideoEncoderCapabilities("video/avc", decoder: true)
+				.Concat(QueryVideoEncoderCapabilities("video/hevc", decoder: true))
+				.Where(c => !c.Software && c.Video != null).ToList();
+		}
+		bool Fits(VideoEncoderCapability cap, int w, int h)
+		{
+			try { return cap.Video!.IsSizeSupported(w,h) && cap.Video.AreSizeAndRateSupported(w,h,fps); }
+			catch (Exception ex) when (ex is not OutOfMemoryException) { return false; }
+		}
+		return (w,h,name) => encoders.Any(enc => (name == null || enc.Name == name) && Fits(enc,w,h) &&
+			decoders.Any(dec => dec.Mime == enc.Mime && Fits(dec,w,h)));
 	}
 
-	internal static bool TryRequestedSize(int w, int h)
+	private static bool AllowsGeometry(MediaCodecInfo.VideoCapabilities? video, int w, int h)
 	{
-		foreach (var cap in GetVideoEncoderCapabilities())
-		{
-			if (WasProbed(cap, w, h)) return true;
-			if (cap.Software || cap.Formats.Length == 0) continue;
-			MediaCodec? codec = null;
-			try
-			{
-				using var format = MediaFormat.CreateVideoFormat(cap.Mime, w, h);
-				format.SetInteger("color-format", cap.Formats[0]);
-				format.SetInteger("frame-rate", 24);
-				format.SetInteger("bitrate", 8000000);
-				format.SetInteger("i-frame-interval", 1);
-				codec = MediaCodec.CreateByCodecName(cap.Name);
-				codec.Configure(format, null, null, MediaCodecConfigFlags.Encode);
-				codec.Start();
-				lock (ProbeGate) _probed = (cap.Name, cap.Mime, w, h);
-				return true;
-			}
-			catch (Exception ex) { AppDebug.LogD($"尺寸实测 {cap.Name} {w}×{h}: {ex.Message}"); }
-			finally
-			{
-				try { codec?.Stop(); } catch { }
-				try { codec?.Release(); } catch { }
-				codec?.Dispose();
-			}
-		}
-		return false;
+		bool? supported = null;
+		try { supported = video?.IsSizeSupported(w, h); }
+		catch (Exception ex) when (ex is not OutOfMemoryException) { }
+		return EncoderContinuity.AllowGeometry(w, h, supported);
 	}
 
 	private static string DescribeEncoderName(MediaCodec? encoder)
@@ -3321,9 +3589,9 @@ public static class MediaFrameIO
 		return SkiaToYuv420(bmp, semiPlanar: false, ColorMat.Default);
 	}
 
-	internal static byte[] SkiaToPlanar420(SKBitmap bmp, byte[]? reuse)
+	internal static byte[] SkiaToPlanar420(SKBitmap bmp, byte[]? reuse, ColorMat? matrix = null)
 	{
-		return SkiaToYuv420(bmp, semiPlanar: false, ColorMat.Default, reuse);
+		return SkiaToYuv420(bmp, semiPlanar: false, matrix ?? ColorMat.Default, reuse);
 	}
 
 	/// <summary>颜色往返自检:已知色 → YUV420 → 回到 BGRA,验证两条转换口径是否一致。

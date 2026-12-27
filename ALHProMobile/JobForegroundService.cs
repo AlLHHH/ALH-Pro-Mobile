@@ -393,7 +393,7 @@ public class JobForegroundService : Service
 		}
 	}
 
-	private void AcquireWakeLock()
+	private void AcquireWakeLock(long owner = 0, bool renew = false)
 	{
 		try
 		{
@@ -403,9 +403,9 @@ public class JobForegroundService : Service
 				{
 					return;
 				}
-				if (JobPause.Paused) return;
+				if (JobPause.Paused || JobHost.Stopping || (owner != 0 && owner != _desiredSession)) return;
 				PowerManager.WakeLock? existing = _wl;
-				if (existing != null && existing.IsHeld)
+				if (!renew && existing != null && existing.IsHeld)
 				{
 					return;
 				}
@@ -421,10 +421,22 @@ public class JobForegroundService : Service
 					AppDebug.Log("⚠ WakeLock 建不起来,灭屏后处理会被挂起");
 					return;
 				}
-				wakeLock.SetReferenceCounted(false);
+				// Keep the previous lock alive if Android refuses the replacement.
+				try
+				{
+					wakeLock.SetReferenceCounted(false);
+					wakeLock.Acquire();
+					if (!wakeLock.IsHeld) throw new InvalidOperationException("系统未授予唤醒锁");
+				}
+				catch
+				{
+					ReleaseLock(wakeLock);
+					throw;
+				}
 				_wl = wakeLock;
-				wakeLock.Acquire();
-				AppDebug.LogD("[保活] 已持 Partial WakeLock(降低熄屏挂起风险)");
+				ReleaseLock(existing);
+				AppDebug.LogD(renew ? "[保活] 检测到设备休眠，已重新申请 Partial WakeLock" :
+					"[保活] 已持 Partial WakeLock(降低熄屏挂起风险)");
 			}
 		}
 		catch (Exception ex)
@@ -441,10 +453,17 @@ public class JobForegroundService : Service
 
 	private static void ReleaseWakeLockLocked()
 	{
+		var previous = _wl;
+		_wl = null;
+		ReleaseLock(previous);
+	}
+
+	private static void ReleaseLock(PowerManager.WakeLock? wl)
+	{
+		if (wl == null) return;
 		try
 		{
-			PowerManager.WakeLock? wl = _wl;
-			if (wl != null && wl.IsHeld)
+			if (wl.IsHeld)
 			{
 				wl.Release();
 				AppDebug.LogD("[保活] 已释放 WakeLock");
@@ -460,7 +479,10 @@ public class JobForegroundService : Service
 			{
 			}
 		}
-		_wl = null;
+		finally
+		{
+			try { wl.Dispose(); } catch (Exception) { }
+		}
 	}
 
 	public static void PauseWakeLock()
@@ -471,7 +493,7 @@ public class JobForegroundService : Service
 		}
 	}
 
-	public static void ResumeWakeLock()
+	public static void ResumeWakeLock(long owner = 0, bool renew = false)
 	{
 		JobForegroundService? self;
 		lock (Gate)
@@ -486,7 +508,7 @@ public class JobForegroundService : Service
 				return;
 			}
 		}
-		self.AcquireWakeLock();
+		self.AcquireWakeLock(owner, renew);
 	}
 
 	internal static long NextSessionId()

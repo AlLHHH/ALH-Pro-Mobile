@@ -438,7 +438,8 @@ internal static class Program
         string mf = Src("ALHProMobile", "Services", "MediaFrameIO.cs");
         string f = Flat(mf);
         Assert(f.Contains("newFrameTimebaseState(fpsTimeline,_fps)"), "FrameEncodeSession must use FrameTimebaseState");
-        Assert(f.Contains("_software.Write(toYuv(),_timebase.PeekNextPtsUs(),_muxer,_trackIndex,_bufferInfo,ct);_timebase.Commit(durations,i);"), "Software encoding must write the planned PTS before committing");
+        Assert(f.Contains("varpixels=toYuv();") &&
+               f.Contains("_software.Write(pixels,_timebase.PeekNextPtsUs(),_muxer,_trackIndex,_bufferInfo,ct);_timebase.Commit(durations,i);"), "Software encoding must write the planned PTS before committing");
         Assert(f.Contains("QueuePixels(num,toYuv(),planarOffset,_timebase.PeekNextPtsUs());CommitHardwareFrame(durations,i,ct);") &&
                f.Contains("_encoder.QueueInputBuffer(index,0,size,ptsUs,MediaCodecBufferFlags.None);") &&
                f.Contains("CommitHardwareFrame(IReadOnlyList<double>?durations,inti,CancellationTokenct){_timebase.Commit(durations,i);"), "Hardware encoding must queue the planned PTS before committing");

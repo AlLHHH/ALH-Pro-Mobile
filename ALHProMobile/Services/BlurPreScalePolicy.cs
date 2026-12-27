@@ -42,7 +42,7 @@ public enum BlurModelKind
 /// 模糊先缩后放决策结果（含单步/两步法规划）。
 /// 尺寸约定：PreScale/PreScaleInput* 为 Step1 预缩与模型输入尺寸；Step1Model* 为模型 4× 原始输出尺寸；
 /// Step1Output* 为修清后的中间图尺寸（原尺寸或 2× 单步目标）；Step2Enabled 时再二次超分到 OutputWidth/Height。
-/// OutputWidth/Height 为受 App 4096 长边与 160MiB/4 像素预算保护后的最终输出尺寸；DesiredOutput* 为未封顶请求尺寸。
+/// OutputWidth/Height 为受 设备画布与内存预算保护后的最终输出尺寸；DesiredOutput* 为未封顶请求尺寸。
 /// </summary>
 public sealed class BlurPreScalePlan
 {
@@ -114,9 +114,9 @@ public static class BlurPreScalePolicy
     public const int MinOriginalShortSideForAuto = 128;
     public const int MinPostPreScaleShortSideForAuto = 96;
 
-    /// <summary>与 App UpscaleService.MaxOutputSide 对齐的输出长边安全上限</summary>
+    /// <summary>未提供设备画布时的保守长边上限</summary>
     public const int MaxOutputSide = 4096;
-    /// <summary>与 App ComposeBudgetBytes=160MiB 对齐的 BGRA 画布像素上限（160MiB / 4）</summary>
+    /// <summary>未提供设备画布时的保守像素上限</summary>
     public const long MaxOutputPixels = 41_943_040L;
 
     private const int PreviewRadius = 3;
@@ -387,14 +387,16 @@ public static class BlurPreScalePolicy
     }
 
     /// <summary>
-    /// 输出安全保护：先按 4096 长边等比封顶，再按 160MiB/4 的像素预算封顶（与 App EffectiveScale/ComposeBudget 对齐）。
+    /// 处理使用已批准的画布，旧调用方未提供时沿用保守上限。
     /// 返回最终尺寸、未封顶请求尺寸与是否发生封顶。
     /// </summary>
-    private static (int w, int h, int desiredW, int desiredH, bool capped) FitOutputSize(int srcW, int srcH, double scale, bool direct = false)
+    private static (int w, int h, int desiredW, int desiredH, bool capped) FitOutputSize(int srcW, int srcH, double scale, bool direct, (int w, int h)? canvas)
     {
         var rounding = direct ? MidpointRounding.ToEven : MidpointRounding.AwayFromZero;
         int dw = Math.Max(1, (int)Math.Round(srcW * scale, rounding));
         int dh = Math.Max(1, (int)Math.Round(srcH * scale, rounding));
+        if (canvas is { } target && target.w > 0 && target.h > 0)
+            return (target.w, target.h, dw, dh, target.w != dw || target.h != dh);
         int ow = dw;
         int oh = dh;
         if (direct)
@@ -468,7 +470,7 @@ public static class BlurPreScalePolicy
         => Math.Max(1, (int)Math.Floor(value * scale + 1e-9));
 
     /// <summary>Pre-scale affects the input to the model only. Always size the final canvas from the source.</summary>
-    public static BlurPreScalePlan Plan(int srcW, int srcH, double requestedScale, BlurRepairMode mode, double edgeWidth)
+    public static BlurPreScalePlan Plan(int srcW, int srcH, double requestedScale, BlurRepairMode mode, double edgeWidth, (int w, int h)? canvas = null)
     {
         mode = FromPreference((int)mode);
         double e = (double.IsNaN(edgeWidth) || double.IsInfinity(edgeWidth) || edgeWidth < 0.0) ? 0.0 : edgeWidth;
@@ -505,10 +507,10 @@ public static class BlurPreScalePolicy
             ? ""
             : "检测到画面糊/过采样：建议使用「通用 general-x4v3」或「降噪修复 (Real-CUGAN up4x-denoise3x)」；如当前为「细节 LSDIR CompactR3」请切换，避免过锐锯齿。";
 
-        // 无先缩的通用输出（仍遵守 App 4096/内存安全上限）
+        // 无先缩的通用输出
         BlurPreScalePlan BuildDirect(string message, bool suggestPreScale = false, double suggestedPre = 1.0, BlurRepairMode suggestedMode = BlurRepairMode.Auto)
         {
-            var fit = FitOutputSize(srcW, srcH, req, direct: true);
+            var fit = FitOutputSize(srcW, srcH, req, true, canvas);
             return new BlurPreScalePlan
             {
                 ApplyPreScale = false,
@@ -531,7 +533,7 @@ public static class BlurPreScalePolicy
                 SuggestedPreScale = suggestedPre,
                 SuggestedMode = suggestedMode,
                 Message = message + (fit.capped
-                    ? $"（请求 {fit.desiredW}×{fit.desiredH}，受 App 4096 长边/内存预算保护，实际按 {fit.w}×{fit.h} 输出）"
+                    ? $"（请求 {fit.desiredW}×{fit.desiredH}，受画布或可用内存限制，实际按 {fit.w}×{fit.h} 输出）"
                     : ""),
                 ModelAdvice = modelAdvice,
             };
@@ -563,7 +565,7 @@ public static class BlurPreScalePolicy
         };
         int w = PreScaleDimension(srcW, pre);
         int h = PreScaleDimension(srcH, pre);
-        var target = FitOutputSize(srcW, srcH, req);
+        var target = FitOutputSize(srcW, srcH, req, false, canvas);
         // Directly render to the final size when a single 4× pass covers it.
         // A second AI pass is only needed when the requested size exceeds that coverage.
         bool twice = Math.Max(target.w / (double)srcW, target.h / (double)srcH) > pre * ModelNativeScale + 0.002;

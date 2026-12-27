@@ -225,6 +225,23 @@ void main() {
       expect(stable('v1.1.0').newerThan('1.1.0'), isFalse);
     },
   );
+  testWidgets('1.2.0 shows local motion blur notes while GitHub reports 1.1.4', (
+    t,
+  ) async {
+    expect(stable('v1.2.0').newerThan('1.1.4'), isTrue);
+    expect(stable('v1.2.0').newerThan('1.2.0'), isFalse);
+    final d = UpdateDevice()
+      ..version = '1.2.0'
+      ..showChanges = true
+      ..release = stable('v1.1.4');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.0'), findsOneWidget);
+    expect(find.textContaining('新增运动模糊', findRichText: true), findsWidgets);
+    expect(installedNotes('1.2.0'), contains('所有功能继续免费'));
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+    expect(find.byType(UpdateDialog), findsNothing);
+  });
   testWidgets('1.1.4 shows its own local notes before GitHub catches up', (
     t,
   ) async {
@@ -392,7 +409,7 @@ void main() {
     await launch(t, d);
     await tap(t, '设置');
     await t.drag(
-      find.byKey(const PageStorageKey('page-3')),
+      find.byKey(PageStorageKey('page-$settingsPage')),
       const Offset(0, -880),
     );
     await t.pumpAndSettle();
@@ -420,7 +437,7 @@ void main() {
       await launch(t, d);
       await tap(t, '设置');
       await t.drag(
-        find.byKey(const PageStorageKey('page-3')),
+        find.byKey(PageStorageKey('page-$settingsPage')),
         const Offset(0, -1800),
       );
       await t.pumpAndSettle();
@@ -665,7 +682,7 @@ void main() {
       expect(d.muted, isTrue);
       expect(d.requests, 0);
       await tap(t, '设置');
-      final area = find.byKey(const PageStorageKey('page-3'));
+      final area = find.byKey(PageStorageKey('page-$settingsPage'));
       await t.drag(area, const Offset(0, -1850));
       await t.pumpAndSettle();
       await tap(t, '恢复默认设置');
