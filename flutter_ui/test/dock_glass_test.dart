@@ -9,6 +9,81 @@ import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('静止高光克制，按压不泛白，回落末段亮度连续', (t) async {
+    await t.runAsync(() async {
+      final program = await ui.FragmentProgram.fromAsset(
+        'shaders/dock_surface.frag',
+      );
+      final material = program.fragmentShader();
+      const size = Size(120, 56);
+      const w = 360, h = 168;
+      try {
+        for (final surface in [null, material]) {
+          for (final dark in [false, true]) {
+            for (final tray in [true, false]) {
+              int? resting;
+              for (final depth in [0.0, .02, .5, 1.0]) {
+                final recorder = ui.PictureRecorder();
+                final canvas = Canvas(recorder)..scale(3);
+                DockReflection(
+                  dark,
+                  depth,
+                  tray ? 0 : depth,
+                  surface,
+                  tray: tray,
+                ).paint(canvas, size);
+                final picture = recorder.endRecording();
+                final frame = await picture.toImage(w, h);
+                picture.dispose();
+                try {
+                  final data = (await frame.toByteData())!;
+                  int alpha(int x, int y) => data.getUint8((y * w + x) * 4 + 3);
+                  int peak = 0;
+                  for (int y = 0; y < 9; y++) {
+                    for (int x = 0; x < w; x++) {
+                      if (alpha(x, y) > peak) peak = alpha(x, y);
+                    }
+                  }
+                  final detail =
+                      'tray=$tray dark=$dark shader=${surface != null} depth=$depth';
+                  expect(
+                    peak,
+                    inInclusiveRange(5, dark ? 90 : 185),
+                    reason: detail,
+                  );
+                  if (depth == 0) resting = peak;
+                  if (depth == .02) {
+                    expect(
+                      (peak - resting!).abs(),
+                      lessThanOrEqualTo(2),
+                      reason: detail,
+                    );
+                  }
+                  if (depth == 0 && tray) {
+                    expect(
+                      peak,
+                      lessThanOrEqualTo(dark ? 66 : 140),
+                      reason: detail,
+                    );
+                  }
+                  for (int y = 30; y < h - 30; y += 9) {
+                    for (int x = 84; x < w - 84; x += 12) {
+                      expect(alpha(x, y), lessThanOrEqualTo(9), reason: detail);
+                    }
+                  }
+                } finally {
+                  frame.dispose();
+                }
+              }
+            }
+          }
+        }
+      } finally {
+        material.dispose();
+      }
+    });
+  });
+
   testWidgets('背景经过静息与拖动透镜时，整行文字区域保持对比度', (t) async {
     await t.runAsync(() async {
       const size = Size(162, 56);

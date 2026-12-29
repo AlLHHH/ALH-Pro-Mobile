@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cstddef>
 
-#define ALH_TIER_TABLE_VERSION 21
+#define ALH_TIER_TABLE_VERSION 22
 
 struct AlhTierCfg {
     int tier;              // 0=Lite, 1=Standard, 2=Pro
@@ -37,9 +37,9 @@ struct AlhTierCfg {
 // ---------------- v5.1 三档真光流严格超集预设 ----------------
 inline const AlhTierCfg ALH_TIERS[3] = {
     // tier, levels, finest, patch, stride, crad, jb_up, lk, s_out, s_in, occ, fr_ref, grad, census, synth, cut, dedup, staticg, det, res
-    { 0, 6, 2, 8, 4, 4, 0,  2, 1, 2, 0, 0, 0, 0, 0, 1, 1, 1,  0, 0 }, // Lite:     1/4 极速双向 DIS + 1/4 中点流零 Scatter Gather（1080p <55ms, ~21MB）
-    { 1, 6, 1, 8, 3, 5, 1,  6, 2, 3, 0, 0, 1, 0, 1, 1, 1, 1,  0, 0 }, // Standard: 1/2 双向 DIS + 双外层梯度 SOR + 1/2 无噪 Z-Splat 中点流 + 自适应保锐 Gather（1080p ~155ms, ~51MB）
-    { 2, 6, 1, 8, 2, 5, 1, 10, 2, 5, 0, 0, 1, 1, 2, 1, 1, 1,  6, 0 }  // Pro:      1/2 高密度(stride=2)深度 DIS + 双外层梯度/Census SOR + 全分辨率边缘贴合中点流 + 90% 自适应保锐 Catmull-Rom + 温和无光晕高频补偿
+    { 0, 6, 2, 8, 4, 4, 0,  2, 1, 2, 0, 0, 0, 0, 0, 1, 1, 1,  0, 0 }, // Lite:     1/4 极速双向 DIS + 跨帧先验 + 源流一致防鬼影 Gather
+    { 1, 6, 1, 8, 3, 5, 1,  6, 2, 3, 0, 0, 1, 0, 1, 1, 1, 1, 14, 0 }, // Standard: 1/2 双向 DIS + 跨帧先验 + 1步对称亚像素微对齐 + 源流一致 + 相位自适应 MTF 保锐
+    { 2, 6, 1, 8, 2, 5, 1, 10, 2, 5, 0, 0, 1, 0, 2, 1, 1, 1, 20, 0 }  // Pro:      1/2 高密(stride=2)深度 DIS + 跨帧先验 + 边缘贴合上采样 + 2步精细对称微对齐 + 源流一致 + 满载 MTF 保锐
 };
 
 inline uint32_t alh_fnva(uint32_t h, const void* p, size_t n) {

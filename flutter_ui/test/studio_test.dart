@@ -457,7 +457,7 @@ void main() {
       expect(p['spec'].containsKey('Dedup'), i == 1);
       expect(p['spec'].containsKey('UpscaleModel'), i == 2);
       expect(p['spec'].containsKey('SourceMix'), isFalse);
-      expect(p['spec'].containsKey('Sharpen'), i == 0);
+      expect(p['spec'].containsKey('Sharpen'), i == 0 || i == 2);
     }
   });
   test('legacy video mix is discarded and cannot reach a new job', () {
@@ -933,6 +933,11 @@ void main() {
       home: HardwareSummary({'gpuReady': null}),
     ));
     expect(find.text('GPU: 检测失败'), findsOneWidget);
+    await tester.pumpWidget(const MaterialApp(
+      home: HardwareSummary({'gpuTimedOut': true, 'npuTimedOut': true}),
+    ));
+    expect(find.text('GPU: 检测超时'), findsOneWidget);
+    expect(find.text('NPU: 检测超时'), findsOneWidget);
   });
 
   testWidgets('settings shows hardware summary, NPU fallback hint and reprobe action', (tester) async {

@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.1';
+const fallbackVersion = '1.2.2';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1823,6 +1823,8 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   List<Widget> task(int i) {
     final image = i == 0, interp = i == 1, blur = i == motionBlurPage;
+    final qualityOptions = i == 2 ? upscaleQualityOptions : videoQualityOptions;
+    final firstQuality = i == 2 ? 2 : 0;
     const ratios = [4, 3, 5]; // Stored mode values, with 50% as the default.
     final repair = prefs['repair'] as int? ?? 0;
     final fixedRepair = ratios.contains(repair);
@@ -1865,7 +1867,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   slider('模糊率', 'blurRate', 0, 100, 100, suffix: '%'),
                   slider('融合效果', 'blurBlend', 0, 100, 100, suffix: '%'),
                   select('方向', 'blurDirection', blurDirections),
-                  const Hint('保留原片分辨率与帧率，自动保护静止区域和转场。'),
+                  const Hint('模糊率控制拖影长度，融合效果控制拖影浓淡。'),
                 ] else
                   Choice(
                     key: ValueKey('scale$i'),
@@ -1985,9 +1987,13 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             if (interp)
               Panel(
                 title: '去重复帧',
-                trailing: Switch(
-                  value: x['dedup'],
-                  onChanged: (v) => change('dedup', v),
+                trailing: Semantics(
+                  container: true,
+                  label: '去重复帧',
+                  child: Switch(
+                    value: x['dedup'],
+                    onChanged: (v) => change('dedup', v),
+                  ),
                 ),
                 children: [
                   Reveal(
@@ -2090,6 +2096,20 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   ),
                 ],
               ),
+            if (i == 2)
+              Panel(
+                animate: false,
+                children: [
+                  ExpandableSettings(
+                    key: const PageStorageKey('video-enhance'),
+                    title: '画面增强',
+                    children: [
+                      slider('锐化', 'videoSharpen', 0, 100, 100, suffix: '%'),
+                      const Hint('40% 起增强细线，超过 70% 后力度提升更快。线条过重时可调回 70%。'),
+                    ],
+                  ),
+                ],
+              ),
             Panel(
               animate: image,
               children: [
@@ -2103,17 +2123,17 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                 ] else
                   Choice(
                     key: ValueKey('export$i'),
-                    label: '视频码率 / 画质',
-                    items: videoQualityOptions,
+                    label: i == 2 ? '视频码率' : '视频码率 / 画质',
+                    items: qualityOptions,
                     index: resolvedVideoBitrateKbps(x, i) > 0
-                        ? 4
-                        : (x['export$i'] as int),
+                        ? qualityOptions.length - 1
+                        : exportQuality(x, i) - firstQuality,
                     onHelp: () =>
                         showHelp(nav.currentContext!, videoEncodingHelp),
                     onChanged: (v) {
-                      if (v < 4) {
+                      if (v < qualityOptions.length - 1) {
                         changeBatch({
-                          'export$i': v,
+                          'export$i': v + firstQuality,
                           'bitrateKbps$i': 0,
                           'bitrate$i': 0,
                         });

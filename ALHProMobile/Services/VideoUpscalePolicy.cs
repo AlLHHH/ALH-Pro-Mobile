@@ -197,6 +197,8 @@ internal static class VideoExportQuality
 
 	internal static int Clamp(int quality) => Math.Clamp(quality, Low, Ultra);
 
+	internal static int ForUpscale(int quality) => quality == Ultra ? Ultra : High;
+
 	internal static bool IsHigh(int quality) => Clamp(quality) >= High;
 
 	internal static int FromLegacy(bool high) => high ? High : Medium;

@@ -2,11 +2,13 @@
 // This exercises the exact planar ABI and flags used by AlhFlowService.
 #include "../ALHProMobile/Native/alhift/alh_api.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <vector>
 
 extern "C" {
+int alh_adaptive_luma(uint8_t*, int, int, uint8_t*, int, int);
 void alh_bgra_to_nchw_rows(const uint8_t*, int, int, int, int, int, int, float*, int, int);
 void alh_nchw_to_bgra_rows(const float*, int, int, uint8_t*, int, int, int, int, int, int, int, int, int, int);
 void alh_resize_bgra_rows(const uint8_t*, int, int, int, uint8_t*, int, int, int, int, int);
@@ -44,7 +46,121 @@ static bool pixel_roundtrip(int w, bool rgba) {
     return input == output;
 }
 
+static bool luma_filter() {
+    for (int w : {5, 6, 7, 16, 18, 33, 63, 130, 193}) {
+        const int h = w <= 7 ? w : 28;
+        std::vector<uint8_t> src(w*h*3/2, 113), temp(3*w+2, 211);
+        for (int i = 0; i < w*h; ++i)
+            src[i] = i < w*4 ? 128 : ((i*37 + i/w*29) % 51 + 16);
+        src[2*w+1] = 132;
+        auto dst = src;
+        for (int strength : {0, 1, 20, 32, 39, 40, 41, 50, 69, 70, 71, 85, 91, 99, 100}) {
+            dst = src;
+            if (!alh_adaptive_luma(dst.data(),w,h,temp.data()+1,3*w,strength)) return false;
+            if (temp.front()!=211 || temp.back()!=211) return false;
+            for (int i = 0; i < (int)src.size(); ++i) {
+                int c = src[i], expected = c;
+                if (i >= 2*w && i < w*(h-2) && i%w >= 2 && i%w < w-2) {
+                    int a=src[i-1], b=src[i+1], u=src[i-w], d=src[i+w];
+                    constexpr int inner[] = {0,1,2,1,0}, outer[] = {1,4,6,4,1};
+                    double band = 0;
+                    for (int y=0;y<5;++y) for (int x=0;x<5;++x)
+                        band += src[i+(y-2)*w+x-2]*(inner[y]*inner[x]/16.0-outer[y]*outer[x]/256.0);
+                    int lo=std::min({a,b,c,u,d}), hi=std::max({a,b,c,u,d});
+                    int edge=std::max(hi-lo,std::abs(a-b)+std::abs(u-d));
+                    double guard=std::clamp(std::min((160-edge)/128.0,(hi-lo-8)/16.0),0.,1.);
+                    double cap=(band<0 ? c-lo : hi-c)*.5;
+                    double delta=std::min(cap,3*guard*std::clamp(std::abs(band)-.5,0.,6.));
+                    int sign=band<0 ? -1 : 1;
+                    auto contrast=[&](int offset){return sign*(c-src[i+offset]);};
+                    int ridge=std::max(std::min(contrast(-2),contrast(2)),
+                                       std::min(contrast(-2*w),contrast(2*w)));
+                    double loss=std::min(std::abs(c-(a+b)*.5),std::abs(c-(u+d)*.5));
+                    double peak=std::min({std::floor(ridge-loss-4),band<0 ? c-16. : 235.-c,
+                                          std::floor((std::abs(band)-.5)*8)});
+                    double boost=std::round(std::max(0,strength-39)/61.0*2*65536)/65536;
+                    boost+=std::round(std::max(0,strength-70)/30.0*2*65536)/65536;
+                    double extra=std::clamp(peak,0.,60.)*std::min(.5,guard)*boost;
+                    int step=(int)std::round(delta*std::round(strength*2.56)/256+extra);
+                    expected=std::clamp(c+sign*step,std::min(16,lo),std::max(235,hi));
+                }
+                if (dst[i]!=expected) return false;
+            }
+        }
+        dst = src;
+        if (alh_adaptive_luma(dst.data(),w,h,temp.data()+1,3*w,101) ||
+            alh_adaptive_luma(dst.data(),w,h,temp.data()+1,3*w,-1) ||
+            alh_adaptive_luma(dst.data(),w,h,temp.data()+1,3*w-1,100) ||
+            alh_adaptive_luma(dst.data(),4,h,temp.data()+1,3*w,100) ||
+            alh_adaptive_luma(dst.data(),w,4,temp.data()+1,3*w,100) || dst != src) return false;
+    }
+    constexpr int width = 21;
+    constexpr int steps[][2] = {{39,0},{40,1},{70,30},{71,33},{80,60},{85,75},{100,120}};
+    for (int sign : {-1,1}) for (const auto& step : steps) {
+        const int ink = 128-16*sign;
+        std::vector<uint8_t> pixels(width*width,ink-64*sign), temp(3*width);
+        for (int y=0;y<width;y++) pixels[y*width+width/2]=ink;
+        if (!alh_adaptive_luma(pixels.data(),width,width,temp.data(),3*width,step[0]) ||
+            pixels[width*width/2] != ink+sign*step[1]) return false;
+    }
+    for (bool bright : {false,true}) {
+        std::vector<uint8_t> pixels(width*width,bright ? 150 : 101), temp(3*width);
+        for (int y=0;y<width;y++) {
+            pixels[y*width+width/2]=bright ? 208 : 43;
+            pixels[y*width+width/2+1]=bright ? 222 : 29;
+        }
+        if (!alh_adaptive_luma(pixels.data(),width,width,temp.data(),3*width,100) ||
+            pixels[width*width/2] != (bright ? 235 : 16)) return false;
+    }
+    return true;
+}
+
+static void luma_timing(int w, int h) {
+    std::vector<uint8_t> src(w*h), dst(w*h), row(3*w);
+    for (int i=0; i<w*h; ++i) src[i] = 32 + ((i/4 + i/w) % 180);
+    std::vector<double> costs;
+    for (int i=0; i<12; ++i) {
+        dst = src;
+        auto start = std::chrono::steady_clock::now();
+        alh_adaptive_luma(dst.data(),w,h,row.data(),3*w,100);
+        auto elapsed = std::chrono::steady_clock::now()-start;
+        if (i) costs.push_back(std::chrono::duration<double,std::milli>(elapsed).count());
+    }
+    std::sort(costs.begin(), costs.end());
+    printf("Luma filter only %dx%d median %.3f ms (11 runs)\n", w,h,costs[5]);
+}
+
+// The same input sequence must produce the same pixels after a host cut.
+// Use textured motion with a stationary, high-contrast overlay.
+static bool sequence_reset(AlhCtx* ctx, int w, int h) {
+    const int y = w*h, bytes = y*3/2;
+    std::vector<uint8_t> frames(3*bytes,128), first(3*bytes), second(3*bytes);
+    const float times[] = {.125f,.5f,.875f};
+    for (int t=0; t<3; ++t)
+        for (int j=0; j<h; ++j) for (int i=0; i<w; ++i) {
+            const int x = i + 20 - t*8;
+            const bool text = i>=40 && i<160 && j>=80 && j<100 && i%10<3;
+            frames[t*bytes+j*w+i] = text ? 235 : 32 + (x*13 + j*19 + (x/8)*17)%144;
+        }
+    auto interpolate = [&](int pair, std::vector<uint8_t>& dst) {
+        const auto a = frames.data()+pair*bytes, b = a+bytes;
+        return alh_interp_planes(ctx,a,a+y,a+5*y/4,b,b+y,b+5*y/4,
+                                 3,times,dst.data(),dst.size()) == 3;
+    };
+    alh_reset_sequence(ctx);
+    if (!interpolate(0,first) || !interpolate(1,second)) return false;
+    if (first==second || std::equal(first.begin(),first.begin()+y,first.begin()+2*bytes))
+        return false;
+    alh_reset_sequence(ctx);
+    std::vector<uint8_t> again(3*bytes);
+    return interpolate(0,again) && first==again && interpolate(1,again) && second==again;
+}
+
 int main() {
+    if (!luma_filter()) { fprintf(stderr, "Luma filter mismatch\n"); return 6; }
+    puts("PASS luma, borders, chroma and row buffer guards");
+    luma_timing(1920,1080);
+    luma_timing(3840,2160);
     for (int w : {1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 128, 257})
         for (bool rgba : {false, true})
             if (!pixel_roundtrip(w,rgba)) {
@@ -57,6 +173,8 @@ int main() {
     std::vector<uint8_t> a(N,128), b(N,128), out(3*N);
     int failures = 0;
     for (int tier = 0; tier < 3; ++tier) {
+        constexpr uint32_t fingerprints[] = {0x01B2E6EFu,0xB51B52A2u,0x3FFCC033u};
+        if (alh_tier_fingerprint(tier) != fingerprints[tier]) return 9;
         AlhConfig cfg{};
         cfg.struct_size = sizeof(cfg);
         cfg.abi_version = ALH_ABI_VERSION;
@@ -106,6 +224,10 @@ int main() {
             for (int k=0; k<frames; ++k)
                 if (!std::equal(a.begin(),a.end(),out.begin()+k*N)) ++failures;
             if (!std::all_of(out.begin()+frames*N,out.end(),[](uint8_t v){return v==0x55;})) return 8;
+        }
+        if (!sequence_reset(ctx,W,H)) {
+            fprintf(stderr,"Temporal reset failed tier=%d\n",tier);
+            return 10;
         }
         printf("%s tier %d darkest=%d failures=%d\n",alh_build_tag(),tier,darkest,failures);
         alh_destroy(ctx);

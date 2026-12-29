@@ -51,6 +51,12 @@ def run_media(device, command, tmp, remote):
         "aac",
         clip,
     )
+    # Six distinct drawings, repeated twice each. Constant-QP intra frames
+    # make the repeated decoded pictures identical without relying on B-frames.
+    cadence = tmp / (name + "pairs.mp4")
+    command("ffmpeg", "-v", "error", "-i", clip, "-map", "0:v", "-map", "0:a",
+            "-vf", "select=not(mod(n\\,2)),fps=12", "-c:v", "libx264",
+            "-g", "1", "-qp", "16", "-c:a", "copy", cadence)
     # A textured square moves eight pixels per frame over two shots.
     # The fixed bars must not move or bleed into the inverted second shot.
     motion = tmp / (name + "blur.mp4")
@@ -71,7 +77,7 @@ def run_media(device, command, tmp, remote):
             "-s", "192x128", "-r", "12", "-i", raw, "-i", clip,
             "-map", "0:v", "-map", "1:a", "-c:v", "libx264", "-crf", "10",
             "-c:a", "copy", motion)
-    for source in [png, portrait, clip, motion]:
+    for source in [png, portrait, clip, cadence, motion]:
         target = "/sdcard/Download/" + source.name
         device("push", source, target)
         device(
@@ -123,7 +129,7 @@ def run_media(device, command, tmp, remote):
         device("shell", "input", "tap", str((x + r) // 2), str((y + b) // 2))
         time.sleep(0.45)
 
-    def seek(label, scroll=False, attempts=5, exact=False, above_dock=False):
+    def seek(label, scroll=False, attempts=5, exact=False, above_dock=False, fine=False):
         for i in range(attempts):
             nodes = snapshot()
             node = find(nodes, label, exact)
@@ -143,10 +149,10 @@ def run_media(device, command, tmp, remote):
                     "input",
                     "swipe",
                     str(width // 2),
-                    str(height * 78 // 100),
+                    str(height * (67 if fine else 78) // 100),
                     str(width // 2),
-                    str(height * 22 // 100),
-                    "300",
+                    str(height * (47 if fine else 22) // 100),
+                    "660" if fine else "300",
                 )
             time.sleep(0.4)
         print("Visible controls:", [s[:48] for s, _ in nodes if s], flush=True)
@@ -163,10 +169,6 @@ def run_media(device, command, tmp, remote):
             raise RuntimeError("Automatic update switch is still enabled")
         tap(seek("我已阅读并同意"))
         time.sleep(1)
-    nodes = snapshot()
-    if find(nodes, "更新详情") is not None and find(nodes, "知道了") is not None:
-        tap(find(nodes, "知道了"))
-
     def outputs():
         paths = device(
             "shell", "find /sdcard/Pictures /sdcard/Movies -type f -name 'ALHPro_*'"
@@ -181,6 +183,11 @@ def run_media(device, command, tmp, remote):
             target = remote + "/" + name + ".png"
             device("shell", "screencap", "-p", target)
             device("pull", target, Path(screenshots) / (name + ".png"))
+
+    nodes = snapshot()
+    if find(nodes, "更新详情") is not None and find(nodes, "知道了") is not None:
+        screenshot("release-notes")
+        tap(find(nodes, "知道了"))
 
     def reset_backend(expected, capture):
         # The long media-picker fling can skip this row entirely.
@@ -288,7 +295,7 @@ def run_media(device, command, tmp, remote):
             raise RuntimeError(f"Expected {count} published items, got {len(created)}")
         return created
 
-    def export(source, page=None, algorithm=None, reuse=False, direction="前后"):
+    def export(source, page=None, algorithm=None, reuse=False, direction="前后", enhance=False, dedup=False, alh=False):
         print("Testing", page or "图片放大", algorithm or "", direction if algorithm else "", flush=True)
         if reuse:
             device("shell", "input", "swipe", str(width // 2), str(height // 4),
@@ -315,6 +322,27 @@ def run_media(device, command, tmp, remote):
             tap(seek(label))
             tap(seek(source.name, scroll=True, attempts=8))
         time.sleep(0.8)
+        if alh:
+            tap(seek("ALH Frame", exact=True, scroll=True, above_dock=True, fine=True))
+            tap(seek("标准", exact=True, scroll=True, above_dock=True, fine=True))
+            screenshot("alh-frame")
+        if dedup:
+            # A fling from the scale row to the export button can skip this
+            # entire panel. Advance by less than one viewport at a time.
+            toggle = seek("去重复帧", exact=True, scroll=True, above_dock=True, fine=True, attempts=8)
+            if toggle.get("checked") != "true":
+                tap(toggle)
+            seek("智能检测", scroll=True, above_dock=True, fine=True)
+        if enhance:
+            tap(seek("画面增强", scroll=True, above_dock=True, fine=True, attempts=8))
+            left, cy, right = adjustment_slider()
+            device("shell", "input", "tap", str((left+right)//2), str(cy))
+            if any("降噪" in label.splitlines() for label, _ in snapshot()):
+                raise RuntimeError("Video enhancement still exposes denoising")
+            screenshot("upscale-enhanced")
+        expect_flow = alh or algorithm == "高质量 (ALH)"
+        if expect_flow:
+            device("shell", "logcat", "-c")
         created = start_batch(1)
         out = tmp / ("result" + source.suffix)
         device("pull", created.pop(), out)
@@ -347,6 +375,29 @@ def run_media(device, command, tmp, remote):
                 f'Unexpected {page or "photo"} size or frame count: {shape}, {v["nb_read_frames"]}'
             )
         log = device("shell", "logcat", "-d", "-s", "ALHPro:D")
+        if expect_flow:
+            marker = "ALH Frame alhift-5.1+g83c733a7+abi2 · 标准"
+            if marker not in log or "切换至 RIFE" in log or "ALH Frame 初始化失败" in log:
+                raise RuntimeError("ALH Frame v22 was not active for this export: " +
+                                   str([line for line in log.splitlines() if "ALH Frame" in line][-5:]))
+            print("PASS", marker, page, flush=True)
+        if dedup:
+            if not re.search(r"\[去重\] 输入 12 帧 · 去除 5 帧", log):
+                raise RuntimeError("Unexpected on-twos result: " + str(
+                    [line for line in log.splitlines() if "去重" in line][-4:]))
+            print("PASS smart dedup: 12 sources, 7 anchors including tail, 24 outputs", flush=True)
+        if page == "视频超分":
+            plane = tmp / ("enhanced.y" if enhance else "standard.y")
+            command("ffmpeg", "-v", "error", "-i", out, "-vf", "extractplanes=y",
+                    "-f", "rawvideo", plane)
+            if enhance:
+                if not re.search(r"超分画面增强 · 锐化 [1-9]\d*%\s*$", log, re.MULTILINE):
+                    raise RuntimeError("Missing video enhancement in encoder log")
+                before = (tmp / "standard.y").read_bytes()
+                after = plane.read_bytes()
+                if len(before) != len(after) or before == after:
+                    raise RuntimeError("Video enhancement had no visible effect or changed frame count")
+                print("PASS enhanced export differs from default at matching size and length", flush=True)
         for line in log.splitlines():
             if "[画面校验]" in line or "[图片分条]" in line:
                 if f"{shape[0]}×{shape[1]}" in line:
@@ -413,11 +464,14 @@ def run_media(device, command, tmp, remote):
                     (direction == "前后" and min(f, b) < 6)):
                 raise RuntimeError(f"Wrong trail {algorithm} {direction} front={f:.1f} back={b:.1f}")
             print(f"PASS {algorithm} {direction} front={f:.1f} back={b:.1f}, static bars and cut", flush=True)
-        # Compare downsampled RGB on every original frame. The 2x interpolator
-        # preserves originals at even indices. Decode the inserted frames below.
+        # Dedup may replace held frames with interpolation. Compare every
+        # real drawing and the forced tail at their exact input timestamps.
         def samples(path, interpolated=False):
             raw = tmp / (path.stem + ".rgb")
             select = "select=not(mod(n\\,2))," if interpolated else ""
+            if dedup:
+                step, tail = (4, 22) if interpolated else (2, 11)
+                select = f"select=not(mod(n\\,{step}))+eq(n\\,{tail}),"
             command("ffmpeg", "-y", "-v", "error", "-xerror", "-i", path,
                     "-vf", select + "scale=64:64:flags=area", "-fps_mode", "passthrough",
                     "-pix_fmt", "rgb24", "-f", "rawvideo", raw)
@@ -453,8 +507,8 @@ def run_media(device, command, tmp, remote):
                str(width//2), str(height*4//5), "240")
         time.sleep(0.6)
 
-    def quality_slider():
-        # A folded enhancement panel leaves only the JPEG slider on this page.
+    def adjustment_slider():
+        # These tests keep exactly one slider visible on the current page.
         for _ in range(4):
             nodes = snapshot()
             for _, node in nodes:
@@ -465,7 +519,7 @@ def run_media(device, command, tmp, remote):
             device("shell", "input", "swipe", str(width//3), str(height*7//10),
                    str(width//3), str(height*45//100), "360")
             time.sleep(0.5)
-        raise RuntimeError("JPEG quality control unavailable")
+        raise RuntimeError("Adjustment slider unavailable")
 
     def jpeg_check(quality, count):
         # Reuse the current selection so only the output setting changes.
@@ -476,7 +530,7 @@ def run_media(device, command, tmp, remote):
             tap(seek("继续添加"))
             tap(seek(png.name))
             time.sleep(0.8)
-        left, cy, right = quality_slider()
+        left, cy, right = adjustment_slider()
         if quality != 92:
             x = left + 4 if quality == 1 else right - 4
             device("shell", "input", "tap", str(x), str(cy))
@@ -510,8 +564,11 @@ def run_media(device, command, tmp, remote):
             raise RuntimeError(f"Missing JPEG exports: {expected}")
 
     export(png)
-    export(clip, "视频补帧")
+    export(cadence, "视频补帧")
+    export(cadence, "视频补帧", reuse=True, dedup=True)
+    export(cadence, "视频补帧", reuse=True, alh=True, dedup=True)
     export(clip, "视频超分")
+    export(clip, "视频超分", reuse=True, enhance=True)
     export(portrait, "图片放大")
     jpeg_check(92, 1)
     jpeg_check(1, 1)

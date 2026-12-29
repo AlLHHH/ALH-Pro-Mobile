@@ -36,6 +36,16 @@ internal static class NativeProbe
 
 	public static bool HasNpu => ActiveNpuKind != NpuRuntimeKind.None;
 
+	internal static bool HasNpuForJob(CancellationToken ct) => ProbeNpu(ct).Kind != NpuRuntimeKind.None;
+
+	internal static bool NpuProbeOverdue
+	{
+		get
+		{
+			lock (ProbeGate) return _probe is { IsCompleted: false } && Environment.TickCount64 >= _probeDeadline;
+		}
+	}
+
 	public static bool HasQnnNpu => HasNpu;
 
 	internal static NpuRuntimeKind ActiveNpuKind => ProbeNpu().Kind;
@@ -85,8 +95,9 @@ internal static class NativeProbe
 
 	// One in-flight native probe, even if the driver stalls. All callers share
 	// the deadline and can observe late completion without unloading the driver.
-	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu()
+	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu(CancellationToken ct = default)
 	{
+		ct.ThrowIfCancellationRequested();
 		Task<(NpuRuntimeKind Kind, string Detail)> task;
 		int wait;
 		lock (ProbeGate)
@@ -100,7 +111,7 @@ internal static class NativeProbe
 			task = _probe;
 			wait = (int)Math.Max(0L, _probeDeadline - Environment.TickCount64);
 		}
-		if (!task.IsCompleted && (wait == 0 || !task.Wait(wait)))
+		if (!task.IsCompleted && (wait == 0 || !task.Wait(wait, ct)))
 			return (NpuRuntimeKind.None, "NPU 驱动探测仍在后台进行，暂用 GPU/CPU");
 		return task.GetAwaiter().GetResult();
 	}

@@ -236,6 +236,11 @@ public static class AlhFlowService
 		}
 	}
 
+	// The app skips native inference on cuts, holds and identical frames.
+	// A matching endpoint alone cannot prove continuity after a skipped span.
+	// Defer the reset until the next pair so long holds pay for it only once.
+	internal static void BreakSequence() => Volatile.Write(ref _v2NeedsReset, 1);
+
 	public static string ConfigSummary()
 	{
 		int tier = ClampTier(AppSettings.AlhTier);
@@ -414,6 +419,11 @@ public static class AlhFlowService
 		{
 			try
 			{
+				if (Volatile.Read(ref _v2NeedsReset) != 0)
+				{
+					ResetNative();
+					Volatile.Write(ref _v2NeedsReset, 0);
+				}
 				int num2 = InterpPairNative(f0, f1, w, h, nk, outBuf, maxFrames);
 				if (num2 >= 0)
 				{

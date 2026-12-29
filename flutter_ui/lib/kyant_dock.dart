@@ -50,6 +50,7 @@ class KyantDock extends StatefulWidget {
     this.bend = 0,
     required this.dark,
     required this.fallback,
+    required this.labels,
   });
 
   final DockSource source;
@@ -57,7 +58,7 @@ class KyantDock extends StatefulWidget {
   final Rect rect;
   final double pressure, pixelRatio, bend;
   final bool dark;
-  final Widget fallback;
+  final Widget fallback, labels;
 
   static bool get supportedPlatform => Platform.isAndroid;
   @override
@@ -230,8 +231,8 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
     }
   }
 
-  // Cache the actual app glyphs and Chinese labels as one alpha mask. Android
-  // uses this twice, once on the tray and once inside Kyant's moving lens.
+  // Only the glyphs enter the refractive texture. Flutter keeps labels at
+  // native resolution in the same position as the compatibility renderer.
   Future<Uint8List> _symbols() async {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder)..scale(_scaleX, _scaleY);
@@ -255,25 +256,6 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
         0,
         0,
       ).paint(canvas, const Size.square(24));
-      canvas.restore();
-      final text = TextPainter(
-        text: TextSpan(
-          text: titles[i],
-          style: const TextStyle(
-            fontSize: DockMetrics.fontSize,
-            fontWeight: FontWeight.w500,
-            color: Colors.white,
-          ),
-        ),
-        textDirection: TextDirection.ltr,
-        maxLines: 1,
-        locale: const Locale('zh', 'CN'),
-      )..layout();
-      canvas.save();
-      canvas.translate(center.dx, center.dy + DockMetrics.labelY);
-      canvas.scale(((step - 4) / text.width).clamp(.1, 1.0));
-      text.paint(canvas, Offset(-text.width / 2, -text.height / 2));
-      text.dispose();
       canvas.restore();
     }
     final picture = recorder.endRecording();
@@ -421,6 +403,7 @@ class _KyantDockState extends State<KyantDock> with WidgetsBindingObserver {
             right: -_pad,
             child: Texture(textureId: _id!),
           ),
+          Positioned.fill(child: widget.labels),
         ],
       ),
     );

@@ -479,7 +479,7 @@ def start_cold(device):
     return pid
 
 
-def smoke(apk, avd, port, media, starts=2):
+def smoke(apk, avd, port, media, starts=2, upgrade_from=None):
     with tempfile.TemporaryDirectory(prefix="alh-android-tests-") as temp:
         tmp = Path(temp)
         native(apk, tmp)
@@ -490,10 +490,27 @@ def smoke(apk, avd, port, media, starts=2):
                 device("push", tmp / file, remote + "/" + file)
             device("shell", "chmod", "700", remote + "/quality")
             print(device("shell", f"cd {remote} && LD_LIBRARY_PATH=. ./quality"))
+            if upgrade_from:
+                # Only our verified read-only AVD overlay can reach this branch.
+                if "package:" + PKG in device("shell", "pm", "list", "packages").splitlines():
+                    require("Success" in device("uninstall", PKG), "Cannot prepare isolated upgrade")
+                require("Success" in device("install", upgrade_from, timeout=180),
+                        "Old APK installation failed")
+                before = device("shell", "dumpsys", "package", PKG)
+                previous = re.search(r"versionCode=(\d+)", before)
+                require(previous is not None, "Previous version missing")
+                start_cold(device)
+                device("shell", "am", "force-stop", PKG)
             require(
                 "Success" in device("install", "-r", apk, timeout=180),
                 "Installation failed",
             )
+            if upgrade_from:
+                after = device("shell", "dumpsys", "package", PKG)
+                current = re.search(r"versionCode=(\d+)", after)
+                require(current and int(current[1]) > int(previous[1]), "APK version did not advance")
+                start_cold(device)
+                print("PASS in-place upgrade and cold start", previous[1], "->", current[1], flush=True)
             if media:
                 # -read-only discards changes on exit but still inherits
                 # previous preferences (e.g. JPG Q100) from the base AVD.
@@ -564,6 +581,7 @@ if __name__ == "__main__":
         "--avd", help="Boot a new isolated x86_64 AVD, never use a connected phone"
     )
     parser.add_argument("--port", type=int, default=5588)
+    parser.add_argument("--upgrade-from", type=Path, help="Previous official APK for an isolated install -r check")
     parser.add_argument(
         "--media",
         action="store_true",
@@ -584,6 +602,15 @@ if __name__ == "__main__":
         parser.error("--starts requires --avd")
     if args.media and not args.avd:
         parser.error("--media requires --avd")
+    if args.upgrade_from:
+        if not args.avd or not args.cert:
+            parser.error("--upgrade-from requires --avd and --cert")
+        build = newest(SDK / "build-tools", "apksigner.bat")
+        old_signer = command(build / "apksigner.bat", "verify", "--print-certs", args.upgrade_from)
+        old_info = command(build / "aapt.exe", "dump", "badging", args.upgrade_from)
+        require(f"package: name='{PKG}'" in old_info and
+                "certificate sha-256 digest: " + args.cert.replace(":", "").lower() in old_signer.lower(),
+                "Previous APK package or signer mismatch")
     inspect(args.apk, args.cert)
     if args.avd:
-        smoke(args.apk, args.avd, args.port, args.media, args.starts or 2)
+        smoke(args.apk, args.avd, args.port, args.media, args.starts or 2, args.upgrade_from)

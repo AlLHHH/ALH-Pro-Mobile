@@ -80,6 +80,10 @@ public static class UpscaleService
 
 	public sealed class UpscaleRunner
 	{
+		internal bool DeferredGpu, DeferredNpu;
+		internal bool NeedsReselect => (DeferredGpu && NcnnCpu.CachedVulkanDeviceCount > 0)
+			|| (DeferredNpu && NativeProbe.TryGetNpuSnapshot().Kind != NpuRuntimeKind.None);
+
 		public string Note { get; init; } = "";
 
 		public UpscaleModel Model { get; init; }
@@ -542,19 +546,20 @@ public static class UpscaleService
 		return "ncnn";
 	}
 
-	private static int SafeVulkanDeviceCount()
+	private static int SafeVulkanDeviceCount(CancellationToken ct = default)
 	{
 		try
 		{
-			return NcnnCpu.VulkanDeviceCount();
+			return NcnnCpu.VulkanDeviceCount(ct);
 		}
+		catch (System.OperationCanceledException) { throw; }
 		catch
 		{
 			return -1;
 		}
 	}
 
-	private static string BuildBackendCacheKey(UpscaleModel model, bool useX2, bool useX3, bool gpuEnabled, string paramFingerprint, string binFingerprint, bool forceAutoMode = false)
+	private static string BuildBackendCacheKey(UpscaleModel model, bool useX2, bool useX3, bool gpuEnabled, int deviceCount, string paramFingerprint, string binFingerprint, bool forceAutoMode = false)
 	{
 		string abi = "?";
 		try
@@ -598,7 +603,7 @@ public static class UpscaleService
 		sb.Append("sdk=").Append((int)Build.VERSION.SdkInt).Append('/').Append(Build.VERSION.Release).Append('|');
 		sb.Append("abi=").Append(abi).Append('|');
 		sb.Append("ncnn=").Append(TryGetNcnnLibFingerprint()).Append('|');
-		sb.Append("nvk=").Append(gpuEnabled ? SafeVulkanDeviceCount().ToString() : "off").Append('|');
+		sb.Append("nvk=").Append(gpuEnabled ? deviceCount.ToString() : "off").Append('|');
 		sb.Append("model=").Append(model.Key).Append(useX2 ? "#x2" : useX3 ? "#x3" : "#native").Append('|');
 		sb.Append("param=").Append(paramFingerprint).Append('|');
 		sb.Append("bin=").Append(binFingerprint).Append('|');
@@ -849,6 +854,7 @@ public static class UpscaleService
 			BackendCacheEntry? qualified = null;
 			double npuCpuCost = 0;
 			int probeSide = 0;
+			bool deferGpu = false, deferNpu = false;
 			if (gpuOnly)
 			{
 				if (useX2)
@@ -866,19 +872,19 @@ public static class UpscaleService
 			}
 			else if (useX2)
 			{
-				if (_runnerX2 != null && _runnerX2Key == runnerKey)
+				if (_runnerX2 != null && _runnerX2Key == runnerKey && !_runnerX2.NeedsReselect)
 				{
 					return _runnerX2;
 				}
 			}
 			else if (useX3)
 			{
-				if (_runnerX3 != null && _runnerX3Key == runnerKey)
+				if (_runnerX3 != null && _runnerX3Key == runnerKey && !_runnerX3.NeedsReselect)
 				{
 					return _runnerX3;
 				}
 			}
-			else if (_runner != null && _runnerKey == runnerKey)
+			else if (_runner != null && _runnerKey == runnerKey && !_runner.NeedsReselect)
 			{
 				return _runner;
 			}
@@ -899,6 +905,9 @@ public static class UpscaleService
 					}
 					return r;
 				}
+				// Reconsider a fallback only between jobs, after a late driver succeeds.
+				r.DeferredGpu = deferGpu;
+				r.DeferredNpu = deferNpu;
 				if (timingBase.Length > 0)
 				{
 					bool validGpu = qualified is { GpuTested: true, GpuMs: > 0 } && !_gpuGateDead;
@@ -1009,7 +1018,9 @@ public static class UpscaleService
 					int num = AlignPaddedSide(
 						GpuProbeSide(model.IsPlus, model.ResidualAdd, video, scale, DeviceCapabilities.Tier.RamMB, System.Environment.Is64BitProcess, model.TileInputCap, DeviceCapabilities.Adreno, probeFree),
 						variantPrepad, variantAlign);
-					bool hasVulkan = gpu && !emulatorBlocked && SafeVulkanDeviceCount() > 0;
+					int deviceCount = gpu && !emulatorBlocked ? SafeVulkanDeviceCount(ct) : 0;
+					bool hasVulkan = deviceCount > 0;
+					deferGpu = deviceCount < 0;
 					if (gpuOnly && !hasVulkan) throw new InvalidOperationException("辅助 Vulkan 不可用");
 					string probeSuffix = $"|video={video}|side={num}";
 					string autoCacheKey = "";
@@ -1024,7 +1035,7 @@ public static class UpscaleService
 						try
 						{
 							using var watch = gpu && watchDriver ? new UpscaleGpuWatch(model.Key) : null;
-							autoCacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: true) + probeSuffix;
+							autoCacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, deviceCount, paramFingerprint, binFingerprint, forceAutoMode: true) + probeSuffix;
 						}
 						catch (Exception exCacheKey)
 						{
@@ -1049,7 +1060,10 @@ public static class UpscaleService
 						}
 					}
 					// NPU（高通 QNN HTP / 联发科天玑 LiteRT / Google Tensor LiteRT / NNAPI 硬件加速器）探测与缓存（独立于 ALHUPX6，覆盖全部 8 款内置超分模型）
-					if (tryNpu && !emulatorBlocked && NpuPolicy.IsSupportedModel(model.Key) && NativeProbe.HasNpu)
+					bool probeNpu = tryNpu && !emulatorBlocked && NpuPolicy.IsSupportedModel(model.Key);
+					bool hasNpu = probeNpu && NativeProbe.HasNpuForJob(ct);
+					deferNpu = probeNpu && !hasNpu;
+					if (hasNpu)
 					{
 						long? npuFree = probeFree;
 						int npuSide = NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual, variantPrepad, variantAlign, npuFree);
@@ -1133,7 +1147,7 @@ public static class UpscaleService
 							try
 							{
 								using var watch = gpu && watchDriver ? new UpscaleGpuWatch(model.Key) : null;
-								cacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, paramFingerprint, binFingerprint, forceAutoMode: useAutoKey) + probeSuffix;
+								cacheKey = BuildBackendCacheKey(model, useX2, useX3, gpu, deviceCount, paramFingerprint, binFingerprint, forceAutoMode: useAutoKey) + probeSuffix;
 							}
 							catch (Exception exCacheKey)
 							{
@@ -1173,7 +1187,7 @@ public static class UpscaleService
 							ct.ThrowIfCancellationRequested();
 							AppDebug.LogD($"[超分校验] {model.Label}，CPU 校验通过，{ncnnNet.Note}");
 							string cpuOnlyNote = ncnnNet.Note;
-							if (!gateForcedCpu)
+							if (!gateForcedCpu && !deferGpu)
 							{
 								string cpuReason = emulatorBlocked ? "模拟器禁用 Vulkan" : (backendMode == InferenceBackendMode.Cpu ? "手动选择" : "Vulkan 不可用");
 								SaveBackendCacheEntry(cacheKey, useGpu: false, gpuFp16: true, cpuOnlyNote, 0.0, 0.0, cpuReason);
@@ -2319,7 +2333,7 @@ public static class UpscaleService
 	{
 		ct.ThrowIfCancellationRequested();
 		if (!opt.Upscale)
-			return Enhance(frame.Copy(), opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp, opt.Dehaze,
+			return Enhance(frame.Copy(), 0, opt.Clarity, opt.Sharpen, opt.Unsharp, opt.Dehaze,
 				opt.Detail, opt.Deblur, progress, ct);
 		lock (_lock) _inFlight++;
 		try
@@ -2335,7 +2349,9 @@ public static class UpscaleService
 				await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(false),
 				tileBuffer, frame.Width, frame.Height, JobThrottle.ActiveGear, (int)runnerScale);
 			double factor = Math.Clamp(ClampScale(scale), 1.0, runner.NativeScale);
-			return RunCoreInner(frame, factor, runner, opt.Denoise, opt.Clarity, opt.Sharpen, opt.Unsharp,
+			// Video sharpening runs once on the encoder's luma plane.
+			// Avoid the photo pipeline's full-size blur and RGB intermediates here.
+			return RunCoreInner(frame, factor, runner, 0, opt.Clarity, 0, opt.Unsharp,
 				opt.Dehaze, opt.Detail, opt.Deblur, progress, ct, videoTarget: target, tileBuffer: tileBuffer, nextFrame: nextFrame, videoTileSize: opt.UpscaleTileSize);
 		}
 		finally { ReleaseInFlight(); }

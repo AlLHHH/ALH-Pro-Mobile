@@ -218,10 +218,10 @@ SOFTWARE.
 
 ## 6. ALH-Frame（`libalhift.so`，纯 CPU 光流补帧原生内核）
 
-- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核，含移动端亮度、渐变与运动搜索修正（标签 `alhift-5.1+gc826cc87+abi2`）
+- **项目说明**：ALH-Frame 移动端原生光流补帧与帧级去重内核，支持跨帧运动估计、静止字幕保护和亚像素对齐（标签 `alhift-5.1+g83c733a7+abi2`）
 - **随包文件**：
   - `ALHProMobile/Platforms/Android/libs/{arm64-v8a,armeabi-v7a,x86_64}/libalhift.so`
-  - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md,mobile-quality.patch}`
+  - `ALHProMobile/Native/alhift/{alh_api.h,alh_tiers.h,BUILD.txt,NEW-SHA256.json,README.md}`
 - **开源许可**：Apache License 2.0
 - **版权归属**：ALH-Frame 作者（AlLHHH）
 

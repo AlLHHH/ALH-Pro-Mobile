@@ -372,7 +372,7 @@ internal static class DedupAlgorithms
 		return (blocks > 0) ? (total / (double)blocks) : 0.0;
 	}
 
-	/// <summary>1:1 对齐电脑免费版 FrameMotionStats（固定 4×4 宏观分块，blockThr 默认 4）。</summary>
+	/// <summary>最多 4×4 宏观分块，包含不足整块的右、下边缘。</summary>
 	public static (double changedRatio, double avgDiff, double maxDiff) FrameMotionStats(
 		byte[] a, byte[] b, int w, int h, double blockThr = DefaultBlockThr)
 	{
@@ -380,12 +380,10 @@ internal static class DedupAlgorithms
 		{
 			return (1.0, 255.0, 255.0);
 		}
-		const int blocksX = 4;
-		const int blocksY = 4;
-		int bw = Math.Max(1, w / blocksX);
-		int bh = Math.Max(1, h / blocksY);
+		int blocksX = Math.Min(w, 4);
+		int blocksY = Math.Min(h, 4);
 		int changed = 0;
-		const int total = blocksX * blocksY;
+		int total = blocksX * blocksY;
 		long sum = 0L;
 		double max = 0.0;
 		for (int by = 0; by < blocksY; by++)
@@ -394,10 +392,10 @@ internal static class DedupAlgorithms
 			{
 				long s = 0L;
 				int cnt = 0;
-				int x0 = bx * bw;
-				int x1 = Math.Min(w, (bx + 1) * bw);
-				int y0 = by * bh;
-				int y1 = Math.Min(h, (by + 1) * bh);
+				int x0 = bx * w / blocksX;
+				int x1 = (bx + 1) * w / blocksX;
+				int y0 = by * h / blocksY;
+				int y1 = (by + 1) * h / blocksY;
 				for (int y = y0; y < y1; y++)
 				{
 					int row = y * w;
@@ -408,7 +406,7 @@ internal static class DedupAlgorithms
 					}
 				}
 				double d = (cnt > 0) ? ((double)s / (double)cnt) : 0.0;
-				sum += (long)d;
+				sum += s;
 				if (d > max)
 				{
 					max = d;
@@ -419,7 +417,21 @@ internal static class DedupAlgorithms
 				}
 			}
 		}
-		return ((double)changed / (double)total, (double)sum / (double)total, max);
+		return ((double)changed / total, (double)sum / a.Length, max);
+	}
+
+	// A mouth or eyelid can be only two adjacent samples on the analysis grid.
+	// Require spatial support to avoid treating single-pixel noise as motion.
+	internal static bool HasLocalMotion(byte[] a, byte[] b, int width)
+	{
+		const int threshold = 20;
+		for (int i = 0; i < a.Length; ++i)
+		{
+			if (Math.Abs(a[i] - b[i]) < threshold) continue;
+			if ((i >= width && Math.Abs(a[i-width] - b[i-width]) >= threshold) ||
+				(i % width != 0 && Math.Abs(a[i-1] - b[i-1]) >= threshold)) return true;
+		}
+		return false;
 	}
 
 	/// <summary>逐帧连续计算相邻变化分（不跳帧），与 scdet 语义对齐。</summary>
@@ -708,6 +720,7 @@ internal sealed class SsimDedupEngine
 	public double SegSad => _segSad;
 
 	public bool ProtectSmallMotion => _protectSmallMotion;
+	internal bool ExactRepeat { get; private set; }
 
 	public SsimDedupEngine(
 		double sadThr,
@@ -732,8 +745,12 @@ internal sealed class SsimDedupEngine
 
 	public bool ShouldKeep(DedupGrayFrame cur, bool isFirstFrame, bool isLastFrame)
 	{
+		ExactRepeat = false;
 		if (!cur.Valid)
 		{
+			_window.Clear();
+			_segBase = null;
+			_segRun = 0;
 			return true;
 		}
 		if (isFirstFrame || _window.Count == 0)
@@ -754,13 +771,20 @@ internal sealed class SsimDedupEngine
 				continue;
 			}
 			double sad = DedupAlgorithms.MeanAbsDiff(prev.Data, cur.Data);
+			if (sad == 0)
+			{
+				ExactRepeat = true;
+				isDup = true;
+				break;
+			}
 			if (sad < _sadThr)
 			{
 				double ssim = DedupAlgorithms.BlockSsim(prev.Data, cur.Data, cur.Width, cur.Height);
 				if (ssim > _ssimThr)
 				{
 					(double changedRatio, _, double maxDiff) = DedupAlgorithms.FrameMotionStats(prev.Data, cur.Data, cur.Width, cur.Height, _blockThr);
-					if (changedRatio < _protectRatio && (!_protectSmallMotion || maxDiff < _blockThr * 2.0))
+					if (changedRatio < _protectRatio && (!_protectSmallMotion ||
+						(maxDiff < _blockThr * 2.0 && !DedupAlgorithms.HasLocalMotion(prev.Data, cur.Data, cur.Width))))
 					{
 						isDup = true;
 						break;
@@ -802,7 +826,7 @@ internal sealed class SsimDedupEngine
 }
 
 /// <summary>
-/// 纯 C# 1:1 实现电脑免费版 ffmpeg mpdecimate（严格对齐 libavfilter/vf_mpdecimate.c）：
+/// 按 8×8 亮度块判重，边缘不足 8 像素时向内对齐最后一块。
 ///   · 参数：hi = 64 * Clamp(dedupHi, 4, 24)（默 12）、lo = 64 * Clamp(dedupLo, 2, 10)（默 5）、
 ///     frac = Clamp(dedupFrac, 0.1, 0.6)（默 0.33）
 ///   · 对亮度平面按 8×8 块算 SAD：任一块 sad > hi 或 (sad > lo 的块数 > totalBlocks * frac) 即判变化（保留并刷新参考帧）；
@@ -847,9 +871,9 @@ internal sealed class MpDecimateEngine
 		}
 		int w = current.Width;
 		int h = current.Height;
-		int bxCount = w / 8;
-		int byCount = h / 8;
-		if (bxCount <= 0 || byCount <= 0)
+		int bxCount = 1 + (w - 1) / 8;
+		int byCount = 1 + (h - 1) / 8;
+		if (w < 8 || h < 8)
 		{
 			// 极小图兜底：按单块等效 64 像素缩放 SAD
 			double mad = DedupAlgorithms.MeanAbsDiff(reference.Data, current.Data);
@@ -863,10 +887,11 @@ internal sealed class MpDecimateEngine
 		byte[] curData = current.Data;
 		for (int by = 0; by < byCount; by++)
 		{
-			int y0 = by * 8;
+			// Align the last block to the edge, keeping all thresholds in 8x8 units.
+			int y0 = Math.Min(by * 8, h - 8);
 			for (int bx = 0; bx < bxCount; bx++)
 			{
-				int x0 = bx * 8;
+				int x0 = Math.Min(bx * 8, w - 8);
 				int sad = 0;
 				for (int dy = 0; dy < 8; dy++)
 				{
@@ -897,6 +922,7 @@ internal sealed class MpDecimateEngine
 	{
 		if (!cur.Valid)
 		{
+			_ref = null;
 			return true;
 		}
 		if (isFirstFrame || _ref == null)
@@ -999,15 +1025,15 @@ internal enum DedupExecutionKind
 }
 
 /// <summary>
-/// 统一的纯托管跨批去重调度引擎（1:1 严格对齐电脑免费版 6 条路径）：
+/// 统一的纯托管跨批去重调度引擎。
 ///   · 智能检测（Level=0）：全批连续 scdet 语义估拍数 → 置信门控 → 命中走浮点网格+相位对齐；
 ///     未命中时：几乎连续运动(Fps&gt;=inFps*0.95) 开启逐帧 SsimDedupEngine 监测后续重复帧（不抽掉前段正常运动帧）；
-///     保守档（非连续运动）/ 几乎静止(Fps&lt;=0.5) 原样保留；
+///     静止片头保留，出现运动后继续逐帧比较。保守档未命中不规则拍数时保留原帧。
 ///     均衡/激进回退 DedupTier 缩放的 SsimDedupEngine，且删帧占比分别需 &gt;=10% / &gt;=5% 才采用，否则原样保留。
 ///   · 动漫模式（Level=1）：5 档除数（2.0/3.0/2.5/1.6/4.0）浮点网格 + 可控相位对齐。
 ///   · 手动模式（Level=2）：
 ///     0 = 内容帧率采样（浮点步长 + 可控相位对齐 + SAD&gt;3.5 档位告警）
-///     1 = 帧差+SSIM 精确去重（6 帧窗口 + 16×16 SSIM + 4×4 微动防线 + 静止段合并）
+///     1 = 帧差+SSIM 精确去重（与上一保留帧比较，开启微动防线时不合并近静止段）
 ///     2 = 重复帧检测（mpdecimate 8×8 块）
 ///     3 = 画面变化阈值（scene MAFD + &lt;20% 定格告警）
 /// </summary>
@@ -1022,6 +1048,7 @@ internal sealed class DedupEngineSession
 	private FloatingGridCursor? _grid;
 	private SsimDedupEngine? _smartGuard;
 	private bool _cadenceChanged;
+	private bool _awaitingMotion;
 
 	private SsimDedupEngine? _ssim;
 
@@ -1101,7 +1128,7 @@ internal sealed class DedupEngineSession
 				DedupExecutionKind.FloatingGrid => _smartGuard != null
 					? SmartKeep(loadFrame(i), globalIndex, isFirstFrame, isLastFrame)
 					: _grid!.ShouldKeep(globalIndex, isFirstFrame, isLastFrame),
-				DedupExecutionKind.SsimPerFrame => _ssim!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
+				DedupExecutionKind.SsimPerFrame => KeepCompared(loadFrame(i), isFirstFrame, isLastFrame),
 				DedupExecutionKind.MpDecimate => _mpDecimate!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
 				DedupExecutionKind.SceneThreshold => _scene!.ShouldKeep(loadFrame(i), isFirstFrame, isLastFrame),
 				_ => true
@@ -1254,12 +1281,23 @@ internal sealed class DedupEngineSession
 		}
 	}
 
+	private bool KeepCompared(DedupGrayFrame frame, bool first, bool last)
+	{
+		bool changed = _ssim!.ShouldKeep(frame, first, last);
+		if (!_awaitingMotion) return changed;
+		// A truly still introduction keeps its original hold, even across probe
+		// boundaries. Arm the detector on the first drawing that changes.
+		if (changed && !last && frame.Valid) _awaitingMotion = false;
+		return true;
+	}
+
 	private bool SmartKeep(DedupGrayFrame frame, int index, bool first, bool last)
 	{
 		bool changed = _smartGuard!.ShouldKeep(frame, first, last);
+		if (!frame.Valid) return true;
 		if (_cadenceChanged) return changed;
 		bool scheduled = _grid!.ShouldKeep(index, first, last);
-		if (!scheduled && changed && frame.Valid)
+		if (!scheduled && changed)
 		{
 			// The first window cannot guarantee a fixed cadence throughout the
 			// film. Keep the first off-grid drawing and follow actual changes.
@@ -1267,7 +1305,9 @@ internal sealed class DedupEngineSession
 			DecisionSummary += $"，第{index+1}帧检测到拍点外变化，后续逐帧比较";
 			return true;
 		}
-		return scheduled;
+		// On twos -> on fours is still perfectly aligned. Do not resurrect
+		// identical pictures on the old ticks. Keep uncertain on-grid detail.
+		return scheduled && (changed || !_smartGuard.ExactRepeat);
 	}
 
 	private List<int>? DecideSmart(IReadOnlyList<DedupGrayFrame> batchFrames, int globalStartIndex, bool isLastBatch, Action<int, int>? onStep)
@@ -1311,6 +1351,10 @@ internal sealed class DedupEngineSession
 
 		// 未命中拍数时的早退规则（1:1 对齐电脑免费版）
 		bool fbStatic = cfInfo.Fps <= 0.5;
+		// Fewer than four events cannot establish cadence, but a short AABBCC
+		// clip still has distinct drawings and a measurable duplicate ratio.
+		if (fbStatic && smart != 2 && scores.Count(score => score > .005) >= 2)
+			fbStatic = false;
 		bool fbContinuous = !fbStatic && cfInfo.Fps >= _srcFps * 0.95;
 		if (fbContinuous)
 		{
@@ -1350,9 +1394,19 @@ internal sealed class DedupEngineSession
 		{
 			ExecutionKind = DedupExecutionKind.Passthrough;
 			EffectiveFps = _srcFps;
-			DecisionSummary = smart == 2
+			DecisionSummary = smart == 2 && !fbStatic
 				? $"智能检测({tierName}):未采用拍数({cfInfo.Summary},置信 {cfInfo.Confidence:0%}),保守档不参与回退,原样保留"
 				: $"智能检测({tierName}):素材几乎无变化,原样保留";
+			if (fbStatic && !isLastBatch)
+			{
+				double force = DedupTier.Force(smart);
+				_ssim = new SsimDedupEngine(DedupTier.ScaleSad(3, force),
+					DedupTier.ScaleSsim(.97, force, smart), window: 1, segSsim: 0);
+				_ssim.ShouldKeep(batchFrames[^1], true, false);
+				_awaitingMotion = true;
+				ExecutionKind = DedupExecutionKind.SsimPerFrame;
+				DecisionSummary = $"智能检测({tierName}):保留静止片头，运动开始后逐帧去重";
+			}
 			List<int> allEarly = new List<int>(batchFrames.Count);
 			for (int i = 0; i < batchFrames.Count; i++)
 			{

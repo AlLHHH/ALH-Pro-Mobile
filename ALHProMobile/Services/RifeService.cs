@@ -19,6 +19,7 @@ public static class RifeService
 	private static readonly object _ncnnLock = new object();
 
 	private static volatile bool _ncnnBroken;
+	private static bool _deferredVulkan;
 
 	private static int _padAlign = 32;
 
@@ -168,6 +169,7 @@ public static class RifeService
 			_ncnnCpu = null;
 		}
 		_ncnnBroken = false;
+		_deferredVulkan = false;
 		_padAlign = 32;
 		_forceCpu = false;
 		_output = _padA = _padB = _padT = null;
@@ -423,7 +425,8 @@ public static class RifeService
 				return _ncnn = cpuNet;
 			}
 
-			int devCount = NcnnCpu.VulkanDeviceCount();
+			int devCount = NcnnCpu.VulkanDeviceCount(ct);
+			_deferredVulkan = devCount < 0;
 			bool emulatorBlocked = NcnnCpu.IsEmulatorVulkanBlocked;
 			if (devCount <= 0)
 			{
@@ -994,7 +997,8 @@ public static class RifeService
 			int gear = JobThrottle.ActiveGear;
 			var backend = AppSettings.InferenceBackend;
 			bool changed = _cfgModel != next || _cfgHalfResFlow != nextHalf || _cfgAutoFlow != autoFlow ||
-				_cfgThreads != threads || _cfgProbeSide != side || _cfgBackend != backend;
+				_cfgThreads != threads || _cfgProbeSide != side || _cfgBackend != backend ||
+				(_deferredVulkan && NcnnCpu.CachedVulkanDeviceCount > 0);
 			_trial = null;
 			// A new clip may change the timing bucket without changing the graph.
 			// Keep the warm network when the device and precision still match.

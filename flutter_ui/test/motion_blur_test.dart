@@ -66,6 +66,7 @@ void main() {
     expect(find.text('放大倍率'), findsNothing);
     expect(find.text('补帧倍率'), findsNothing);
     expect(find.text('超分模型'), findsNothing);
+    expect(find.text('模糊率控制拖影长度，融合效果控制拖影浓淡。'), findsOneWidget);
     expect(
       t.widget<Choice>(find.byKey(const ValueKey('blurAlgorithm'))).items,
       ['快速', '高质量 (ALH)'],

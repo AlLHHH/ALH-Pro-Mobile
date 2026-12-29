@@ -50,6 +50,11 @@ internal static class Program
         // 3. 智能检测：命中拍数 / 静止 / 连续运动 / 保守0删帧 / 均衡>=10% / 激进>=5%
         Run("smart.cadenceHitUsesFloatingGridNoColorVeto", TestSmartCadenceHit);
         Run("smart.staticPassthroughAndLateDuplicates", TestSmartEarlyExit);
+        Run("smart.staticIntroResumesAfterMovement", TestStaticIntro);
+        Run("smart.onTwosTurnsIntoFours", TestLongerHolds);
+        Run("ssim.edgeBlocksAndLocalMotion", TestEdgeMotion);
+        Run("mpdecimate.partialBlocks", TestPartialBlocks);
+        Run("dedup.invalidReference", TestInvalidReference);
         Run("smart.conservativeMissDropsZeroFrames", TestSmartConservativeMissDropsZero);
         Run("smart.balancedAndAggressiveFallbackFloorGating", TestSmartFallbackFloorGating);
 
@@ -381,6 +386,12 @@ internal static class Program
         Eq(AlhFlowService.ActiveTier, 2, "BeginRun clamps tier");
         int needsReset = (int)typeof(AlhFlowService).GetField("_v2NeedsReset", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
         Eq(needsReset, 1, "BeginRun marks v2 sequence reset");
+        var pending = typeof(AlhFlowService).GetField("_v2NeedsReset", BindingFlags.NonPublic | BindingFlags.Static)!;
+        pending.SetValue(null, 0);
+        AlhFlowService.BreakSequence();
+        AlhFlowService.BreakSequence();
+        Eq((int)pending.GetValue(null)!, 1, "Skipped pairs request a single deferred reset");
+        Eq(AlhFlowService.ActiveTier, 2, "A boundary preserves the current tier");
         Eq(StubLog.Lines.Count(l => l.Contains("ALH Frame 初始化失败")), 1, "BeginRun warns once on missing native");
         AlhFlowService.BeginRun(-5);
         Eq(AlhFlowService.ActiveTier, 0, "BeginRun low clamp");
@@ -541,6 +552,68 @@ internal static class Program
             var lateKept = RunSession(cfg, 24.0, later, 30, out _);
             AssertSeq(lateKept, Enumerable.Range(0, 30).Append(36).ToArray(), $"smart={smart} remove later repeats without dropping motion");
         }
+    }
+
+    private static readonly DedupConfig Smart = new(0, 0, 0, 0, 12, true, 3, .97, true, 12, 5, .33, .01);
+
+    private static void TestStaticIntro()
+    {
+        var a = TexturedGray(41);
+        var b = PanGray(a, 12, 0);
+        var clip = Enumerable.Repeat(a, 32).Concat(new[] { b, b, a, a, b, b }).ToArray();
+        foreach (int mode in new[] { 0, 1, 2 })
+        {
+            var cfg = Smart with { SmartMode = mode };
+            var actual = RunSession(cfg, 24, clip, 24, out _);
+            AssertSeq(actual, Enumerable.Range(0, 32).Concat(new[] { 32, 34, 36, 37 }).ToArray(),
+                "static introduction must not disable later deduplication");
+            Eq(RunSession(cfg, 24, clip[..32], 12, out _).Count, 32, "fully static clip");
+        }
+        var shortClip = new[] { a, a, b, b, a, a };
+        AssertSeq(RunSession(Smart, 24, shortClip, 6, out _), new[] { 0, 2, 4, 5 }, "two changes are not a still");
+    }
+
+    private static void TestLongerHolds()
+    {
+        var a = TexturedGray(12);
+        var clip = Enumerable.Range(0, 40)
+            .Select(i => PanGray(a, (i < 24 ? i/2 : 12 + (i-24)/4)*7, 0)).ToArray();
+        var kept = RunSession(Smart, 24, clip, 24, out _);
+        AssertSeq(kept, Enumerable.Range(0, 12).Select(i => i*2).Concat(new[] { 24, 28, 32, 36, 39 }).ToArray(),
+            "do not keep exact repeats on old cadence ticks");
+    }
+
+    private static void TestEdgeMotion()
+    {
+        var a = TexturedGray(31, 119, 67);
+        var edge = PatchRect(a, 118, 0, 1, 67, 36);
+        var stats = DedupAlgorithms.FrameMotionStats(a.Data, edge.Data, 119, 67);
+        Near(stats.avgDiff, 36.0/119, 1e-8, "include partial column and fractional MAD");
+        var cfg = Smart with { Level = 2, ManualAlgo = 1 };
+        foreach (var b in new[] { edge, PatchRect(a, 0, 66, 119, 1, 36), PatchRect(a, 58, 31, 3, 2, 30) })
+        {
+            var frames = new[] { a, b, b, a, a };
+            AssertSeq(RunSession(cfg, 24, frames, 2, out _), new[] { 0, 1, 3, 4 }, "edge or blink was lost");
+        }
+        foreach (var noise in new[] { ShiftLuma(a, 1), PatchRect(a, 28, 32, 1, 1, 30) })
+            AssertSeq(RunSession(cfg, 24, new[] { a, noise, a }, 2, out _), new[] { 0, 2 }, "isolated noise");
+    }
+
+    private static void TestPartialBlocks()
+    {
+        var a = TexturedGray(30, 39, 31);
+        foreach (var b in new[] { PatchRect(a, 32, 0, 7, 8, 30), PatchRect(a, 0, 24, 8, 7, 30) })
+            Assert(!MpDecimateEngine.IsDuplicatePlane(a, b, 12*64, 5*64, .33), "partial 8x8 edge was ignored");
+        Assert(MpDecimateEngine.IsDuplicatePlane(a, ShiftLuma(a, 1), 12*64, 5*64, .33), "partial block noise");
+    }
+
+    private static void TestInvalidReference()
+    {
+        var a = TexturedGray(16);
+        foreach (int algo in new[] { 1, 2, 3 })
+            AssertSeq(RunSession(Smart with { Level=2, ManualAlgo=algo }, 24,
+                new[] { a, DedupGrayFrame.Invalid, a, a, a }, 2, out _),
+                new[] { 0, 1, 2, 4 }, "do not bridge invalid samples");
     }
 
     private static void TestSmartConservativeMissDropsZero()

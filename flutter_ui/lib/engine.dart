@@ -67,6 +67,15 @@ const videoBitrateModeOptions = ['自动', '动态 VBR', '恒定 CBR', '画质�
 const videoGopOptions = ['1 秒', '2 秒', '3 秒', '5 秒', '10 秒'];
 const videoGopValues = [1, 2, 3, 5, 10];
 const videoQualityOptions = ['低', '中', '高', '极高', '自定义'];
+const upscaleQualityOptions = ['高', '极高', '自定义'];
+
+// Quality IDs stay stable in saved forms and native jobs, independent of position.
+int exportQuality(MapData form, int page) {
+  final level = form['export$page'];
+  return level is int && level >= (page == 2 ? 2 : 0) && level <= 3
+      ? level
+      : 2;
+}
 const videoBitratePresets = [
   2000, 4000, 6000, 8000, 12000, 16000, 20000, 30000,
   40000, 50000, 60000, 80000, 100000, 150000,
@@ -161,6 +170,7 @@ const defaultJpegQuality = 92;
 const defaults = <String, dynamic>{
   ..._legacyDefaults,
   'jpegQuality': defaultJpegQuality,
+  'videoSharpen': 0,
   'blurAlgorithm': 0,
   'blurRate': 50,
   'blurBlend': 80,
@@ -213,8 +223,9 @@ MapData restoreOptions(MapData saved) {
     'scale2': (0, 2),
     'jpeg': (0, 1),
     'jpegQuality': (1, 100),
+    'videoSharpen': (0, 100),
     'export1': (0, 3),
-    'export2': (0, 3),
+    'export2': (2, 3),
     'codec1': (0, 3),
     'codec2': (0, 3),
     'codec3': (0, 3),
@@ -353,14 +364,15 @@ MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
           k[0].toUpperCase() + k.substring(1): x[k],
       if (page != 0) ...{
         'VfrMode': 1,
-        'ExportQuality': x['export$page'],
+        'ExportQuality': exportQuality(x, page),
         'VideoCodec': x['codec$page'] ?? 0,
         'VideoBitrateKbps': resolvedVideoBitrateKbps(x, page),
         'VideoBitrateMode': x['bitrateMode$page'] ?? 0,
         'VideoKeyFrameSec': videoGopValues[x['gop$page'] ?? 1],
-        'HighQuality': (x['export$page'] as int) >= 2,
+        'HighQuality': exportQuality(x, page) >= 2,
       },
       if (page == 2) ...{
+        'Sharpen': x['videoSharpen'] ?? 0,
         'UpscaleModel': videoModel(prefs['videoModel']),
         'UpscaleTileSize': videoTiles[x['videoTile'] as int],
         'KeepAudio': x['keepAudio'],

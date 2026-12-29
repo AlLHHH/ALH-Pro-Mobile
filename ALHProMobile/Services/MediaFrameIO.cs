@@ -907,13 +907,14 @@ public static class MediaFrameIO
 
 		public static FrameEncodeSession Open(string? firstFrame, string output, double fps, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, double fpsTimeline = 0.0, (int Std, int Trc, int Rng) decodedTags = default((int Std, int Trc, int Rng)), SKBitmap? firstBitmap = null, byte[]? firstPlanes = null, int width = 0, int height = 0,
 			bool upscale = false, bool preferSoftware = false, int bitrateFloor = 0, bool keepAudio = true,
-			int videoCodec = 0, int bitrateKbps = 0, int bitrateMode = 0, int keyFrameSec = 0, bool localPlayback = false)
+			int videoCodec = 0, int bitrateKbps = 0, int bitrateMode = 0, int keyFrameSec = 0, bool localPlayback = false,
+			int sharpen = 0)
 		{
 			FrameEncodeSession frameEncodeSession = new FrameEncodeSession(output, fps, fpsTimeline);
 			try
 			{
 				frameEncodeSession.OpenCore(firstFrame, exportQuality, audioSource, rotationDegrees, ct, decodedTags, firstBitmap, firstPlanes, width, height, upscale, preferSoftware, bitrateFloor, keepAudio,
-					videoCodec, bitrateKbps, bitrateMode, keyFrameSec, localPlayback);
+					videoCodec, bitrateKbps, bitrateMode, keyFrameSec, localPlayback, sharpen);
 				return frameEncodeSession;
 			}
 			catch
@@ -925,10 +926,10 @@ public static class MediaFrameIO
 
 		private void OpenCore(string? firstFrame, int exportQuality, string? audioSource, int rotationDegrees, CancellationToken ct, (int Std, int Trc, int Rng) decodedTags, SKBitmap? firstBitmap, byte[]? firstPlanes, int width, int height,
 			bool upscale, bool preferSoftware, int bitrateFloor, bool keepAudio,
-			int videoCodec, int bitrateKbps, int bitrateMode, int keyFrameSec, bool localPlayback)
+			int videoCodec, int bitrateKbps, int bitrateMode, int keyFrameSec, bool localPlayback, int sharpen)
 		{
 			ct.ThrowIfCancellationRequested();
-			int quality = VideoExportQuality.Clamp(exportQuality);
+			int quality = upscale ? VideoExportQuality.ForUpscale(exportQuality) : VideoExportQuality.Clamp(exportQuality);
 			videoCodec = VideoExportEncoding.ClampCodec(videoCodec);
 			bitrateKbps = VideoExportEncoding.ClampBitrateKbps(bitrateKbps);
 			bitrateMode = VideoExportEncoding.ClampBitrateMode(bitrateMode);
@@ -940,6 +941,11 @@ public static class MediaFrameIO
 			if (_w <= 0 || _h <= 0 || (long)_w*_h > int.MaxValue/4 ||
 				(firstPlanes != null && (_w != width || _h != height || firstPlanes.Length < _w*_h*3/2)))
 				throw new InvalidOperationException("编码画面尺寸或 I420 首帧长度无效");
+			if (upscale && sharpen > 0)
+			{
+				_luma = VideoLumaFilter.Create(_w, _h, sharpen, PixFastNative.Available);
+				AppDebug.Log($"超分画面增强 · 锐化 {sharpen}%");
+			}
 			if (!string.IsNullOrEmpty(audioSource))
 			{
 				(ColorMat Mat, string Tags) tuple = ProbeColor(audioSource, announce: true, decodedTags);
@@ -1158,7 +1164,7 @@ public static class MediaFrameIO
 						throw new InvalidOperationException("编码器重启后输入布局改变");
 					// A source conversion error is not an encoder failure.
 					buildingSource = true;
-					byte[] firstBytes = BuildFirstFrameBytes(firstDecoded, firstScaled, firstBitmap, firstPlanes);
+					byte[] firstBytes = BuildFirstFrameBytes(firstDecoded, firstScaled, firstBitmap, firstPlanes, ct);
 					_firstReference = new FrameSignature(firstBytes, _w, _h, _semiPlanar);
 					buildingSource = false;
 					int num4;
@@ -1711,7 +1717,16 @@ public static class MediaFrameIO
 				.ThenBy(a => a.Risky).ToList();
 		}
 
-		private byte[] BuildFirstFrameBytes(Bitmap? firstDecoded, SKBitmap? firstScaled, SKBitmap? firstBitmap, byte[]? firstPlanes)
+		private VideoLumaFilter? _luma;
+
+		private byte[] PackBitmap(SKBitmap frame, CancellationToken ct)
+		{
+			_encoderScratch = SkiaToYuv420(frame, _semiPlanar, _mat, _encoderScratch);
+			_luma?.Apply(_encoderScratch, ct);
+			return _encoderScratch;
+		}
+
+		private byte[] BuildFirstFrameBytes(Bitmap? firstDecoded, SKBitmap? firstScaled, SKBitmap? firstBitmap, byte[]? firstPlanes, CancellationToken ct)
 		{
 			if (firstPlanes != null)
 			{
@@ -1719,8 +1734,7 @@ public static class MediaFrameIO
 			}
 			if (firstBitmap != null)
 			{
-				_encoderScratch = SkiaToYuv420(firstScaled ?? firstBitmap, _semiPlanar, _mat, _encoderScratch);
-				return _encoderScratch;
+				return PackBitmap(firstScaled ?? firstBitmap, ct);
 			}
 			if (firstDecoded == null)
 			{
@@ -1801,7 +1815,7 @@ public static class MediaFrameIO
 						try
 						{
 							bmp.Dispose();
-							FeedFrame(() => _encoderScratch = SkiaToYuv420(scaled, _semiPlanar, _mat, _encoderScratch), durations, i2, ct);
+							FeedFrame(() => PackBitmap(scaled, ct), durations, i2, ct);
 						}
 						finally
 						{
@@ -1814,7 +1828,7 @@ public static class MediaFrameIO
 					}
 					using (bmp)
 					{
-						FeedFrame(() => _encoderScratch = SkiaToYuv420(bmp, _semiPlanar, _mat, _encoderScratch), durations, i2, ct);
+						FeedFrame(() => PackBitmap(bmp, ct), durations, i2, ct);
 					}
 				}
 			}
@@ -1945,16 +1959,15 @@ public static class MediaFrameIO
 			{
 				int index = DequeueInputForTail(5000, ct);
 				long pts = _timebase.PeekNextPtsUs();
-				if (!TryQueueDirect(index, frame, pts))
+				if (!TryQueueDirect(index, frame, pts, ct))
 				{
 					// This index is already dequeued. Reuse it on the ByteBuffer fallback.
-					_encoderScratch = SkiaToYuv420(frame, _semiPlanar, _mat, _encoderScratch);
-					QueuePixels(index, _encoderScratch, -1, pts);
+					QueuePixels(index, PackBitmap(frame, ct), -1, pts);
 				}
 				CommitHardwareFrame(_duration, 0, ct);
 				return;
 			}
-			FeedFrame(() => _encoderScratch = SkiaToYuv420(frame, _semiPlanar, _mat, _encoderScratch), _duration, 0, ct);
+			FeedFrame(() => PackBitmap(frame, ct), _duration, 0, ct);
 		}
 
 		private void RememberSecond(ReadOnlySpan<byte> pixels, bool nv12, long pts)
@@ -1963,7 +1976,7 @@ public static class MediaFrameIO
 			_secondPts = pts;
 		}
 
-		private unsafe bool TryQueueDirect(int index, SKBitmap frame, long pts)
+		private unsafe bool TryQueueDirect(int index, SKBitmap frame, long pts, CancellationToken ct)
 		{
 			int size = checked(_w * _h * 3 / 2);
 			using var input = _encoder.GetInputBuffer(index);
@@ -1974,6 +1987,7 @@ public static class MediaFrameIO
 			if (target == 0 || pixels == 0) return false;
 			// Synchronous row workers all finish before ownership returns to MediaCodec.
 			NativePackedYuv(pixels, target, _w, _h, _semiPlanar, _mat, frame.ColorType == SKColorType.Rgba8888);
+			_luma?.Apply(new Span<byte>((void*)target, size), ct);
 			if (_timebase.QueuedFrames == 1)
 				RememberSecond(new ReadOnlySpan<byte>((void*)target, size), _semiPlanar, pts);
 			GC.KeepAlive(frame);

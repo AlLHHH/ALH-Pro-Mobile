@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>图片放大、视频补帧、视频超分与运动模糊。所有功能免费，支持在 Android 手机上离线处理。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.1/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.1">1.2.1 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.2/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.2">1.2.2 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -12,6 +12,21 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/video-dark.png"><img width="24%" src="docs/screenshots/video.png" alt="视频超分与导出质量"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/preferences-dark.png"><img width="24%" src="docs/screenshots/preferences.png" alt="后台运行与主题设置"></picture>
 </p>
+
+## 1.2.2 更新公告
+
+### ALH Frame 补帧算法升级
+- 改进连续运动和快速摇镜时的跟踪，减少字幕撕裂、人物边缘重影和细线闪烁。
+- 「高质量 (ALH)」运动模糊同步升级，减少拖影边缘的扭曲。
+
+### 视频超分 · 双尺度自适应锐化
+- 逐帧强化发丝、字幕和动漫线稿，让细线更分明，笔触更利落。遇到高反差边缘自动减弱锐化，减少白边和锯齿感。
+- 0–100% 自由调节，默认关闭。40% 起强化细线，超过 70% 二次加力，突出更细的纹理。
+- 导出画质保留「高」「极高」和「自定义」，旧设置中的「低」「中」自动调整为「高」。
+
+### 界面与处理响应
+- 液态玻璃底栏采用更柔和的边缘高光，滑动时光线跟随指尖，松手后自然淡出。
+- 缩短部分手机等待硬件检测的时间，改善读取视频信息时的卡顿，支持在等待时取消。
 
 ## 从一张图片或一段短视频开始
 
@@ -34,6 +49,8 @@
 
 - 点击底栏标签切换工具，也可以按住选中胶囊左右拖动。在「设置 → 主题和样式」二级页面选择深浅主题，开关界面动画、液态玻璃、页面横滑、运行日志和隐藏问号提示。页面横滑默认关闭。「处理时削弱界面动效」默认开启，任务结束后恢复原有动效设置。
 - 视频超分默认自动分块并保留原片音频。可选择 128、256、384 或 512 像素的分块上限，实际尺寸会根据模型、设备和可用内存缩小。关闭「保留音频」只输出视频轨道。
+- 视频超分的「画面增强」仅提供锐化，默认关闭，与图片放大的设置分开保存。1% 至 39% 为基础锐化，从 40% 开始逐级增强细线，超过 70% 后力度提升更快，100% 最强。算法会检查线条两侧的对比度，保护斜线和高反差轮廓，并限制亮部和暗部的增幅。高档可能使线条过重，可先从 70% 试起。锐化只处理亮度，无法还原原片缺失的细节。
+- 视频超分的画质可选「高」「极高」或「自定义」。旧设置中的「低」「中」会切换到「高」，已填的自定义码率继续保留。补帧与运动模糊的档位不变。
 - 同一时间只运行一项处理任务。切换工具后，可以先导入素材、调整参数。点击顶部提示即可回到运行页查看进度、日志，或暂停和停止。当前任务结束后，其他工具的「开始处理」自动恢复。
 - 处理期间可更改主题、性能模式等设置。性能模式立即生效，推理设备从下次任务生效。清理缓存和重置设置要等任务结束。
 - 进入设置只显示已有的硬件检测结果。GPU 或 NPU 显示「未检测」时，应用会在需要使用它时再检测。点击「重置推理测速缓存」后，下次处理会按需重新测速。
@@ -69,18 +86,18 @@
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.1 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.2 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
 
 赞助完全自愿。处理成功后偶尔会出现邀请，点「下次再说」可暂停提醒 1 天。成功打开爱发电、保存赞赏码或在前台连续查看赞赏码大图满 5 秒，可暂停提醒 7 天。计数和提醒时间仅保存在本机。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.2.1 大小为 302,361,366 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.2.2 大小为 302,463,766 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `ad9ab7200eff5599f7696b42973d85c9b84c3f662088739bdbae24d19dadcdd9` |
+| APK 文件 | `faa8240207e986a04892cd28822cbe44fc3f62ecbcd6219fb49536f310014413` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

@@ -12,7 +12,9 @@ InferenceHistoryTests.Run(Check);
 MotionExposureTests.Run(Check);
 SupportReminderTests.Run(Check);
 NativeProbeTests.Run(Check);
+await NativeProbeTests.CheckVideoAsync(Check);
 MediaCompatibilityTests.Run(Check);
+VideoLumaTests.Run(Check);
 
 {
     string diskRoot = Directory.CreateTempSubdirectory("alh-disk-test-").FullName;
@@ -967,14 +969,14 @@ Console.WriteLine("PASS anime reconstruction, bounded luma, deterministic 2x/3x/
 Console.WriteLine("PASS anime chroma and ArtCNN DS directional edge recovery");
 // Freeze the same ABI and decision ownership across all packaged targets.
 foreach (var (abi, expectedHash) in new[] {
-    ("arm64-v8a", "019BE373D65FF50125ADD0FE6FE8533B46F0A5D3C400F2C36F2CEE07C9C5267F"),
-    ("armeabi-v7a", "2184BB14976A26A321ADA7E44386E1183DCD7952F13E72D17F2FD61C5C16F913"),
-    ("x86_64", "D68EE1C6C98B7214BC708610F85A869177907D4B3194496956321E8F523063B4")
+    ("arm64-v8a", "1835B6A86EA330938FB77D9AE276C31B4D9D040D09E9F06E494F381511F80EAB"),
+    ("armeabi-v7a", "8AE6BC6BE5FC73C5FB377B0122FC5E0CB78C39D4B85444216FE4E23122CEFD19"),
+    ("x86_64", "697B9E3A7AADEF099069EC4C0E4B42A9134EB2116CBEE8CB10B54A1F6853C886")
 })
 {
     var lib = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhift.so"));
     Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5.1 library " + abi);
-    Check(lib.AsSpan().IndexOf("alhift-5.1+gc826cc87+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
+    Check(lib.AsSpan().IndexOf("alhift-5.1+g83c733a7+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
 }
 string flow = Service("AlhFlowService");
 Check(flow.Contains("AlhV2FlagDedupOff = 1 << 1") &&
@@ -1850,6 +1852,12 @@ Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit m
           VideoExportQuality.Resolve(2, false, false, false) == 2 && VideoExportQuality.Resolve(2, true, false, true) == 1,
         "Export quality resolves new JSON, legacy archives and old callers");
     string model = Service("VideoJobModels");
+    Check(VideoExportQuality.ForUpscale(0) == 2 && VideoExportQuality.ForUpscale(1) == 2 &&
+          VideoExportQuality.ForUpscale(2) == 2 && VideoExportQuality.ForUpscale(3) == 3 &&
+          model.Contains("Kind == VideoJobKind.Upscale ? VideoExportQuality.ForUpscale") &&
+          Service("VideoService").Contains("Upscale ? VideoExportQuality.ForUpscale") &&
+          Service("MediaFrameIO").Contains("upscale ? VideoExportQuality.ForUpscale"),
+          "Only SR jobs migrate legacy low/medium to high throughout encoding");
     Check(model.Contains("public int ExportQuality") && model.Contains("public bool HighQuality") &&
           model.Contains("VideoExportQuality.Resolve(") && model.Contains("videoOptions.ExportQuality = ExportQuality") &&
           model.Contains("导出质量 {VideoExportQuality.Name(ExportQuality)}") &&
@@ -1928,8 +1936,12 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           AdrenoTilePolicy.Identify("QTI SM9150", "") == AdrenoClass.High,
           "AdrenoTilePolicy recognizes next-gen Snapdragon/Adreno high tier");
     string pixfast = File.ReadAllText(Path.Combine("ALHProMobile", "Native", "pixfast", "alh_pixfast.c"));
-    Check(pixfast.Contains("load_bgra4_u16") &&
-          pixfast.Contains("2026-12-25-neon-v2") &&
+    Check(pixfast.Contains("uint32_t raw;") &&
+          pixfast.Contains("memcpy(&raw, p, sizeof(raw))") &&
+          pixfast.Contains("load_bgra4_u16(p00)") &&
+          pixfast.Contains("load_bgra4_u16(p01)") &&
+          pixfast.Contains("load_bgra4_u16(p10)") &&
+          pixfast.Contains("load_bgra4_u16(p11)") &&
           !pixfast.Contains("vld1_u8(p00)") &&
           !pixfast.Contains("vld1_u8(p01)") &&
           !pixfast.Contains("vld1_u8(p10)") &&
@@ -2158,10 +2170,20 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           !initialState.Contains("Warmup") && !initialState.Contains("ReadHardwareInfo(") &&
           !initialState.Contains("NativeProbe.Has") && !initialState.Contains("VulkanDeviceCount"),
           "Flutter startup reports untested devices without loading optional engines or GPU/NPU drivers");
+    var commandStart = endpoint.IndexOf("case \"start\":", StringComparison.Ordinal);
+    var commandEnd = endpoint.IndexOf("private static object ReadHardwareInfo()", StringComparison.Ordinal);
+    var startCommand = endpoint[commandStart..commandEnd];
+    Check(!startCommand.Contains("NativeProbe.Ready") && !startCommand.Contains("NativeProbe.RequireNcnn")
+          && !startCommand.Contains("WarmupVulkan") && !startCommand.Contains("WarmupNpuProbeAsync")
+          && startCommand.Contains("Task.Run(() => RunAsync("), "No driver work on the command queue");
+    Check(endpoint.Contains("job.SourceInfo = meta;") && Service("VideoJobModels").Contains("videoOptions.SourceInfo = SourceInfo;")
+          && Service("VideoService").Contains("prepared.Path == input")
+          && !Service("VideoJobRunner").Contains("ProbeDurationMs(outputPath)"),
+          "Reuse the same prepared source only, avoid redundant output reads");
     var readStart = endpoint.IndexOf("private static object ReadHardwareInfo()", StringComparison.Ordinal);
     var readEnd = endpoint.IndexOf("private static object ReadSettings()", readStart, StringComparison.Ordinal);
     var readHardware = endpoint[readStart..readEnd];
-    Check(readHardware.Contains("NcnnCpu.CachedVulkanDeviceCount") &&
+    Check(readHardware.Contains("NcnnCpu.VulkanSnapshot()") &&
           readHardware.Contains("NativeProbe.TryGetNpuSnapshot()") &&
           !readHardware.Contains("WarmupVulkan(") && !readHardware.Contains("WarmupNpuProbeAsync(") &&
           !readHardware.Contains("VulkanDeviceCount()") &&
@@ -2175,7 +2197,7 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           resetHardware.Contains("NcnnCpu.ResetVulkanDeviceCount()") &&
           !resetHardware.Contains("WarmupVulkan(") && !resetHardware.Contains("WarmupNpuProbeAsync(") &&
           !resetHardware.Contains("RefreshNpuProbe(") &&
-          endpoint.Contains("NativeProbe.WarmupNpuProbeAsync();") && endpoint.Contains("WarmupVulkan();"),
+          endpoint.Contains("NativeProbe.WarmupNpuProbeAsync();") && endpoint.Contains("NcnnCpu.WarmupVulkan();"),
           "Cache reset leaves discovery to processing, with auto batch warmup intact");
     Check(endpoint.Contains("\"backend\" => 3") &&
           endpoint.Contains("Value(3)") &&

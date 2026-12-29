@@ -244,6 +244,29 @@ void main() {
     expect(d.showChanges, isFalse);
     expect(find.byType(UpdateDialog), findsNothing);
   });
+  testWidgets('1.2.2 leads with ALH Frame on first launch and in previews', (
+    t,
+  ) async {
+    const title = 'ALH Frame 补帧算法升级';
+    final notes = installedNotes('1.2.2');
+    expect(notes, startsWith('### $title'));
+    expect(previewText(notes), startsWith(title));
+    expect(notes, contains('高质量 (ALH)'));
+    expect(notes, contains('视频超分 · 双尺度自适应锐化'));
+    expect(notes, contains('0–100% 自由调节'));
+    expect(notes, contains('超过 70% 二次加力'));
+    expect(stable('v1.2.2').newerThan('1.2.1'), isTrue);
+    final d = UpdateDevice()
+      ..version = '1.2.2'
+      ..showChanges = true
+      ..release = stable('v1.2.1');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.2'), findsOneWidget);
+    expect(find.textContaining(title, findRichText: true), findsWidgets);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+    expect(find.byType(UpdateDialog), findsNothing);
+  });
   testWidgets('1.1.4 shows its own local notes before GitHub catches up', (
     t,
   ) async {
@@ -919,6 +942,9 @@ void main() {
     await launch(t, d);
     await tap(t, '视频超分');
     await tap(t, '选择视频');
+    // Scroll the 360×780 viewport until the lazy list builds the submit row.
+    await t.drag(find.text('超分模型'), const Offset(0, -300));
+    await t.pumpAndSettle();
     await tap(t, '开始处理');
     expect(d.processing, true);
     d.pending!.complete(d.release);

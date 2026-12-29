@@ -31,10 +31,10 @@ class Device extends FakeEngine {
 
 void main() {
   test(
-    'four export levels persist per tool and old options migrate to high',
+    'export levels persist per tool and only upscale retires low and medium',
     () {
       final api = Device();
-      for (final page in [1, 2]) {
+      for (final page in [1, 2, motionBlurPage]) {
         for (final level in [null, -1, 0, 1, 2, 3, 4, 'bad']) {
           final values = restoreOptions({
             'high$page': 0,
@@ -42,12 +42,18 @@ void main() {
             'export$page': level,
           });
           final job = snapshot(page, api.prefs, values, [])['spec'];
-          final expected = level is int && level >= 0 && level <= 3 ? level : 2;
+          final expected =
+              level is int && level >= (page == 2 ? 2 : 0) && level <= 3
+              ? level
+              : 2;
+          expect(values['export$page'], expected);
           expect(job['ExportQuality'], expected);
           expect(job['HighQuality'], expected >= 2);
           expect(job['VfrMode'], 1);
           expect(values.containsKey('vfr$page'), isFalse);
-          expect(values['export${3 - page}'], 2);
+          for (final other in [1, 2, motionBlurPage]) {
+            if (other != page) expect(values['export$other'], 2);
+          }
         }
       }
     },
@@ -70,6 +76,60 @@ void main() {
     expect(t.takeException(), isNull);
   }
 
+  testWidgets('去重复帧开关有独立的无障碍名称，开关状态传入补帧任务', (t) async {
+    final api = await start(t, height: 1100);
+    await tap(t, '视频补帧');
+    final toggle = find.bySemanticsLabel('去重复帧');
+    expect(toggle, findsOneWidget);
+    for (final enabled in [true, false]) {
+      await t.tap(toggle);
+      await t.pumpAndSettle();
+      await t.pump(const Duration(milliseconds: 300));
+      expect(find.text('智能检测'), enabled ? findsOneWidget : findsNothing);
+      final saved = restoreOptions(api.last['extra']);
+      expect(snapshot(1, api.prefs, saved, [])['spec']['Dedup'], enabled);
+    }
+  });
+
+  testWidgets(
+    '超分独立保存增强强度，画质切换与补帧互不影响',
+    (t) async {
+      final api = await start(t, height: 960);
+      await tap(t, '视频超分');
+      expect(find.text('视频码率'), findsOneWidget);
+      expect(t.getSize(find.text('视频码率')).height, lessThan(32));
+      expect(find.text('低'), findsNothing);
+      expect(find.text('中'), findsNothing);
+      expect(find.text('高'), findsOneWidget);
+      expect(find.text('极高'), findsOneWidget);
+      expect(find.text('自定义'), findsOneWidget);
+      await tap(t, '极高');
+      await tap(t, '高');
+      await tap(t, '画面增强');
+      expect(find.text('降噪'), findsNothing);
+      expect(find.text('轻度'), findsNothing);
+      expect(find.byKey(const ValueKey('videoDenoise')), findsNothing);
+      final sharpen = find.byKey(const ValueKey('videoSharpen'));
+      final slider = find.descendant(of: sharpen, matching: find.byType(Slider));
+      expect(t.widget<Slider>(slider).value, 0);
+      await t.tap(slider);
+      await t.pumpAndSettle();
+      await t.pump(const Duration(milliseconds: 300));
+      final saved = restoreOptions(api.last['extra']);
+      expect(saved['videoSharpen'], greaterThan(0));
+      expect(saved.containsKey('videoDenoise'), isFalse);
+      expect(saved['export2'], 2);
+      expect(saved['sharpen'], 0);
+      expect(saved['denoise'], 0);
+      final spec = snapshot(2, api.prefs, saved, [])['spec'];
+      expect(spec['Sharpen'], saved['videoSharpen']);
+      expect(spec.containsKey('Denoise'), isFalse);
+      await tap(t, '视频补帧');
+      expect(find.byKey(const ValueKey('videoSharpen')), findsNothing);
+      expect(find.text('低'), findsOneWidget);
+      expect(find.text('中'), findsOneWidget);
+    },
+  );
   testWidgets(
     'appearance opens its own page, updates immediately and preserves return navigation',
     (t) async {

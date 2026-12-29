@@ -33,6 +33,7 @@ public static partial class VideoService
 		public double UpscaleScale { get; set; } = 2.0;
 
 		internal VideoUpscalePlan? UpscalePlan { get; set; }
+		internal VideoSourceInfo? SourceInfo { get; set; }
 
 		/// <summary>-1 = 沿用设置里的「视频模型」;0/1 = 该作业指定模型。补帧作业固定为 -1。</summary>
 		public int UpscaleModel { get; set; } = -1;
@@ -57,8 +58,6 @@ public static partial class VideoService
 		public bool SceneCutEnabled { get; set; } = true;
 
 		public int SceneCut { get; set; } = 40;
-
-		public int Denoise { get; set; }
 
 		public int Sharpen { get; set; }
 
@@ -128,14 +127,14 @@ public static partial class VideoService
 		/// <summary>导出质量:0 低 / 1 中 / 2 高 / 3 极高;默认高。</summary>
 		public int ExportQuality
 		{
-			get => _exportQuality;
+			get => Upscale ? VideoExportQuality.ForUpscale(_exportQuality) : _exportQuality;
 			set => _exportQuality = VideoExportQuality.Clamp(value);
 		}
 
 		/// <summary>旧版两档开关(兼容非 Flutter 调用):true = 高,false = 中(旧标准)。</summary>
 		public bool HighQuality
 		{
-			get => VideoExportQuality.IsHigh(_exportQuality);
+			get => VideoExportQuality.IsHigh(ExportQuality);
 			set => _exportQuality = VideoExportQuality.FromLegacy(value);
 		}
 
@@ -143,7 +142,7 @@ public static partial class VideoService
 		{
 			get
 			{
-				if (Denoise <= 0 && Sharpen <= 0 && Clarity <= 0 && Unsharp <= 0 && Dehaze <= 0 && Detail <= 0)
+				if (Sharpen <= 0 && Clarity <= 0 && Unsharp <= 0 && Dehaze <= 0 && Detail <= 0)
 				{
 					return Deblur > 0;
 				}
@@ -625,27 +624,18 @@ public static partial class VideoService
 		bool releaseLargeRife = false;
 		try
 		{
-			srcFps = 30.0;
-			srcDur = 0.0;
-			(int w, int h) tuple2 = MediaFrameIO.ProbeSize(input, out long trackDurationUs);
-			try
-			{
-				(double, double) obj3 = await ProbeMediaAsync(input, trackDurationUs).ConfigureAwait(continueOnCapturedContext: false);
-				double item = obj3.Item1;
-				double item2 = obj3.Item2;
-				srcDur = item;
-				if (item2 > 0.0)
-				{
-					srcFps = item2;
-				}
-				AppDebug.Log($"探测: 时长 {item:0.#} 秒 · 源帧率 {srcFps:0.#}fps");
-				progress?.Report((1, $"视频 {item:0.#} 秒 · {srcFps:0.#}fps"));
-			}
-			catch (System.Exception ex)
-			{
-				AppDebug.Log("探测失败: " + ex.Message);
-				progress?.Report((1, ""));
-			}
+			progress?.Report((0, "正在读取视频信息"));
+			var info = opt.SourceInfo is { } prepared && prepared.Path == input
+				? prepared
+				: await ProbeSourceAsync(input, opt.VideoBitrateKbps <= 0 && VideoExportQuality.IsHigh(opt.ExportQuality), ct)
+					.ConfigureAwait(false);
+			ct.ThrowIfCancellationRequested();
+			srcFps = info.Fps;
+			srcDur = info.Duration;
+			var tuple2 = (w: info.Width, h: info.Height);
+			long trackDurationUs = info.TrackDurationUs;
+			AppDebug.Log($"探测: 时长 {srcDur:0.#} 秒 · 源帧率 {srcFps:0.#}fps");
+			progress?.Report((1, $"视频 {srcDur:0.#} 秒 · {srcFps:0.#}fps"));
 			int upModel = ((opt.UpscaleModel >= 0) ? VideoUpscalePolicy.Model(opt.UpscaleModel) : UpscaleService.VideoModelIndex);
 			var target = opt.Upscale
 				? ResolveUpscale(opt, tuple2.w, tuple2.h, Math.Max(1, (int)Math.Round(srcFps)), upModel) : null;
@@ -658,9 +648,9 @@ public static partial class VideoService
 			}
 			long num = FreeBytes();
 			int probeBatch = ChooseBatchFrames(px, item3, opt, num, out _);
-			totalEst = MediaFrameIO.ProbeFrameCount(input, srcFps);
+			totalEst = info.FrameCount;
 			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || opt.Blur.HasValue || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
-				? MediaFrameIO.SourceBitrate(input, srcDur) : 0;
+				? info.Bitrate : 0;
 			int bitrateFloor = opt.Interpolate
 				? VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality)
 				: VideoExportQuality.UpscaleFloor(sourceBits, px, item3, Math.Max(1, (int)Math.Round(srcFps)), opt.ExportQuality);
@@ -685,7 +675,7 @@ public static partial class VideoService
 			else if (opt.HasEnhance && Math.Max(srcW, srcH) > UpscaleService.VideoMaxSourceSide)
 				throw new InvalidOperationException($"增强输入长边超过 {UpscaleService.VideoMaxSourceSide}px，请先调整原片。");
 			fpsTimeline = opt.Interpolate ? srcFps * opt.InterpFactor : srcFps;
-			rotDeg = MediaFrameIO.ReadRotationDegrees(input);
+			rotDeg = info.Rotation;
 
 			if (Math.Abs(fpsTimeline - (double)outFps) > 0.05)
 			{
@@ -898,7 +888,8 @@ public static partial class VideoService
 					target != null, target?.SoftwareHevc == true, bitrateFloor, keepAudio: opt.KeepAudio,
 					videoCodec: opt.VideoCodec, bitrateKbps: opt.VideoBitrateKbps,
 					bitrateMode: opt.VideoBitrateMode, keyFrameSec: opt.VideoKeyFrameSec,
-					localPlayback: target?.LocalPlayback == true);
+					localPlayback: target?.LocalPlayback == true,
+					sharpen: opt.Sharpen);
 				enc.FeedBorrowed(frame.Bitmap, frame.Planes, packet.Duration, packet.Last, token,
 					packet.RepeatOutput, packet.CacheOutput);
 				msEncode += Ms(started);
@@ -1150,12 +1141,17 @@ public static partial class VideoService
 					}
 					int slots = span.Slots;
 					SubmitEmit(a, span.Duration(0), false, pairedUpscale ? b : null);
-					if (slots == 1) return;
+					if (slots == 1)
+					{
+						if (useAlh) AlhFlowService.BreakSequence();
+						return;
+					}
 					bool cut = !span.Hold && opt.SceneCutEnabled && StreamCut(a, b, opt.SceneCut / 100.0, history);
 					if (cut) cutPairs++;
 					// Exact duplicates require no optical flow, but still own every output timestamp.
 					if (span.Hold || cut || a.SamePixels(b))
 					{
+						if (useAlh) AlhFlowService.BreakSequence();
 						for (int i = 1; i < slots; i++) SubmitEmit(a, span.Duration(i), false);
 						return;
 					}
@@ -1211,6 +1207,7 @@ public static partial class VideoService
 					// Exceptional ALH spans can exceed the native 64 MiB output cap.
 					if (useAlh)
 					{
+						AlhFlowService.BreakSequence();
 						var fallback = RifeService.PlanForRun(a.W, a.H);
 						long conversion = checked((long)a.W * a.H * ((a.Planes == null ? 0 : 4) + (b.Planes == null ? 0 : 4)));
 						MemoryGuard.Require(checked(conversion + (releaseLargeRife ? fallback.Budget / 4 : fallback.Budget)), "ALH 转 RIFE");
@@ -1442,7 +1439,13 @@ public static partial class VideoService
 				{
 				}
 				double num45 = emittedDur;
-				long num46 = MediaFrameIO.ProbeDurationMs(output);
+				long num46 = 0;
+				try
+				{
+					num46 = await VideoProbe.RunAsync(() => MediaFrameIO.ProbeDurationMs(output), ct, 2000)
+						.ConfigureAwait(false);
+				}
+				catch (System.TimeoutException) { AppDebug.LogD("成片时长读取超时，使用已编码时间轴统计"); }
 				if (num46 > 0)
 				{
 					num45 = (double)num46 / 1000.0;
@@ -1613,7 +1616,7 @@ public static partial class VideoService
 			string value2 = text;
 			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o) + ")") : "关");
 			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去除重复帧 {value2}";
-			string text2 = (o.HasEnhance ? ($" · 降噪 {((o.Denoise == 0) ? "关" : ((o.Denoise == 1) ? "弱" : ((o.Denoise == 2) ? "中" : "强")))} · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
+			string text2 = (o.HasEnhance ? ($" · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
 			string text3 = "MP4 导出质量 " + VideoExportQuality.Name(o.ExportQuality)
 				+ $" · 编码格式 {VideoExportEncoding.CodecName(o.VideoCodec)} · 目标码率 {VideoExportEncoding.BitrateName(o.VideoBitrateKbps)}"
 				+ $" · 码率模式 {VideoExportEncoding.BitrateModeName(o.VideoBitrateMode)} · 关键帧间隔 {VideoExportEncoding.KeyFrameSecName(o.VideoKeyFrameSec)}";
@@ -1631,64 +1634,69 @@ public static partial class VideoService
 		}
 	}
 
+	internal static Task<VideoSourceInfo> ProbeSourceAsync(string input, bool readBitrate, CancellationToken ct)
+		=> VideoProbe.RunAsync(() =>
+		{
+			var size = MediaFrameIO.ProbeSize(input, out long trackDurationUs);
+			ct.ThrowIfCancellationRequested();
+			var meta = ReadMetadata(input, trackDurationUs, ct);
+			ct.ThrowIfCancellationRequested();
+			if (meta.fps <= 0) AppDebug.Log("⚠ 无法读取源帧率，按 30 fps 处理，输出节奏可能与原片不同");
+			double fps = meta.fps > 0 ? meta.fps : 30;
+			int count = meta.frames > 0 ? meta.frames :
+				(int)Math.Clamp(Math.Round(meta.dur * fps), 0, int.MaxValue);
+			return new VideoSourceInfo(input, size.w, size.h, trackDurationUs, meta.dur, fps, count,
+				meta.rotation, readBitrate ? MediaFrameIO.SourceBitrate(input, meta.dur) : 0);
+		}, ct);
+
 	public static async Task<(double dur, double fps)> ProbeMediaAsync(string input, long trackDurationUs = 0)
 	{
+		var meta = await VideoProbe.RunAsync(() => ReadMetadata(input, trackDurationUs, CancellationToken.None),
+			CancellationToken.None).ConfigureAwait(false);
+		return (meta.dur, meta.fps);
+	}
+
+	private static (double dur, double fps, int frames, int rotation) ReadMetadata(
+		string input, long trackDurationUs, CancellationToken ct)
+	{
+		double duration = Math.Max(0, trackDurationUs) / 1000000.0;
+		double fps = 0;
+		int frames = 0, rotation = 0;
 		try
 		{
-			return await Task.Run(delegate
+			using var reader = new MediaMetadataRetriever();
+			try
 			{
-				MediaMetadataRetriever mediaMetadataRetriever = new MediaMetadataRetriever();
-				try
-				{
-					mediaMetadataRetriever.SetDataSource(input);
-					double result;
-					double num = (double.TryParse(mediaMetadataRetriever.ExtractMetadata(MetadataKey.Duration), out result) ? (result / 1000.0) : 0.0);
-					// Capture rate can differ from playback rate. Audio priming also extends
-					// the container, so use the video track length for source cadence.
-					if (trackDurationUs > 0) num = trackDurationUs / 1000000.0;
-					double num2 = 0.0;
-					string text = mediaMetadataRetriever.ExtractMetadata(MetadataKey.CaptureFramerate);
-					if (text != null && double.TryParse(text, out var result2) && result2 > 0.0)
-					{
-						num2 = result2;
-					}
-					if (num > 0.0 && OperatingSystem.IsAndroidVersionAtLeast(28))
-					{
-						string text2 = mediaMetadataRetriever.ExtractMetadata(MetadataKey.VideoFrameCount);
-						if (text2 != null && int.TryParse(text2, out var result3) && result3 > 0)
-						{
-							double num3 = (double)result3 / num;
-							if (num3 >= 1.0 && num3 <= 480.0)
-							{
-								num2 = num3;
-							}
-						}
-					}
-					if (num2 <= 0.0)
-					{
-						double num4 = MediaFrameIO.ProbeFpsFromDeltas(input);
-						if (num4 > 0.0)
-						{
-							num2 = num4;
-							AppDebug.LogD($"帧率兜底 ③:由 PTS 间隔中位数推得 {num2:0.#}fps");
-						}
-					}
-					if (num2 <= 0.0)
-					{
-						AppDebug.Log("⚠ 无法读取源帧率，按 30 fps 处理，输出节奏可能与原片不同");
-					}
-					return (dur: num, fps: num2);
-				}
-				finally
-				{
-					mediaMetadataRetriever.Release();
-				}
-			}).ConfigureAwait(continueOnCapturedContext: false);
+				reader.SetDataSource(input);
+				ct.ThrowIfCancellationRequested();
+				// Video track duration excludes audio priming. Read rotation, rate and
+				// frame count through the same retriever instead of reopening the file.
+				if (duration <= 0 && long.TryParse(reader.ExtractMetadata(MetadataKey.Duration), out long ms))
+					duration = Math.Max(0, ms) / 1000.0;
+				if (int.TryParse(reader.ExtractMetadata(MetadataKey.VideoRotation), out int degrees))
+					rotation = (degrees % 360 + 360) % 360;
+				if (OperatingSystem.IsAndroidVersionAtLeast(28))
+					int.TryParse(reader.ExtractMetadata(MetadataKey.VideoFrameCount), out frames);
+				if (duration > 0 && frames / duration is >= 1 and <= 480)
+					fps = frames / duration;
+				else if (double.TryParse(reader.ExtractMetadata(MetadataKey.CaptureFramerate),
+					System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
+					out double capture) && capture is > 0 and <= 480)
+					fps = capture;
+			}
+			finally { reader.Release(); }
 		}
-		catch
+		catch (System.Exception ex) when (ex is not OperationCanceledException)
 		{
-			return (dur: 0.0, fps: 0.0);
+			AppDebug.LogD("视频元数据读取失败，尝试时间戳：" + ex.GetType().Name);
 		}
+		ct.ThrowIfCancellationRequested();
+		if (fps <= 0)
+		{
+			double estimate = MediaFrameIO.ProbeFpsFromDeltas(input);
+			if (estimate is > 0 and <= 480) fps = estimate;
+		}
+		return (duration, fps, frames, rotation);
 	}
 
 	public static bool DetectVfr(string input)

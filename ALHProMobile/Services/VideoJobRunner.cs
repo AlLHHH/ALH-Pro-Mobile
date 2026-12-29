@@ -88,8 +88,8 @@ public static class VideoJobRunner
 		}
 		// ProcessAsync commits by renaming a validated temporary output.
 		long length = new FileInfo(outputPath).Length;
-		long num = MediaFrameIO.ProbeDurationMs(outputPath);
-		AppDebug.Log($"{spec.KindName}作业完成 · {AppDebug.SizeText(length)}" + ((num > 0) ? $" · {num / 1000.0:0.###} 秒" : ""));
+		// VideoService already recorded duration. Do not reopen a committed file for logging.
+		AppDebug.Log($"{spec.KindName}作业完成 · {AppDebug.SizeText(length)}");
 	}
 
 	public static string DefaultOutputPath(VideoJobSpec spec, string jobId)

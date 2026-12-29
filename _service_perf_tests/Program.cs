@@ -631,7 +631,7 @@ namespace ALHProMobile.Services {{
 
         // 保留网络期间命中缓存即提前 return，不进入 GPU 探测/建网；这正是“少一次 ResetSession 就少一轮探测”的代码依据。
         var getRunner = Method(ups, "GetRunnerAsync");
-        int upCached = Math.Min(IndexOf(getRunner, "if (_runnerX2 != null && _runnerX2Key == runnerKey)"), IndexOf(getRunner, "else if (_runner != null && _runnerKey == runnerKey)"));
+        int upCached = Math.Min(IndexOf(getRunner, "if (_runnerX2 != null && _runnerX2Key == runnerKey && !_runnerX2.NeedsReselect)"), IndexOf(getRunner, "else if (_runner != null && _runnerKey == runnerKey && !_runner.NeedsReselect)"));
         int upProbe = IndexOf(getRunner, "GpuQualify.MakeInput(num, num)");
         Assert(upCached > 0 && upProbe > upCached, "超分 GetRunnerAsync 未在探测前命中缓存");
         var getNcnn = Method(rife, "GetNcnn");

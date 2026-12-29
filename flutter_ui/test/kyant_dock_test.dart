@@ -52,6 +52,7 @@ void main() {
                 pressure: progress,
                 bend: bend,
                 dark: false,
+                labels: const Text('固定文字'),
                 fallback: const ColoredBox(key: fallback, color: Colors.blue),
               ),
             ),
@@ -96,9 +97,16 @@ void main() {
     expect(frames.single['page'].length, 320 * 84 * 4);
     expect(frames.single['page'].take(4), [244, 67, 54, 255]);
     expect(frames.single['symbols'].length, 640 * 168 * 4);
+    expect(find.text('固定文字'), findsOneWidget);
+    final labelPosition = t.getCenter(find.text('固定文字'));
+    final pixels = frames.single['symbols'] as List<int>;
+    expect(pixels.any((c) => c != 0), isTrue);
+    // At 2x density the icons end at y=92, the text row starts below.
+    expect(pixels.skip(96 * 640 * 4).every((c) => c == 0), isTrue);
     await t.pumpWidget(fixture(progress: .8, x: 95));
     await drain(t, () => frames.length >= 2);
     expect(frames.last['x'], 95);
+    expect(t.getCenter(find.text('固定文字')), labelPosition);
     expect(frames.last['pressure'], .8);
     expect(frames.last.containsKey('symbols'), isFalse);
     expect(frames.last.containsKey('page'), isFalse);

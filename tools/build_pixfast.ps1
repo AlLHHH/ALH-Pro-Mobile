@@ -17,6 +17,7 @@ $targets = @(
 
 $exports = @(
     'alh_pix_build_tag',
+    'alh_adaptive_luma',
     'alh_yuv_rows_to_bgra',
     'alh_bgra_rows_to_yuv420',
     'alh_resize_bgra_rows',
@@ -52,14 +53,14 @@ foreach ($t in $targets) {
     $badAlign = $loads | Where-Object { $_ -notmatch '0x4000\s*$' -and $_ -notmatch '0x10000\s*$' }
     if ($badAlign) { throw "$($t.Abi) LOAD alignment is not >= 16KB: $badAlign" }
 
-    # Verify all 6 exported symbols
+    # Verify every required export
     $syms = (& $nm -D --defined-only $outSo) -join "`n"
     foreach ($sym in $exports) {
         if ($syms -notmatch "\b$sym\b") {
             throw "Missing export '$sym' in $($t.Abi)"
         }
     }
-    Write-Host "Exports OK (6/6)"
+    Write-Host "Exports OK ($($exports.Count)/$($exports.Count))"
 }
 
 Write-Host "ALL ABIs built and verified."

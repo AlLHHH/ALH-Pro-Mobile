@@ -33,6 +33,7 @@ internal sealed class MotionBlurRenderer
         convertedNext = false;
         if (right == null)
         {
+            if (settings.HighQuality) AlhFlowService.BreakSequence();
             exposure.Finish(a, output, token);
             return;
         }

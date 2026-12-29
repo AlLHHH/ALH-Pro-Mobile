@@ -1,5 +1,6 @@
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ALHProMobile.Services;
 
@@ -12,7 +13,10 @@ internal static class NcnnCpu
 	private static int _big = -1;
 
 	private static int _emulatorVulkan = -1;
-	private static volatile int _deviceCount = -1;
+	private static readonly object VulkanGate = new();
+	private static Task<int>? _discovery;
+	private static long _deadline;
+	private static bool _reportedTimeout;
 
 	/// <summary>
 	/// Android 模拟器上的 ncnn Vulkan 已知不稳定（SwiftShader/透传驱动会在建网/推理时挂起甚至带崩模拟器进程，
@@ -79,30 +83,77 @@ internal static class NcnnCpu
 		return _big;
 	}
 
-	/// <summary>非阻塞读取已缓存的 Vulkan 设备数（-1 表示尚未探测完成）。</summary>
-	public static int CachedVulkanDeviceCount => IsEmulatorVulkanBlocked ? 0 : _deviceCount;
-
-	// Only called from the idle backend-cache reset. Leave discovery to a job.
-	internal static void ResetVulkanDeviceCount() => _deviceCount = -1;
-
-	public static int VulkanDeviceCount()
+	// Enumerating devices touches the vendor loader, but performs no model
+	// inference or OpenMP work. Never queue it ahead of CPU inference.
+	private static int DiscoverVulkan()
 	{
-		if (IsEmulatorVulkanBlocked) return 0;
-		int count = _deviceCount;
-		if (count >= 0) return count;
 		try
 		{
 			NativeProbe.RequireNcnn();
-			return InferenceThread.Invoke(() =>
-			{
-				if (_deviceCount < 0) _deviceCount = NcnnNative.ncnn_get_gpu_count();
-				return _deviceCount;
-			});
+			return NcnnNative.ncnn_get_gpu_count();
 		}
 		catch (Exception ex)
 		{
-			AppDebug.Log("⚠ ncnn Vulkan 设备数读取失败:" + ex.Message.Split('\n')[0]);
+			AppDebug.Log("⚠ Vulkan 设备探测失败：" + ex.GetType().Name);
 			return -1;
 		}
+	}
+
+	private static Task<int> StartDiscovery()
+	{
+		// Caller holds VulkanGate. Only one deadline, including batch warmup.
+		if (_discovery != null) return _discovery;
+		_deadline = Environment.TickCount64 + 1500;
+		_reportedTimeout = false;
+		return _discovery = Task.Factory.StartNew(DiscoverVulkan, CancellationToken.None,
+			TaskCreationOptions.LongRunning, TaskScheduler.Default);
+	}
+
+	internal static void WarmupVulkan()
+	{
+		if (!IsEmulatorVulkanBlocked)
+			lock (VulkanGate) StartDiscovery();
+	}
+
+	internal static (int Count, bool Started, bool Pending, bool TimedOut) VulkanSnapshot()
+	{
+		if (IsEmulatorVulkanBlocked) return (0, true, false, false);
+		lock (VulkanGate)
+		{
+			if (_discovery == null) return (-1, false, false, false);
+			if (_discovery.IsCompleted)
+				return (_discovery.IsCompletedSuccessfully ? _discovery.Result : -1, true, false, false);
+			bool late = Environment.TickCount64 >= _deadline;
+			return (-1, true, !late, late);
+		}
+	}
+
+	public static int CachedVulkanDeviceCount => VulkanSnapshot().Count;
+
+	internal static void ResetVulkanDeviceCount()
+	{
+		lock (VulkanGate)
+			if (_discovery is { IsCompleted: true }) _discovery = null;
+	}
+
+	public static int VulkanDeviceCount(CancellationToken ct = default)
+	{
+		ct.ThrowIfCancellationRequested();
+		if (IsEmulatorVulkanBlocked) return 0;
+		Task<int> task;
+		int wait;
+		lock (VulkanGate)
+		{
+			task = StartDiscovery();
+			wait = (int)Math.Max(0L, _deadline - Environment.TickCount64);
+		}
+		if (task.IsCompleted || task.Wait(wait, ct)) return task.GetAwaiter().GetResult();
+		lock (VulkanGate)
+		{
+			if (_reportedTimeout || _discovery != task) return -1;
+			_reportedTimeout = true;
+		}
+		AppDebug.Log("⚠ Vulkan 探测超过 1.5 秒，先使用其他后端，探测结果返回后可复用");
+		return -1;
 	}
 }

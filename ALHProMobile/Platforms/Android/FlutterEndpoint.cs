@@ -38,7 +38,6 @@ public sealed class FlutterEndpoint : ContentProvider
     private const string ExtraKey = "flutter_options_v1";
     private const string PendingKey = "flutter_next_task_v1";
     private static long logStart;
-    private static volatile Task<int> vulkanWarmup;
     private static bool Busy => active!=null || JobHost.Busy || VideoJobQueue.HasWork || VideoService.HasActiveRun ||
         UpscaleService.AnyInFlight || RifeService.AnyInFlight;
 
@@ -218,11 +217,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 {
                     int cleared = UpscaleService.ClearBackendCaches() + RifeService.ClearBackendCache();
                     NativeProbe.ResetNpuProbe();
-                    if (vulkanWarmup is not { IsCompleted: false })
-                    {
-                        vulkanWarmup = null;
-                        NcnnCpu.ResetVulkanDeviceCount();
-                    }
+                    NcnnCpu.ResetVulkanDeviceCount();
                     return new {
                         cleared,
                         hardware = ReadHardwareInfo()
@@ -256,15 +251,6 @@ public sealed class FlutterEndpoint : ContentProvider
                         _ = p.GetProperty("photoModel").GetInt32();
                         _ = p.GetProperty("repair").GetInt32();
                     }
-                    if(!NativeProbe.Ready(out var why)) throw new InvalidOperationException(why);
-                    // Overlap automatic batch discovery with import. Explicit CPU
-                    // and single-engine jobs need no speculative driver probes.
-                    if (kind == 0 && files.GetArrayLength() > 1 &&
-                        AppSettings.InferenceBackend == InferenceBackendMode.Auto)
-                    {
-                        WarmupVulkan();
-                        NativeProbe.WarmupNpuProbeAsync();
-                    }
                     var snapshot = p.Clone();
                     logStart = AppDebug.UiLogSequence;
                     var source = active = new CancellationTokenSource();
@@ -289,32 +275,27 @@ public sealed class FlutterEndpoint : ContentProvider
         }
     }
 
-    // 在 Gate 中启动。失败后允许手动重试，重建 Activity 时复用未结束的探测。
-    private static void WarmupVulkan()
-    {
-        if (NcnnCpu.CachedVulkanDeviceCount < 0 && vulkanWarmup is not { IsCompleted: false })
-            vulkanWarmup = Task.Run(NcnnCpu.VulkanDeviceCount);
-    }
-
     // Settings is read-only. Even DeviceCapabilities.NcnnThreads would load
     // ncnn to query CPU topology, racing the Vulkan loader on some phones.
     private static object ReadHardwareInfo()
     {
-        var warmup = vulkanWarmup;
-        bool probing = warmup is { IsCompleted: false };
-        int vk = NcnnCpu.CachedVulkanDeviceCount;
+        var gpu = NcnnCpu.VulkanSnapshot();
+        int vk = gpu.Count;
         var snap = NativeProbe.TryGetNpuSnapshot();
+        bool npuLate = snap.Pending && NativeProbe.NpuProbeOverdue;
         bool npuReady = snap.Ready && snap.Kind != NpuRuntimeKind.None;
         return new {
             soc = DeviceCapabilities.SocLabel(),
             cpuCores = DeviceCapabilities.Tier.CpuCores,
             cpu = DeviceCapabilities.CoresText(DeviceCapabilities.Tier),
-            gpuTested = vk >= 0 || warmup != null,
+            gpuTested = gpu.Started,
             gpuReady = vk < 0 ? (bool?)null : vk > 0,
-            gpu = vk < 0 ? (warmup == null ? "处理时按需检测 Vulkan" : probing ? "Vulkan 检测中" : "Vulkan 检测失败") :
-                vk > 0 ? "Vulkan 可用" : "Vulkan 不可用",
-            gpuPending = vk < 0 && probing,
-            npuPending = snap.Pending,
+            gpu = vk < 0 ? (!gpu.Started ? "处理时按需检测 Vulkan" : gpu.TimedOut ? "Vulkan 检测超时" :
+                gpu.Pending ? "Vulkan 检测中" : "Vulkan 检测失败") : vk > 0 ? "Vulkan 可用" : "Vulkan 不可用",
+            gpuPending = gpu.Pending,
+            gpuTimedOut = gpu.TimedOut,
+            npuTimedOut = npuLate,
+            npuPending = snap.Pending && !npuLate,
             npuTested = snap.Ready,
             npu = snap.Detail,
             npuReady = snap.Ready ? (bool?)npuReady : null,
@@ -436,6 +417,18 @@ public sealed class FlutterEndpoint : ContentProvider
             AppDebug.Log($"[批次] {title}，共 {p.GetProperty("files").GetArrayLength()} 项");
             var result = await MediaBatch.Start(title,kind!=0,source,async ct =>
             {
+                // The command queue must remain available to cancel and report progress
+                // while Android loads native libraries. Blur and ALH don't need ncnn.
+                ct.ThrowIfCancellationRequested();
+                if (kind is 0 or 2 || (kind == 1 && spec.InterpEngine != InterpolationPolicy.Alh))
+                    NativeProbe.RequireNcnn();
+                ct.ThrowIfCancellationRequested();
+                if (kind == 0 && p.GetProperty("files").GetArrayLength() > 1 &&
+                    AppSettings.InferenceBackend == InferenceBackendMode.Auto)
+                {
+                    NcnnCpu.WarmupVulkan();
+                    NativeProbe.WarmupNpuProbeAsync();
+                }
                 async Task<bool> ConfirmDimensions(List<string> notes, bool offerCompatibility = false)
                 {
                     JobPause.Wait(ct);
@@ -698,10 +691,12 @@ public sealed class FlutterEndpoint : ContentProvider
                     if(kind==2)
                     {
                         job.UpscaleScale = Math.Min(job.UpscaleScale, VideoUpscalePolicy.MaxScale(job.UpscaleModel));
-                        var size = MediaFrameIO.ProbeSize(path);
-                        var meta = await VideoService.ProbeMediaAsync(path);
-                        int jobFps = meta.fps>0 ? Math.Max(1,(int)Math.Round(meta.fps)):30;
-                        job.UpscalePlan = VideoService.PrepareUpscale(size.w,size.h,job.UpscaleScale,job.UpscaleModel, jobFps);
+                        JobHost.Report(0, $"正在读取视频信息 {jobs.Count + 1}/{paths.Count}");
+                        var meta = await VideoService.ProbeSourceAsync(path,
+                            job.VideoBitrateKbps <= 0 && VideoExportQuality.IsHigh(job.ExportQuality), ct);
+                        job.SourceInfo = meta;
+                        int jobFps = Math.Max(1, (int)Math.Round(meta.Fps));
+                        job.UpscalePlan = VideoService.PrepareUpscale(meta.Width,meta.Height,job.UpscaleScale,job.UpscaleModel, jobFps);
                         if(job.UpscalePlan.NeedsApproval) notes.Add($"第 {jobs.Count+1} 项  "+job.UpscalePlan.Adjustment);
                         if (job.UpscalePlan.SoftwareHevc && job.VideoCodec == 0)
                         {
@@ -719,7 +714,7 @@ public sealed class FlutterEndpoint : ContentProvider
                             }
                             notes.Add(info);
                         }
-                        if(VideoUpscalePolicy.HeavyJobWarning(job.UpscalePlan, meta.dur, jobFps, job.UpscaleModel) is string heavy)
+                        if(VideoUpscalePolicy.HeavyJobWarning(job.UpscalePlan, meta.Duration, jobFps, job.UpscaleModel) is string heavy)
                             notes.Add($"第 {jobs.Count+1} 项  "+heavy);
                     }
                     if(job.Validate() is {Length:>0} error) throw new InvalidOperationException(error);

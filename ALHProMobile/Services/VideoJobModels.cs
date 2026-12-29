@@ -55,7 +55,11 @@ public sealed class VideoJobSpec
 	/// <summary>导出质量:0 低 / 1 中 / 2 高 / 3 极高;默认高。旧存档只有 HighQuality 时自动换算。</summary>
 	public int ExportQuality
 	{
-		get => VideoExportQuality.Resolve(_exportQuality, _exportQualitySet, _highQuality, _highQualitySet);
+		get
+		{
+			int quality = VideoExportQuality.Resolve(_exportQuality, _exportQualitySet, _highQuality, _highQualitySet);
+			return Kind == VideoJobKind.Upscale ? VideoExportQuality.ForUpscale(quality) : quality;
+		}
 		set
 		{
 			_exportQuality = value;
@@ -135,12 +139,14 @@ public sealed class VideoJobSpec
 	public double UpscaleScale { get; set; } = 2.0;
 
 	internal VideoUpscalePlan? UpscalePlan { get; set; }
+	internal VideoSourceInfo? SourceInfo { get; set; }
 
 	/// <summary>-1=沿用设置里的「视频模型」;0/1/2/3 分别对应通用、动漫、细节、动漫轻量；旧 4 迁移到 3。</summary>
 	public int UpscaleModel { get; set; } = -1;
 	public int UpscaleTileSize { get; set; }
 	public bool KeepAudio { get; set; } = true;
 
+	// The image tool uses this same request type. Video jobs ignore old denoise values.
 	public int Denoise { get; set; }
 
 	public int Sharpen { get; set; }
@@ -334,7 +340,6 @@ public sealed class VideoJobSpec
 			videoOptions.DedupLo = DedupLo;
 			videoOptions.DedupFrac = DedupFrac;
 			videoOptions.DedupSceneThr = DedupSceneThr;
-			videoOptions.Denoise = 0;
 			videoOptions.Clarity = 0;
 			videoOptions.Sharpen = 0;
 			videoOptions.Unsharp = 0;
@@ -346,6 +351,7 @@ public sealed class VideoJobSpec
 		videoOptions.Upscale = true;
 		videoOptions.UpscaleScale = UpscaleScale;
 		videoOptions.UpscalePlan = UpscalePlan;
+		videoOptions.SourceInfo = SourceInfo;
 		videoOptions.UpscaleModel = UpscaleModel;
 		videoOptions.UpscaleTileSize = UpscaleTileSize;
 		videoOptions.KeepAudio = KeepAudio;
@@ -355,7 +361,6 @@ public sealed class VideoJobSpec
 		videoOptions.SceneCut = 0;
 		videoOptions.Dedup = false;
 		videoOptions.DedupLevel = 0;
-		videoOptions.Denoise = Denoise;
 		videoOptions.Clarity = Clarity;
 		videoOptions.Sharpen = Sharpen;
 		videoOptions.Unsharp = Unsharp;
@@ -404,7 +409,7 @@ public sealed class VideoJobSpec
 			return $"{Blur} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 保留原片分辨率与帧率";
 		int modelIndex = ((UpscaleModel >= 0) ? UpscaleModel : UpscaleService.VideoModelIndex);
 		string model = UpscaleService.VideoModel(modelIndex).Label;
-		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(Denoise, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 输出保持源帧率与源时间轴";
+		return $"{UpscaleService.ScaleLabel(UpscaleScale)} · 模型 {model} · 后处理 {UpscaleService.EnhanceStepCount(0, Clarity, Sharpen, Unsharp, Dehaze, Detail, Deblur)} 步 · VFR {VfrMode} · 导出质量 {VideoExportQuality.Name(ExportQuality)}{encoding} · 输出保持源帧率与源时间轴";
 	}
 
 	/// <summary>作业摘要里的 ALH 档位短名(和 AlhFlowService.TierName 同一套口径,这里只取引擎后的短标签)。</summary>

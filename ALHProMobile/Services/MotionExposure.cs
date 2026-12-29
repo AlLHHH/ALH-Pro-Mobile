@@ -103,9 +103,9 @@ internal sealed class MotionExposure
         return source + (sample - source) * (change - 3) / 8;
     }
 
-    private void Store(int i, int a, int b, int ahead, int behind, byte[] output)
+    private void Store(int i, int a, int b, int ahead, int behind, byte[] output, int support = 0)
     {
-        int change = Math.Abs(a - b);
+        int change = Math.Max(support, Math.Abs(a - b));
         int delta = hasPast ? past[i] - a : 0;
         if (settings.Forward) delta += Protect(a, ahead, change) - a;
         output[i] = (byte)((a * Scale + delta * weight + Scale / 2) / Scale);
@@ -126,6 +126,140 @@ internal sealed class MotionExposure
         hasPast = false;
     }
 
+    // A thin moving line can pass through a pixel with identical endpoints.
+    // Admit it only if the old and new positions straddle this pixel and
+    // both expose the same background. Never unlock a stationary region
+    // based on the flow estimate alone.
+    private static int Crossing(byte[] a, byte[] b, int i, int step, int bg)
+    {
+        int l = i - step, r = i + step;
+        if (Math.Abs(b[l] - bg) <= 6 && Math.Abs(a[r] - bg) <= 6 &&
+            Math.Abs(a[l] - b[r]) <= 12) return (a[l] + b[r] + 1) / 2;
+        if (Math.Abs(a[l] - bg) <= 6 && Math.Abs(b[r] - bg) <= 6 &&
+            Math.Abs(b[l] - a[r]) <= 12) return (b[l] + a[r] + 1) / 2;
+        return bg;
+    }
+
+    private const int Left = 1, Right = 2, Up = 4, Down = 8;
+    private const int Horizontal = 16, Vertical = 32;
+    private const int ClampDark = 64, ClampLight = 128, Texture = 256;
+
+    // In moving texture two unrelated endpoints may have almost identical
+    // values. Freezing just those pixels leaves dotted outlines. Require
+    // motion on at least three sides, with a ramp instead of a hard switch.
+    private static int MotionSupport(byte[] a, byte[] b, int i, int stride)
+    {
+        int l = Math.Abs(a[i-1]-b[i-1]), r = Math.Abs(a[i+1]-b[i+1]);
+        int u = Math.Abs(a[i-stride]-b[i-stride]), d = Math.Abs(a[i+stride]-b[i+stride]);
+        // The two middle differences in either order. Ignore the strongest
+        // outlier and allow one neighbour to match by coincidence.
+        int m = Math.Max(Math.Min(l,r), Math.Min(u,d));
+        int n = Math.Min(Math.Max(l,r), Math.Max(u,d));
+        int support = Math.Min(2*Math.Min(m,n)-3, Math.Max(m,n));
+        if (support <= 3) return 0;
+        // Keep fixed diagonal strokes even with motion on both sides.
+        bool Fixed(int j) => Math.Abs(a[j]-b[j]) <= 3 &&
+            Math.Abs(a[j]-a[i]) <= 8 && Math.Abs(b[j]-b[i]) <= 8;
+        if ((Fixed(i-stride-1) && Fixed(i+stride+1)) ||
+            (Fixed(i-stride+1) && Fixed(i+stride-1))) return 0;
+        return support;
+    }
+
+    // Feather phase quantization only within the same moving edge. A
+    // neighbour must agree in BOTH original frames, including chroma planes.
+    private static int TapValue(byte[] samples, int p, int lo, int hi, int stride, int mask)
+    {
+        int v = samples[p];
+        if (v < lo || v > hi)
+        {
+            if ((mask & (v < lo ? ClampDark : ClampLight)) != 0)
+            {
+                // Borrow only from the same edge at the same time. Otherwise
+                // a one-pixel ghost can turn into a visible line at lo/hi.
+                int total = 0, n = 0;
+                void Add(int value)
+                {
+                    if (value >= lo && value <= hi) { total += value; n++; }
+                }
+                if ((mask & Left) != 0) Add(samples[p-1]);
+                if ((mask & Right) != 0) Add(samples[p+1]);
+                if ((mask & Up) != 0) Add(samples[p-stride]);
+                if ((mask & Down) != 0) Add(samples[p+stride]);
+                return n > 0 ? (total+n/2)/n : Math.Clamp(v, lo, hi);
+            }
+            if ((mask & Texture) != 0)
+            {
+                // A real texture can cross the endpoints' intensity interval
+                // on a diagonal. Use the same phase, not a blurred neighbour.
+                int l=samples[p-1], r=samples[p+1], u=samples[p-stride], d=samples[p+stride];
+                if (v < lo)
+                    return Math.Max(v, Math.Min(lo, Math.Min(Math.Min(l,r),Math.Min(u,d))));
+                return Math.Min(v, Math.Max(hi, Math.Max(Math.Max(l,r),Math.Max(u,d))));
+            }
+            // A real contour can be darker than both endpoints. Retain it
+            // when it continues on both sides in the same temporal slice.
+            int spread = 255;
+            if ((mask & Horizontal) != 0)
+                spread = Math.Max(Math.Abs(samples[p-1]-v), Math.Abs(samples[p+1]-v));
+            if ((mask & Vertical) != 0)
+                spread = Math.Min(spread, Math.Max(Math.Abs(samples[p-stride]-v), Math.Abs(samples[p+stride]-v)));
+            // Fade the correction in to avoid flicker around the threshold.
+            if (spread <= 16) return v;
+            if (spread < 48)
+                return v + (Math.Clamp(v, lo, hi) - v) * (spread - 16) / 32;
+            v = Math.Clamp(v, lo, hi);
+        }
+        if ((mask & (Left | Right | Up | Down)) == 0) return v;
+        int sum = v * 8;
+        if ((mask & Left) != 0) sum += Math.Clamp((int)samples[p-1], lo, hi) - v;
+        if ((mask & Right) != 0) sum += Math.Clamp((int)samples[p+1], lo, hi) - v;
+        if ((mask & Up) != 0) sum += Math.Clamp((int)samples[p-stride], lo, hi) - v;
+        if ((mask & Down) != 0) sum += Math.Clamp((int)samples[p+stride], lo, hi) - v;
+        return (sum + 4) >> 3;
+    }
+
+    // A failed warp can erase a rotating subject across a large area without
+    // producing a flat frame. Per-pixel halo guards cannot catch that case.
+    // Check both central samples symmetrically, on a sparse luma grid.
+    private static bool LostSubject(byte[] a, byte[] b, byte[] samples, int area, int left, int right)
+    {
+        if (area < 1024) return false;
+        int step = (area / 8192) | 1;
+        long n = 0, change = 0, sumA = 0, sumB = 0, sqA = 0, sqB = 0;
+        for (int i = step / 2; i < area; i += step)
+        {
+            int x = a[i], y = b[i];
+            change += Math.Abs(x - y);
+            sumA += x; sqA += x*x;
+            sumB += y; sqB += y*y;
+            n++;
+        }
+        if (change < 12*n) return false;
+        long variance = Math.Min(sqA*n - sumA*sumA, sqB*n - sumB*sumB);
+        if (variance < 16*16*n*n) return false;
+
+        // Require a mean outside BOTH originals and a large contrast loss.
+        // A normal fade between endpoints or a softened edge alone is valid.
+        int Drift(int offset)
+        {
+            long sum = 0, sq = 0;
+            for (int i = step / 2; i < area; i += step)
+            {
+                // Static pixels are protected during integration. A bad warp
+                // over a fixed subtitle must not cancel valid object motion.
+                int v = Math.Abs(a[i] - b[i]) <= 3
+                    ? (a[i] + b[i] + 1) >> 1 : samples[offset+i];
+                sum += v; sq += v*v;
+            }
+            if ((sq*n - sum*sum)*3 >= variance*2) return 0;
+            if (sum > Math.Max(sumA, sumB) + 4*n) return 1;
+            if (sum < Math.Min(sumA, sumB) - 4*n) return -1;
+            return 0;
+        }
+        int drift = Drift(left);
+        return drift != 0 && (left == right || drift == Drift(right));
+    }
+
     // All samples are borrowed from the same native call in time order.
     // This loop consumes them before ALH can reuse its 64 MiB workspace.
     internal void Accumulate(byte[] a, byte[] b, byte[] output, byte[] samples, int count,
@@ -142,31 +276,114 @@ internal sealed class MotionExposure
         int bins = coverage / 256;
         int fraction = coverage % 256;
         bool shared = sides == 2 && bins == count;
+        int area = width * height;
+        int start = 0, end = area, stride = width;
+        int middleLeft = (count - 1) / 2 * size, middleRight = count / 2 * size;
+        token.ThrowIfCancellationRequested();
+        if (LostSubject(a, b, samples, area, middleLeft, middleRight))
+        {
+            // Keep valid exposure from the previous pair and clear the next
+            // one, just as for an invalid luma plane in MotionBlurRenderer.
+            Finish(a, output, token);
+            return;
+        }
         for (int i = 0; i < size; i++)
         {
             if ((i & 65535) == 0) token.ThrowIfCancellationRequested();
-            int x = a[i], y = b[i];
-            if (Math.Abs(x - y) <= 3)
+            if (i == end)
             {
-                Store(i, x, y, x, y, output);
-                continue;
+                start = end;
+                end += area / 4;
+                stride = width / 2;
             }
+            int x = a[i], y = b[i];
+            int change = Math.Abs(x - y);
+            int lo = Math.Min(x,y), hi = Math.Max(x,y), mask = 0;
+            int support = 0;
+            bool interior = i >= start+stride && i < end-stride;
+            if (interior && (change < 11 ||
+                samples[i+middleLeft] < lo || samples[i+middleLeft] > hi ||
+                samples[i+middleRight] < lo || samples[i+middleRight] > hi) &&
+                (Math.Abs(samples[i+middleLeft] - x) > 3 || Math.Abs(samples[i+middleRight] - y) > 3))
+            {
+                int col = (i-start) % stride;
+                if (col > 0 && col < stride-1)
+                {
+                    support = MotionSupport(a,b,i,stride);
+                    if (support > 3) mask |= Texture;
+                }
+            }
+            bool crossing = change <= 3 && support <= 3;
+            if (crossing)
+            {
+                // Use the same background estimate in either playback direction.
+                int bg = (x + y + 1) >> 1;
+                int ink = bg;
+                if (Math.Abs(samples[i + middleLeft] - bg) >= 12 ||
+                    (middleLeft != middleRight && Math.Abs(samples[i + middleRight] - bg) >= 12))
+                {
+                    int col = (i - start) % stride;
+                    if (col > 0 && col < stride - 1) ink = Crossing(a,b,i,1,bg);
+                    if (Math.Abs(ink - bg) < 12 && i >= start + stride && i < end - stride)
+                        ink = Crossing(a,b,i,stride,bg);
+                }
+                if (Math.Abs(ink - bg) < 12)
+                {
+                    Store(i, x, y, x, y, output);
+                    continue;
+                }
+                lo = Math.Min(lo, ink);
+                hi = Math.Max(hi, ink);
+                support = 11;
+            }
+            else
+            {
+                int col = (i - start) % stride;
+                if (col > 0 && col < stride-1) mask |= Horizontal;
+                if (interior) mask |= Vertical;
+                // A real passing outline can be outside the endpoint range
+                // for a few taps. A displaced edge already present at BOTH
+                // ends of the shutter needs support in the source frames.
+                if (count >= 2)
+                {
+                    int first = samples[i], last = samples[i+(count-1)*size];
+                    bool dark = Math.Max(first,last) < lo-12;
+                    bool light = Math.Min(first,last) > hi+12;
+                    if (dark || light)
+                    {
+                        bool Matches(int j) => dark ? Math.Min(a[j],b[j]) < lo-8 : Math.Max(a[j],b[j]) > hi+8;
+                        if (!(col > 0 && Matches(i-1)) && !(col < stride-1 && Matches(i+1)) &&
+                            !(i >= start+stride && Matches(i-stride)) && !(i < end-stride && Matches(i+stride)))
+                            mask |= dark ? ClampDark : ClampLight;
+                    }
+                }
+                if (change >= 40 || (mask & (ClampDark | ClampLight)) != 0)
+                {
+                    bool SameEdge(int j) => Math.Abs(a[j] - x) <= 8 && Math.Abs(b[j] - y) <= 8;
+                    if (col > 0 && SameEdge(i-1)) mask |= Left;
+                    if (col < stride-1 && SameEdge(i+1)) mask |= Right;
+                    if (i >= start+stride && SameEdge(i-stride)) mask |= Up;
+                    if (i < end-stride && SameEdge(i+stride)) mask |= Down;
+                }
+            }
+            // Bound each tap before integration. A single bad warp must not
+            // leave a dark/bright fringe or tint the next frame via past[].
             int forward = 0, backward = 0;
             for (int k = 0; k < bins; k++)
             {
-                if (settings.Forward) forward += samples[i + k * size];
+                if (settings.Forward) forward += TapValue(samples, i + k*size, lo, hi, stride, mask);
                 if (settings.Backward && !shared)
-                    backward += samples[i + (count - k - 1) * size];
+                    backward += TapValue(samples, i + (count-k-1)*size, lo, hi, stride, mask);
             }
             if (shared) backward = forward;
             forward *= 256;
             backward *= 256;
             if (fraction != 0)
             {
-                forward += samples[i + bins * size] * fraction;
-                backward += samples[i + (count - bins - 1) * size] * fraction;
+                forward += TapValue(samples, i + bins*size, lo, hi, stride, mask) * fraction;
+                backward += TapValue(samples, i + (count-bins-1)*size, lo, hi, stride, mask) * fraction;
             }
-            Store(i, x, y, (forward + coverage / 2) / coverage, (backward + coverage / 2) / coverage, output);
+            Store(i, x, y, (forward + coverage / 2) / coverage, (backward + coverage / 2) / coverage, output, support);
         }
         hasPast = settings.Backward;
     }

@@ -62,7 +62,103 @@ static inline uint16x4_t load_bgra4_u16(const uint8_t* p) {
 #endif
 
 ALH_EXPORT const char* alh_pix_build_tag(void) {
-    return "2026-12-25-neon-v2+uv16";
+    return "2026-12-29-neon-v2+uv16+adaptive4";
+}
+
+// I420 and NV12 share a tightly packed Y plane. Stage three output rows:
+// a row can only replace its input after the next two rows have been read.
+// Specialize at the call site so the vectorized 1..39 loop skips stroke math.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline void adaptive_luma_rows(uint8_t* y, int w, int h, uint8_t* restrict pending,
+                                      int gain, int boost) {
+    for (int row = 2; row < h - 2; ++row) {
+        const uint8_t* mid = y + (size_t)row * w;
+        const uint8_t* up = mid - w;
+        const uint8_t* down = mid + w;
+        const uint8_t* top = up - w;
+        const uint8_t* bottom = down + w;
+        uint8_t* dst = pending + (row % 3) * w;
+        for (int x = 2; x < w - 2; ++x) {
+            int u = up[x], d = down[x], l = mid[x-1], r = mid[x+1], c = mid[x];
+            // Difference of 3x3 and 5x5 binomial kernels, scaled by 256.
+            // Boost mid frequencies without boosting single-pixel alternation.
+            int far = top[x] + bottom[x] + mid[x-2] + mid[x+2];
+            int sides = top[x-1] + top[x+1] + bottom[x-1] + bottom[x+1]
+                      + up[x-2] + up[x+2] + down[x-2] + down[x+2];
+            int corners = top[x-2] + top[x+2] + bottom[x-2] + bottom[x+2];
+            int band = 28*c + 8*(u+d+l+r) - 6*far - 4*sides - corners;
+
+            int lo = u < d ? u : d, hi = u > d ? u : d;
+            lo = lo < l ? lo : l; hi = hi > l ? hi : l;
+            lo = lo < r ? lo : r; hi = hi > r ? hi : r;
+            lo = lo < c ? lo : c; hi = hi > c ? hi : c;
+            // The L1 gradient attenuates oblique edges earlier than axial
+            // edges. Also protect fine lines with similar opposite neighbours.
+            int span = hi - lo;
+            int grad = (l < r ? r-l : l-r) + (u < d ? d-u : u-d);
+            int guard = 160 - (grad > span ? grad : span);
+            if (guard > 128) guard = 128;
+            if (guard > 8*(span-8)) guard = 8*(span-8);
+            if (guard < 0) guard = 0;
+            int detail = (band < 0 ? -band : band) - 128;
+            if (detail < 0) detail = 0;
+            // Keep the base term's half-gap limit even at full strength.
+            int gap = band < 0 ? c-lo : hi-c;
+            int cap = gap << 14;
+            int amplitude = 3 * (detail < 1536 ? detail : 1536) * guard;
+            int scaled = (amplitude < cap ? amplitude : cap) * gain;
+            if (boost) {
+                // Enhance the centre of a stroke only when both flanks
+                // support it. A monotone edge never has two such flanks.
+                int x0 = mid[x-2], x1 = mid[x+2], y0 = top[x], y1 = bottom[x];
+                int across = band < 0 ? (x0 < x1 ? x0 : x1)-c : c-(x0 > x1 ? x0 : x1);
+                int along = band < 0 ? (y0 < y1 ? y0 : y1)-c : c-(y0 > y1 ? y0 : y1);
+                // An isolated spike has no continuation in either direction.
+                int dx = l+r-2*c, dy = u+d-2*c;
+                dx = dx < 0 ? -dx : dx;
+                dy = dy < 0 ? -dy : dy;
+                int stroke = (across > along ? across : along) - ((dx < dy ? dx : dy) + 1)/2 - 4;
+                int room = band < 0 ? c-16 : 235-c;
+                if (stroke > room) stroke = room;
+                if (stroke > 60) stroke = 60;
+                if (stroke > (detail >> 5)) stroke = detail >> 5;
+                if (stroke < 0) stroke = 0;
+                scaled += stroke * (guard < 64 ? guard : 64) * boost;
+                // Limit the sum to studio range, allowing an existing
+                // out-of-range neighbour but never extending beyond it.
+                int ceiling = (gap > room ? gap : room) << 23;
+                if (scaled > ceiling) scaled = ceiling;
+            }
+            // Base <= 18 and extra <= 120 luma levels, safely inside signed Q23.
+            int delta = (scaled + (1 << 22)) >> 23;
+            dst[x] = (uint8_t)(band < 0 ? c - delta : c + delta);
+        }
+        if (row >= 4)
+            memcpy(y + (size_t)(row-2)*w + 2, pending + ((row-2)%3)*w + 2, w-4);
+    }
+    for (int row = h > 6 ? h-4 : 2; row < h-2; ++row)
+        memcpy(y + (size_t)row*w + 2, pending + (row%3)*w + 2, w-4);
+}
+
+// Use a distinct entry point so older hosts cannot supply a one-row buffer.
+ALH_EXPORT int alh_adaptive_luma(uint8_t* y, int w, int h, uint8_t* restrict pending,
+                                 int capacity, int strength) {
+    if (!y || !pending || w < 5 || h < 5 || (int64_t)w * h > PTRDIFF_MAX ||
+        capacity < (int64_t)w * 3 || (unsigned)strength > 100) return 0;
+    if (!strength) return 1;
+    const int gain = (strength * 256 + 50) / 100;
+    if (strength < 40)
+        adaptive_luma_rows(y, w, h, pending, gain, 0);
+    else {
+        // Q16 keeps the 61 active steps smooth. Q7 guard times Q16 is Q23.
+        int boost = ((strength-39)*(2 << 16) + 30)/61;
+        // Keep 70 as the anchor and double the previous peak at 100.
+        if (strength > 70) boost += ((strength-70)*(2 << 16) + 15)/30;
+        adaptive_luma_rows(y, w, h, pending, gain, boost);
+    }
+    return 1;
 }
 
 ALH_EXPORT void alh_yuv_rows_to_bgra(

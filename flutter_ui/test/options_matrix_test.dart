@@ -192,7 +192,14 @@ void main() {
                   spec['VideoBitrateKbps'],
                   spec['HighQuality'],
                 ],
-                [codec, mode, quality, seconds, 13219, quality >= 2],
+                [
+                  codec,
+                  mode,
+                  page == 2 && quality < 2 ? 2 : quality,
+                  seconds,
+                  13219,
+                  page == 2 || quality >= 2,
+                ],
               );
             }
           }
@@ -200,6 +207,40 @@ void main() {
       }
     });
   }
+  test('超分增强与图片隔离，迁移旧画质时保留自定义码率', () {
+    final prefs = FakeEngine().prefs;
+    for (final level in [0, 1]) {
+      final values = readOptions(jsonEncode({
+        'export2': level,
+        'bitrate2': 7,
+        'videoDenoise': 2,
+        'videoSharpen': 37,
+        'denoise': 1,
+        'sharpen': 64,
+      }));
+      expect(values['export2'], 2);
+      expect(values['lastBitrateKbps2'], 20000);
+      final spec = snapshot(2, prefs, {...values, 'export2': level}, [])['spec'];
+      expect(spec['ExportQuality'], 2);
+      expect(spec['HighQuality'], isTrue);
+      expect(spec['VideoBitrateKbps'], 20000);
+      expect(values.containsKey('videoDenoise'), isFalse);
+      expect(spec.containsKey('Denoise'), isFalse);
+      expect(spec['Sharpen'], 37);
+      final photo = snapshot(0, prefs, values, [])['spec'];
+      expect(photo['Denoise'], 1);
+      expect(photo['Sharpen'], 64);
+      for (final page in [1, motionBlurPage]) {
+        final other = snapshot(page, prefs, values, [])['spec'] as Map;
+        expect(other.containsKey('Sharpen'), isFalse);
+        expect(other.containsKey('Denoise'), isFalse);
+      }
+    }
+    for (final value in [-1, 101, 3.5, '1', null]) {
+      final form = restoreOptions({'videoSharpen': value});
+      expect(form['videoSharpen'], 0);
+    }
+  });
   test('平台通道保持中文、换行、长整型和嵌套结构，异常后可重试', () async {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;

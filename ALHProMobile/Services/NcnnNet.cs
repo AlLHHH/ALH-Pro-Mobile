@@ -85,6 +85,9 @@ public sealed class NcnnNet : IDisposable
 			}
 			wantVulkan = false;
 		}
+		// Never ask ncnn to open a Vulkan device before discovery has succeeded.
+		int num2 = wantVulkan ? NcnnCpu.VulkanDeviceCount() : -1;
+		wantVulkan &= num2 > 0;
 		nint num = NcnnNative.ncnn_net_create();
 		if (num == IntPtr.Zero)
 		{
@@ -110,7 +113,6 @@ public sealed class NcnnNet : IDisposable
 				// 实测 352×352 峰值 1.75GB；关闭后峰值降到 ~0.66GB（推理结束后归还给系统）。
 				NcnnNative.ncnn_option_set_use_local_pool_allocator(opt, 0);
 			}
-			int num2 = -1;
 			if (wantVulkan)
 			{
 				NcnnNative.ncnn_option_set_use_vulkan_compute(opt, 1);
@@ -125,7 +127,6 @@ public sealed class NcnnNet : IDisposable
 					NcnnNative.ncnn_option_set_use_fp16_storage(opt, 0);
 					NcnnNative.ncnn_option_set_use_fp16_arithmetic(opt, 0);
 				}
-				num2 = NcnnCpu.VulkanDeviceCount();
 				flag = NcnnNative.ncnn_option_get_use_vulkan_compute(opt) != 0 && num2 > 0;
 				if (!flag) NcnnNative.ncnn_option_set_use_vulkan_compute(opt, 0);
 			}
