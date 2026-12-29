@@ -814,6 +814,30 @@ void main() {
     p['rife'] = 1;
     expect(snapshot(1, p, defaults, [])['spec']['RifeHalfResFlow'], 0);
   });
+  for (final supported in [true, false]) {
+    testWidgets('rife.cpp is offered only where it runs: $supported', (t) async {
+      final api = FakeEngine()
+        ..prefs['rifeCpp'] = supported
+        ..prefs['quality'] = 2;
+      await t.pumpWidget(Studio(engine: api));
+      await t.pumpAndSettle();
+      await t.tap(find.text('视频补帧').last);
+      await t.pumpAndSettle();
+      final option = find.text('rife.cpp');
+      expect(option, supported ? findsOneWidget : findsNothing);
+      if (supported) {
+        await t.ensureVisible(option);
+        await t.pumpAndSettle();
+        await t.tap(option);
+        await t.pumpAndSettle();
+        expect(api.prefs['rife'], 2);
+        expect(api.prefs['quality'], 0);
+        expect(find.text('半分辨率光流'), findsNothing);
+        expect(snapshot(1, api.prefs, defaults, [])['spec']['RifeModel'], 2);
+      }
+      await t.pumpWidget(const SizedBox.shrink());
+    });
+  }
   for (final width in [320.0, 393.0]) {
     testWidgets(
       'import, lock horizontal paging, drag dock, restore form at $width',

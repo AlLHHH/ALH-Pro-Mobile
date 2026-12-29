@@ -321,7 +321,7 @@ public sealed class VideoJobSpec
 			videoOptions.InterpFactor = InterpFactor;
 			videoOptions.InterpEngine = InterpEngine;
 			videoOptions.AlhTier = AlhTier;
-			videoOptions.RifeModel = Math.Clamp(RifeModel, -1, 1);
+			videoOptions.RifeModel = Math.Clamp(RifeModel, -1, RifeModels.RifeCppIndex);
 			videoOptions.RifeQuality = Math.Clamp(RifeQuality, -1, 1);
 			videoOptions.RifeHalfResFlow = Math.Clamp(RifeHalfResFlow, -1, 1);
 			videoOptions.SceneCutEnabled = SceneCutEnabled;

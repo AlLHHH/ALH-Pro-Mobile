@@ -54,7 +54,7 @@ public sealed class FlutterEndpoint : ContentProvider
         if (Busy || !Preferences.Default.ContainsKey(PendingKey)) return;
         var pending = PendingSettings();
         // RIFE quality depends on the selected model, irrespective of edit order.
-        if (pending.Remove("rife", out int model)) AppSettings.InterpModel = Math.Clamp(model,0,1);
+        if (pending.Remove("rife", out int model)) AppSettings.InterpModel = Math.Clamp(model,0,RifeModels.RifeCppIndex);
         WriteSettings(JsonSerializer.SerializeToElement(pending));
         Preferences.Default.Remove(PendingKey);
     }
@@ -310,7 +310,8 @@ public sealed class FlutterEndpoint : ContentProvider
             ["backend"]=(int)AppSettings.InferenceBackend, ["gear"]=AppSettings.PerfGear,
             ["photoModel"]=AppSettings.UpscaleModel, ["videoModel"]=AppSettings.VideoModel, ["repair"]=AppSettings.BlurRepairModeValue,
             ["engine"]=InterpolationPolicy.Engine(AppSettings.InterpEngine, NativeProbe.AlhInstalled), ["tier"]=AppSettings.AlhTier,
-            ["rife"]=AppSettings.InterpModel, ["quality"]=AppSettings.RifeQualityIndex
+            ["rife"]=AppSettings.InterpModel, ["quality"]=AppSettings.RifeQualityIndex,
+            ["rifeCpp"]=RifeCppEngine.Supported
         };
         foreach (var pair in PendingSettings())
             if (DeferredLimit(pair.Key) is int max) prefs[pair.Key]=SettingIndex(pair.Key,pair.Value,max);
@@ -326,9 +327,10 @@ public sealed class FlutterEndpoint : ContentProvider
     private static int? DeferredLimit(string key) => key switch {
         "backend" => 3,
         "tier" or "quality" => 2,
+        "rife" => RifeModels.RifeCppIndex,
         "photoModel" => UpscaleService.MaxPhotoModelIndex, "repair" => 5,
         "videoModel" => VideoUpscalePolicy.MaxVideoModel,
-        "engine" or "rife" => 1,
+        "engine" => 1,
         _ => null
     };
 
@@ -370,7 +372,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 case "repair": AppSettings.BlurRepairModeValue=Value(5); break;
                 case "engine": AppSettings.InterpEngine=InterpolationPolicy.Engine(field.Value.GetInt32(), NativeProbe.AlhInstalled); break;
                 case "tier": AppSettings.AlhTier=Value(2); break;
-                case "rife": AppSettings.InterpModel=Value(1); break;
+                case "rife": AppSettings.InterpModel=Value(RifeModels.RifeCppIndex); break;
                 case "quality": AppSettings.RifeQualityIndex=Value(2); break;
                 case "extra": Preferences.Default.Set(ExtraKey,field.Value.GetRawText()); break;
             }

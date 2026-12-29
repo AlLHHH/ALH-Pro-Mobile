@@ -91,7 +91,7 @@ try {
   New-Item -ItemType Directory -Force -Path $lib,"$PSScriptRoot\assets" | Out-Null
   Copy-Item ..\ALHProMobile\Resources\Images\logo.png,..\ALHProMobile\Resources\Images\zanshang.jpg,..\ALHProMobile\Resources\Images\qrcode_qq.png assets
   New-Item -ItemType Directory -Force -Path "assets\legal" | Out-Null
-  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ArtCNN.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Kyant-Backdrop.txt","..\LICENSES\Flutter.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
+  $notices = @("..\LICENSE","..\THIRD_PARTY_NOTICES.md","..\LICENSES\CC-BY-4.0.txt","..\LICENSES\ArtCNN.txt","..\LICENSES\ReLinker.txt","..\LICENSES\Kyant-Backdrop.txt","..\LICENSES\Flutter.txt","..\LICENSES\rife.cpp.txt","..\LICENSES\rife.cpp-NOTICE.txt","..\ALHProMobile\Assets\Kvazaar-LICENSE.txt")
   $notices += @('ONNXRuntime','ONNXRuntime-QNN','ONNXRuntime-ThirdParty','ONNXRuntime-QNN-ThirdParty') |
     ForEach-Object { "..\LICENSES\$_.txt" }
   Copy-Item -LiteralPath $notices -Destination "assets\legal" -Force

@@ -939,7 +939,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
         x[key] = value;
       } else {
         prefs[key] = value;
-        if (key == 'rife' && value == 1 && prefs['quality'] == 2)
+        if (key == 'rife' && value != 0 && prefs['quality'] == 2)
           prefs['quality'] = 0;
       }
     }
@@ -1934,7 +1934,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                           )
                         : Column(
                             children: [
-                              select('模型', 'rife', ['均衡', '高质量']),
+                              select('模型', 'rife', [
+                                '均衡',
+                                '高质量',
+                                if (prefs['rifeCpp'] == true) 'rife.cpp',
+                              ]),
                               Swap(
                                 contentKey: prefs['rife'],
                                 child: select(

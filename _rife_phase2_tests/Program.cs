@@ -285,6 +285,12 @@ internal static class Program
             Check(AppSettings.RifeQualityIndex == 1, "4.6 uses whole-frame preference");
             AppSettings.RifeQualityIndex = 2;
             Check(AppSettings.RifeQualityIndex == 1, "4.6 rejects stale half selection");
+            AppSettings.InterpModel = RifeModels.RifeCppIndex;
+            Check(AppSettings.InterpModel == RifeModels.RifeCppIndex, "rife.cpp choice is kept");
+            AppSettings.RifeQualityIndex = 2;
+            Check(AppSettings.RifeQualityIndex == 1, "rife.cpp has no half flow either");
+            Check(!RifeModels.SupportsHalfResFlow(RifeModels.RifeCppIndex) &&
+                RifeModels.ByIndex(RifeModels.RifeCppIndex) == RifeModels.Balanced, "ncnn stands in with the balanced model");
             AppSettings.InterpModel = 0;
             Check(AppSettings.RifeQualityIndex == 2, "4.13 remembers half flow");
             AppSettings.RifeQualityIndex = 0;
@@ -497,6 +503,9 @@ internal static class Program
             string models = Svc("VideoJobModels.cs");
             Check(models.Contains("RifeHalfResFlow") && models.Contains("videoOptions.RifeHalfResFlow"), "job spec snapshots halfresflow");
             Check(Svc("VideoService.cs").Contains("RifeService.BeginRun(opt.RifeModel, opt.RifeQuality, opt.RifeHalfResFlow, srcW, srcH)"), "VideoService BeginRun wiring");
+            Check(models.Contains("Math.Clamp(RifeModel, -1, RifeModels.RifeCppIndex)"), "job spec keeps the rife.cpp choice");
+            Check(File.Exists(Path.Combine(_root, "ALHProMobile", "Platforms", "Android", "libs", "arm64-v8a", "librife.so")) &&
+                File.Exists(Asset("models/video/rife-4.25.lite-exits.gguf")), "rife.cpp library and model packaged");
             string notices = File.ReadAllText(Path.Combine(_root, "THIRD_PARTY_NOTICES.md"));
             Check(notices.Contains("TNTwise/rife-ncnn-vulkan") && notices.Contains("Practical-RIFE") && notices.Contains("Copyright (c) 2020 nihui") && notices.Contains("Copyright (c) 2021 hzwer") && notices.Contains("rife413_halfresflow.param"), "third party notices updated");
             foreach (string abi in new[] { "arm64-v8a", "armeabi-v7a", "x86_64" })

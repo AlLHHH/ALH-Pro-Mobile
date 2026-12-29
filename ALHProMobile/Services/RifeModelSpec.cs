@@ -54,6 +54,9 @@ internal static class RifeModels
 
 	public const int QualityIndex = 1;
 
+	/// <summary>不走 ncnn，由 RifeCppEngine 处理。</summary>
+	public const int RifeCppIndex = 2;
+
 	public static readonly RifeModelSpec Balanced = new RifeModelSpec
 	{
 		Key = "rife413_lite",

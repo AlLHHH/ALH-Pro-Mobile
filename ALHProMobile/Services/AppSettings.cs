@@ -431,7 +431,8 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_model", 0) == 1 ? 1 : 0;
+			int model = Preferences.Default.Get("interp_model", 0);
+			return model is RifeModels.QualityIndex or RifeModels.RifeCppIndex ? model : RifeModels.BalancedIndex;
 		}
 		set
 		{
@@ -747,7 +748,7 @@ public static class AppSettings
 			else
 			{
 				L("补帧质量: " + (RifeQualityIndex switch { 2 => "半分辨率光流", 1 => "快速", _ => "标准" }));
-				L("补帧模型: " + ((InterpModel == 1) ? "RIFE 4.6 高质量" : "RIFE 4.13-lite 均衡"));
+				L("补帧模型: " + (InterpModel switch { 1 => "RIFE 4.6 高质量", 2 => "rife.cpp", _ => "RIFE 4.13-lite 均衡" }));
 				L($"补帧线程: {DeviceCapabilities.RifeThreads}(= {DeviceCapabilities.RifeThreadsNote},无手动档) · 补帧为串行(无并行档)");
 			}
 		}

@@ -296,3 +296,9 @@ Distributed under the [MIT license](LICENSES/ArtCNN.txt). The C4F32_DS luma netw
 - [项目主页](https://github.com/Kyant0/AndroidLiquidGlass) · Copyright 2025 Kyant
 - [Apache License 2.0](LICENSES/Kyant-Backdrop.txt)
 - Android 13 及以上的 Flutter 底栏使用 Maven Central 发布的 `io.github.kyant0:backdrop-android:2.0.2`。打包保留原始 Android 着色器运行时、缓存及着色器程序，移除未使用的 Compose 界面类。应用自行实现 Flutter 纹理桥接、手势、布局和图层合成。
+
+## 16. rife.cpp（0.2，仅 arm64-v8a）
+
+- **项目地址**：https://github.com/playeriv65/rife.cpp
+- **随包文件**：`ALHProMobile/Platforms/Android/libs/arm64-v8a/librife.so`，模型 `ALHProMobile/Assets/models/video/rife-4.25.lite-exits.gguf`
+- **开源许可**：Apache License 2.0（[全文](LICENSES/rife.cpp.txt)，[声明](LICENSES/rife.cpp-NOTICE.txt)）。模型权重由 Practical-RIFE 4.25.lite 微调，MIT License，Copyright (c) 2021 hzwer

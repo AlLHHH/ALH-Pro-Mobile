@@ -103,7 +103,16 @@ public static class RifeService
 		}
 	}
 
-	private static int ModelWanted => Math.Clamp(_cfgCaptured ? _cfgModel : AppSettings.InterpModel, 0, 1);
+	// 选了 rife.cpp 时，ncnn 路径只在它不可用时接手，用均衡模型。
+	private static int ModelWanted => (_cfgCaptured ? _cfgModel : AppSettings.InterpModel) == RifeModels.QualityIndex
+		? RifeModels.QualityIndex : RifeModels.BalancedIndex;
+
+	private static RifeCppEngine? _rifeCpp;
+	private static bool _rifeCppBroken;
+
+	private static bool RifeCppWanted => !_rifeCppBroken && RifeCppEngine.Supported &&
+		(_cfgCaptured ? _cfgModel : AppSettings.InterpModel) == RifeModels.RifeCppIndex &&
+		AppSettings.InferenceBackend != InferenceBackendMode.Cpu;
 
 	private static bool HalfResFlowRequested => _cfgCaptured ? _cfgHalfResFlow : AppSettings.RifeHalfResFlow;
 
@@ -168,6 +177,9 @@ public static class RifeService
 			_retired.Add(_ncnnCpu);
 			_ncnnCpu = null;
 		}
+		_rifeCpp?.Dispose();
+		_rifeCpp = null;
+		_rifeCppBroken = false;
 		_ncnnBroken = false;
 		_deferredVulkan = false;
 		_padAlign = 32;
@@ -214,13 +226,14 @@ public static class RifeService
 		{
 			lock (_ncnnLock)
 			{
-				return _ncnn != null && !_forceCpu && !_ncnnBroken && _ncnn.VulkanActive;
+				return _rifeCpp != null || (_ncnn != null && !_forceCpu && !_ncnnBroken && _ncnn.VulkanActive);
 			}
 		}
 	}
 
 	internal static bool PrewarmForDualStage(CancellationToken ct)
 	{
+		if (RifeCppWanted) return true;
 		EnterInfer();
 		try
 		{
@@ -934,6 +947,10 @@ public static class RifeService
 		try
 		{
 			int qualityWanted = QualityWanted;
+			if (RifeCppWanted)
+			{
+				return $"模型 rife.cpp · 质量档 {(qualityWanted == 1 ? "快速" : "标准")} · 推理设备 {_rifeCpp?.Gpu ?? "GPU（待加载）"}";
+			}
 			RifeModelSpec spec = CurrentSpec;
 			InferenceBackendMode mode = AppSettings.InferenceBackend;
 			string built;
@@ -971,7 +988,7 @@ public static class RifeService
 		ResetStats();
 		try
 		{
-			int next = model < 0 ? AppSettings.InterpModel : Math.Clamp(model, 0, 1);
+			int next = model < 0 ? AppSettings.InterpModel : Math.Clamp(model, 0, RifeModels.RifeCppIndex);
 			bool nextHalf = halfResFlow < 0 ? AppSettings.RifeHalfResFlow : halfResFlow != 0;
 			if (!RifeModels.SupportsHalfResFlow(next))
 			{
@@ -1446,6 +1463,21 @@ public static class RifeService
 			}
 			return null;
 		}
+		if (RifeCppWanted)
+		{
+			SKBitmap? made = RunRifeCpp(img0, img1, time, pair, qualityWanted == 1);
+			if (made != null)
+			{
+				Interlocked.Increment(ref _statRan);
+				if (outputPath == null) return made;
+				using (made)
+				{
+					if (jpeg) FrameTools.SaveJpeg(made, outputPath);
+					else FrameTools.SavePng(made, outputPath);
+				}
+				return null;
+			}
+		}
 		LogConfigOnce(img0.Width, img0.Height);
 		if (_ncnnBroken)
 		{
@@ -1502,6 +1534,32 @@ public static class RifeService
 				_ncnnBroken = true;
 				throw new InvalidOperationException("补帧失败: " + ex.Message, ex);
 			}
+		}
+	}
+
+	/// <summary>rife.cpp 出错时返回 null，本次会话余下的帧改用 ncnn。</summary>
+	private static SKBitmap? RunRifeCpp(SKBitmap img0, SKBitmap img1, float time, RifeInputPair? pair, bool fast)
+	{
+		try
+		{
+			if (_rifeCpp == null || !_rifeCpp.Fits(img0, fast))
+			{
+				_rifeCpp?.Dispose();
+				_rifeCpp = null;
+				string model = MobileModels.EnsureAsync(RifeCppEngine.ModelAsset).GetAwaiter().GetResult();
+				_rifeCpp = new RifeCppEngine(model, FileSystem.CacheDirectory, img0.Width, img0.Height, img0.ColorType, fast);
+				AppDebug.Log("补帧配置: " + ConfigSummary());
+			}
+			JobMetrics.SetDevice("GPU");
+			return _rifeCpp.Interpolate(img0, img1, time, pair);
+		}
+		catch (Exception ex) when (ex is InvalidOperationException or DllNotFoundException or EntryPointNotFoundException)
+		{
+			AppDebug.Log($"⚠ rife.cpp 不可用（{ex.Message}），改用 {RifeModels.Balanced.Label}");
+			_rifeCpp?.Dispose();
+			_rifeCpp = null;
+			_rifeCppBroken = true;
+			return null;
 		}
 	}
 

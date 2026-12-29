@@ -1,0 +1,83 @@
+rife.cpp
+Copyright 2026 playeriv65
+
+The network RIFE, its description in tests/reference.py, and the weights that the model 4.25.lite-exits was fine-tuned from:
+Practical-RIFE, https://github.com/hzwer/Practical-RIFE, MIT License
+
+  Copyright (c) 2021 hzwer
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+  THE SOFTWARE.
+
+The folder players/mpv, a filter for mpv and changes to mpv, is under the LGPL-2.1 or later (players/mpv/LICENSE) and not under the license of rife.cpp.
+Contains code of mpv, https://github.com/mpv-player/mpv, Copyright (c) the mpv developers; video/out/hwdec/hwdec_aimagereader.c: Copyright (c) 2021 sfan5
+
+RIFE Kit for Android contains mpv under the LGPL-2.1 or later, FFmpeg under the LGPL-3.0 or later, as shared libraries, and libraries of others under these and freer licenses: docs/android.md, players/mpv/sources.txt.
+
+The program `rife` contains libwebp, https://github.com/webmproject/libwebp, BSD License
+
+  Copyright (c) 2010, Google Inc. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are
+  met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in
+      the documentation and/or other materials provided with the
+      distribution.
+
+    * Neither the name of Google nor the names of its contributors may
+      be used to endorse or promote products derived from this software
+      without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+  "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+  LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+  A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+  HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+  SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+  LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+  DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+  THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+  (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+  OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+and stb_image and stb_image_write by Sean Barrett, https://github.com/nothings/stb, public domain
+
+The web page of RIFE Kit reads and writes video files with Mediabunny 1.66.8, https://github.com/Vanilagy/mediabunny, Mozilla Public License 2.0, Copyright (c) 2026-present, Vanilagy and contributors.
+It is a file of its own beside ours, unchanged: engine/mediabunny.js is dist/bundles/mediabunny.min.mjs of the package https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz, whose repository has the source.
+
+The files for Linux contain libc++, libc++abi and libunwind of LLVM, https://github.com/llvm/llvm-project, Apache License 2.0 with LLVM Exceptions
+
+The VapourSynth plugin is compiled with VapourSynth4.h, https://github.com/vapoursynth/vapoursynth, LGPL-2.1 or later, Copyright (c) Fredrik Mellbin, of which it uses declarations and short inline functions; all files with the headers of Vulkan,
+https://github.com/KhronosGroup/Vulkan-Headers, Apache License 2.0, Copyright (c) The Khronos Group Inc.
+
+The optical flow DIS, which RIFE Kit shows beside the network (src/engine/shaders/opponents/dis_*.slang), follows Kroeger et al. 2016 and in its steps and constants
+OpenCV, https://github.com/opencv/opencv, Apache License 2.0, Copyright (c) the OpenCV contributors
+
+The kernels for Metal (src/engine/metal) are our own code. Which two values of a matrix a lane holds follows BaseMMAFrag in MLX, https://github.com/ml-explore/mlx, MIT License, Copyright (c) 2023 Apple Inc.
+
+The program for the Hexagon DSP (src/engine/vulkan/hexagon) is our own code. How that processor's matrix unit and its DMA are used was learnt from two open projects, as docs/hexagon.md lists point by point:
+llama.cpp / ggml, https://github.com/ggml-org/llama.cpp, MIT License, Copyright (c) 2023-2026 The ggml authors
+MNN, https://github.com/alibaba/MNN, Apache License 2.0, Copyright (c) Alibaba Group Holding Limited
+
+The demo of RIFE Kit, tears-of-steel.mp4, is an excerpt of Tears of Steel, (CC) Blender Foundation | mango.blender.org, https://creativecommons.org/licenses/by/3.0/, reduced from 4K to 1920x856, encoded again, without sound.
+
+The film and the pictures of the product page (site/src/assets) show 8 seconds of Tears of Steel, (CC) Blender Foundation | mango.blender.org, https://creativecommons.org/licenses/by/3.0/, reduced to 1296x540 and 864x360, encoded again, without sound, once with frames made by RIFE Kit;
+those in site/src/assets/moment are two frames of it, cut from 4K, the one that rife.cpp made between them, and pictures of the motion that its network finds.
+
+The product page is set in Inter, https://github.com/rsms/inter, SIL Open Font License 1.1 (site/public/inter-LICENSE.txt), Copyright 2020 The Inter Project Authors.
+
+The pictures docs/images/player.jpg and player.zh.jpg show a frame of Tears of Steel, (CC) Blender Foundation | mango.blender.org, https://creativecommons.org/licenses/by/3.0/, reduced to 1280x570.
