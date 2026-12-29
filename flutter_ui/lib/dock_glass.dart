@@ -483,8 +483,7 @@ class DockReflection extends CustomPainter {
 
     // 加载期间和老引擎上保持一致的轮廓与中性底色。
     final tint = dark ? Colors.white : const Color(0xff1d2430);
-    final lift = DockCapsule.shadowOpacity(depth);
-    final strength = tray ? .75 - .20 * lift : .33 + .67 * lift;
+    final strength = tray ? .85 : .21 + .79 * depth;
     canvas.drawRRect(
       shape,
       Paint()
@@ -492,7 +491,7 @@ class DockReflection extends CustomPainter {
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: [
-            Colors.white.withValues(alpha: strength * (dark ? .018 : .04)),
+            Colors.white.withValues(alpha: strength * (dark ? .11 : .26)),
             tint.withValues(alpha: 0),
             tint.withValues(alpha: .012 * strength),
           ],
@@ -500,17 +499,17 @@ class DockReflection extends CustomPainter {
     );
     canvas.drawDRRect(
       shape,
-      shape.deflate(.68),
+      shape.deflate(.9),
       Paint()
         ..shader = LinearGradient(
-          begin: Alignment(.10 * bend, -1),
+          begin: Alignment(.13 * bend, -1),
           end: Alignment.bottomCenter,
           colors: [
-            Colors.white.withValues(alpha: strength * (dark ? .24 : .54)),
+            Colors.white.withValues(alpha: strength * (dark ? .25 : .475)),
             tint.withValues(alpha: .025 * strength),
             tint.withValues(alpha: .015 * strength),
           ],
-          stops: const [0, .42, 1],
+          stops: const [0, .49, 1],
         ).createShader(bounds),
     );
   }

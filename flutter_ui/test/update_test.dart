@@ -253,8 +253,9 @@ void main() {
     expect(previewText(notes), startsWith(title));
     expect(notes, contains('高质量 (ALH)'));
     expect(notes, contains('视频超分 · 双尺度自适应锐化'));
-    expect(notes, contains('0–100% 自由调节'));
-    expect(notes, contains('超过 70% 二次加力'));
+    expect(notes, isNot(contains('二次加力')));
+    expect(notes, isNot(contains('0–100% 自由调节')));
+    expect(notes, contains('逐帧强化发丝、字幕和动漫线稿'));
     expect(stable('v1.2.2').newerThan('1.2.1'), isTrue);
     final d = UpdateDevice()
       ..version = '1.2.2'

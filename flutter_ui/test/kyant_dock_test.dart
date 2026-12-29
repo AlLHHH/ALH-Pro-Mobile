@@ -52,7 +52,6 @@ void main() {
                 pressure: progress,
                 bend: bend,
                 dark: false,
-                labels: const Text('固定文字'),
                 fallback: const ColoredBox(key: fallback, color: Colors.blue),
               ),
             ),
@@ -96,17 +95,18 @@ void main() {
     expect(frames.single['pageHeight'], 84);
     expect(frames.single['page'].length, 320 * 84 * 4);
     expect(frames.single['page'].take(4), [244, 67, 54, 255]);
-    expect(frames.single['symbols'].length, 640 * 168 * 4);
-    expect(find.text('固定文字'), findsOneWidget);
-    final labelPosition = t.getCenter(find.text('固定文字'));
-    final pixels = frames.single['symbols'] as List<int>;
-    expect(pixels.any((c) => c != 0), isTrue);
-    // At 2x density the icons end at y=92, the text row starts below.
-    expect(pixels.skip(96 * 640 * 4).every((c) => c == 0), isTrue);
+    final symbols = frames.single['symbols'] as List<int>;
+    expect(symbols.length, 640 * 168 * 4);
+    // At 2x, the centres of the icon and text are at y=69 and y=105.
+    // Both go through Kyant's original lens, with clear space in between.
+    bool ink(int y0, int y1) =>
+        symbols.getRange(y0 * 640 * 4, y1 * 640 * 4).any((c) => c != 0);
+    expect(ink(48, 89), isTrue);
+    expect(ink(90, 93), isFalse);
+    expect(ink(96, 116), isTrue);
     await t.pumpWidget(fixture(progress: .8, x: 95));
     await drain(t, () => frames.length >= 2);
     expect(frames.last['x'], 95);
-    expect(t.getCenter(find.text('固定文字')), labelPosition);
     expect(frames.last['pressure'], .8);
     expect(frames.last.containsKey('symbols'), isFalse);
     expect(frames.last.containsKey('page'), isFalse);
@@ -300,20 +300,23 @@ void main() {
         fixture(
           x: 40 + i * 10.0,
           progress: 1,
-          page: i.isEven ? Colors.green : Colors.blue,
+          // A repeated color could match an older readback at the final x.
+          page: Color.fromARGB(255, 40 + i, 150, 220),
         ),
       );
-      await t.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 12)),
-      );
+      // Submit the last movement while the penultimate read may still be in flight.
+      if (i != 5) {
+        await t.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 12)),
+        );
+      }
       expect(frames.length - before, lessThanOrEqualTo(1));
     }
-    await drain(
-      t,
-      () =>
-          frames.last['x'] == 100 &&
-          frames.lastWhere((f) => f.containsKey('page'))['page'][0] == 76,
-    );
+    Iterable<int> lastPixel() =>
+        (frames.lastWhere((f) => f.containsKey('page'))['page'] as List<int>)
+            .take(4);
+    await drain(t, () => frames.last['x'] == 100 && lastPixel().first == 46);
+    expect(lastPixel(), orderedEquals([46, 150, 220, 255]));
     expect(frames.where((f) => f.containsKey('symbols')), hasLength(1));
     await t.pumpWidget(const SizedBox());
   });

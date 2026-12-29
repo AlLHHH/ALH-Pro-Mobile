@@ -9,7 +9,7 @@ import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  testWidgets('静止高光克制，按压不泛白，回落末段亮度连续', (t) async {
+  testWidgets('只压低边缘白线，保留玻璃面反光和回落末段亮度连续性', (t) async {
     await t.runAsync(() async {
       final program = await ui.FragmentProgram.fromAsset(
         'shaders/dock_surface.frag',
@@ -21,8 +21,8 @@ void main() {
         for (final surface in [null, material]) {
           for (final dark in [false, true]) {
             for (final tray in [true, false]) {
-              int? resting;
-              for (final depth in [0.0, .02, .5, 1.0]) {
+              int? previousPeak;
+              for (final depth in [0.0, .01, .02, .5, 1.0]) {
                 final recorder = ui.PictureRecorder();
                 final canvas = Canvas(recorder)..scale(3);
                 DockReflection(
@@ -48,29 +48,34 @@ void main() {
                       'tray=$tray dark=$dark shader=${surface != null} depth=$depth';
                   expect(
                     peak,
-                    inInclusiveRange(5, dark ? 90 : 185),
+                    inInclusiveRange(5, dark ? 132 : 202),
                     reason: detail,
                   );
-                  if (depth == 0) resting = peak;
-                  if (depth == .02) {
+                  if (depth == .01 || depth == .02) {
                     expect(
-                      (peak - resting!).abs(),
+                      (peak - previousPeak!).abs(),
                       lessThanOrEqualTo(2),
                       reason: detail,
                     );
                   }
+                  previousPeak = peak;
                   if (depth == 0 && tray) {
+                    // The narrow line is dimmed independently of the old wash.
+                    final expectedRim = surface == null
+                        ? (dark ? 73 : 136)
+                        : (dark ? 97 : 171);
+                    final expectedBody = surface == null
+                        ? (dark ? 15 : 36)
+                        : (dark ? 6 : 11);
+                    expect(peak, closeTo(expectedRim, 6), reason: detail);
                     expect(
-                      peak,
-                      lessThanOrEqualTo(dark ? 66 : 140),
+                      alpha(180, 30),
+                      closeTo(expectedBody, 2),
                       reason: detail,
                     );
                   }
-                  for (int y = 30; y < h - 30; y += 9) {
-                    for (int x = 84; x < w - 84; x += 12) {
-                      expect(alpha(x, y), lessThanOrEqualTo(9), reason: detail);
-                    }
-                  }
+                  // The original soft wash is still present 10 dp inside.
+                  expect(alpha(180, 30), greaterThan(0), reason: detail);
                 } finally {
                   frame.dispose();
                 }
@@ -460,6 +465,26 @@ void main() {
       ),
     ),
   );
+
+  testWidgets('compact icons and labels keep the existing tap and lens sizes', (
+    t,
+  ) async {
+    final tabs = <int>[];
+    await t.pumpWidget(fixture(width: 320, select: tabs.add));
+    await t.pumpAndSettle();
+    final dock = t.getRect(find.byType(Dock));
+    expect(dock.height, 56);
+    expect(t.getSize(pill).height, 48);
+    expect(find.byType(DockLens), findsOneWidget);
+    for (int i = 0; i < titles.length; ++i) {
+      final label = find.text(titles[i]);
+      expect(t.widget<Text>(label).style!.fontSize, 10.5);
+      final x = dock.left + 4 + (i + .5) * (dock.width - 8) / titles.length;
+      await t.tapAt(Offset(x, dock.top + 3));
+      await t.pumpAndSettle();
+      expect(tabs.last, i);
+    }
+  });
 
   test(
     'wider rim reaches the inner strokes while the optical centre stays flat',

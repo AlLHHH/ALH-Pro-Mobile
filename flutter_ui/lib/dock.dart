@@ -513,7 +513,6 @@ class _DockState extends State<Dock> with TickerProviderStateMixin {
                               bend: bounce ? bend : 0,
                               dark: dark,
                               fallback: fallback,
-                              labels: labels,
                             );
                           }
                           return Stack(

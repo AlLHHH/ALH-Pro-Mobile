@@ -116,85 +116,94 @@ class DockGlyph extends CustomPainter {
   final Offset center;
   final double depth, bend;
 
+  // One shared 24-unit grid for the native mask and Flutter vector paths.
   static final _shapes = [
+    // Photo. Keep a clear gap between the sun and the ridge.
     Path()
       ..addRRect(
         RRect.fromRectAndRadius(
-          const Rect.fromLTRB(3, 3, 21, 21),
-          const Radius.circular(3),
+          const Rect.fromLTRB(2.5, 3, 21.5, 21),
+          const Radius.circular(4.5),
         ),
       )
-      ..moveTo(3.6, 17)
-      ..lineTo(8.4, 11.8)
-      ..lineTo(11.8, 15.3)
-      ..lineTo(15.6, 11.4)
-      ..lineTo(20.5, 16.4)
-      ..addOval(Rect.fromCircle(center: const Offset(9, 8), radius: 1.25)),
+      ..addOval(Rect.fromCircle(center: const Offset(8.1, 8.3), radius: 1.35))
+      ..moveTo(3, 17.3)
+      ..lineTo(7.1, 13.4)
+      ..quadraticBezierTo(8.1, 12.4, 9.1, 13.4)
+      ..lineTo(11.1, 15.3)
+      ..lineTo(15.2, 11.1)
+      ..quadraticBezierTo(16.5, 9.8, 17.7, 11.1)
+      ..lineTo(21.3, 14.8),
+    // Playback with a segmented time ring.
     Path()
       ..addArc(
-        const Rect.fromLTWH(2.5, 2.5, 19, 19),
-        -math.pi * .45,
-        math.pi * .90,
+        const Rect.fromLTWH(2.4, 2.4, 19.2, 19.2),
+        -math.pi * .48,
+        math.pi * .96,
       )
       ..addArc(
-        const Rect.fromLTWH(2.5, 2.5, 19, 19),
-        math.pi * .57,
-        math.pi * .21,
+        const Rect.fromLTWH(2.4, 2.4, 19.2, 19.2),
+        math.pi * .60,
+        math.pi * .22,
       )
       ..addArc(
-        const Rect.fromLTWH(2.5, 2.5, 19, 19),
-        math.pi * .90,
-        math.pi * .20,
+        const Rect.fromLTWH(2.4, 2.4, 19.2, 19.2),
+        math.pi * .94,
+        math.pi * .12,
       )
       ..addArc(
-        const Rect.fromLTWH(2.5, 2.5, 19, 19),
-        math.pi * 1.22,
-        math.pi * .21,
+        const Rect.fromLTWH(2.4, 2.4, 19.2, 19.2),
+        math.pi * 1.18,
+        math.pi * .22,
       )
-      ..moveTo(10, 8.3)
-      ..lineTo(15.5, 12)
-      ..lineTo(10, 15.7)
+      ..moveTo(10, 8.5)
+      ..lineTo(15.7, 12)
+      ..lineTo(10, 15.5)
       ..close(),
+    // Open the top right corner so the enlarge arrow has its own space.
     Path()
-      ..addRRect(
-        RRect.fromRectAndRadius(
-          const Rect.fromLTRB(2, 4.5, 22, 19.5),
-          const Radius.circular(2.6),
-        ),
-      )
-      ..moveTo(7, 9)
-      ..lineTo(11, 12)
-      ..lineTo(7, 15)
+      ..moveTo(12, 5)
+      ..lineTo(6, 5)
+      ..quadraticBezierTo(2.5, 5, 2.5, 8.5)
+      ..lineTo(2.5, 16.3)
+      ..quadraticBezierTo(2.5, 19.8, 6, 19.8)
+      ..lineTo(17.5, 19.8)
+      ..quadraticBezierTo(21, 19.8, 21, 16.3)
+      ..lineTo(21, 12.5)
+      ..moveTo(8.5, 9.4)
+      ..lineTo(13.3, 12.5)
+      ..lineTo(8.5, 15.6)
       ..close()
-      ..moveTo(15.4, 8)
-      ..lineTo(18.5, 8)
-      ..lineTo(18.5, 11.1)
-      ..moveTo(17.8, 8.7)
-      ..lineTo(14.1, 12.4),
+      ..moveTo(16.8, 3.7)
+      ..lineTo(21.5, 3.7)
+      ..lineTo(21.5, 8.4)
+      ..moveTo(21.2, 4)
+      ..lineTo(15.9, 9.3),
     Path()
-      ..moveTo(3.5, 7)
-      ..lineTo(7, 7)
-      ..moveTo(1.5, 12)
-      ..lineTo(5.5, 12)
-      ..moveTo(3.5, 17)
-      ..lineTo(7, 17)
-      ..addOval(Rect.fromCircle(center: const Offset(15.2, 12), radius: 6.7)),
+      ..moveTo(4, 7)
+      ..lineTo(7.5, 7)
+      ..moveTo(1.7, 12)
+      ..lineTo(5.7, 12)
+      ..moveTo(4, 17)
+      ..lineTo(7.5, 17)
+      ..addOval(Rect.fromCircle(center: const Offset(15.6, 12), radius: 6.4)),
+    // Staggered controls with open centres.
     Path()
       ..moveTo(3, 5)
-      ..lineTo(7, 5)
-      ..moveTo(11, 5)
+      ..lineTo(6.8, 5)
+      ..moveTo(11.2, 5)
       ..lineTo(21, 5)
       ..moveTo(3, 12)
-      ..lineTo(13, 12)
-      ..moveTo(17, 12)
+      ..lineTo(12.8, 12)
+      ..moveTo(17.2, 12)
       ..lineTo(21, 12)
       ..moveTo(3, 19)
-      ..lineTo(7, 19)
-      ..moveTo(11, 19)
+      ..lineTo(6.8, 19)
+      ..moveTo(11.2, 19)
       ..lineTo(21, 19)
-      ..addOval(Rect.fromCircle(center: const Offset(9, 5), radius: 2))
-      ..addOval(Rect.fromCircle(center: const Offset(15, 12), radius: 2))
-      ..addOval(Rect.fromCircle(center: const Offset(9, 19), radius: 2)),
+      ..addOval(Rect.fromCircle(center: const Offset(9, 5), radius: 2.2))
+      ..addOval(Rect.fromCircle(center: const Offset(15, 12), radius: 2.2))
+      ..addOval(Rect.fromCircle(center: const Offset(9, 19), radius: 2.2)),
   ];
   static final _contours = [
     for (final path in _shapes)
@@ -218,7 +227,7 @@ class DockGlyph extends CustomPainter {
   void paint(Canvas canvas, Size box) {
     final brush = Paint()
       ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.9
+      ..strokeWidth = 1.8
       ..strokeJoin = StrokeJoin.round
       ..strokeCap = StrokeCap.round
       ..color = color;

@@ -188,8 +188,6 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 "}");
         private final Paint shadow = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint veil = new Paint();
-        private final Shader nightVeil, dayVeil;
         private final Paint brush = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final Paint ink = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
         private final RectF base = new RectF(), selection = new RectF(), local = new RectF();
@@ -214,13 +212,6 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             dp = scaleY;
             shade.setFloatUniform("textureWidth", (float) width);
             shadow.setShader(shade);
-            // Blend page contrast down towards the fixed text baseline. Reuse
-            // the same gradient in tray coordinates inside the moving lens.
-            float mid = height * .5f;
-            nightVeil = new LinearGradient(0, mid - 18 * dp, 0, mid + 4 * dp,
-                    0xb5121212, 0xe3121212, Shader.TileMode.CLAMP);
-            dayVeil = new LinearGradient(0, mid - 18 * dp, 0, mid + 4 * dp,
-                    0xb5fafafa, 0xe3fafafa, Shader.TileMode.CLAMP);
             // The gradient is fixed in lens space. Only its pose and opacity change.
             glow.setShader(new RadialGradient(0, 0, 1, Color.WHITE, 0x00ffffff, Shader.TileMode.CLAMP));
             highlight.setFloatUniform("angle", (float) (Math.PI / 4));
@@ -289,10 +280,10 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 lightBend = bend;
             }
             brush.setShader(RuntimeShaderKt.asAndroidRuntimeShader(highlight));
-            // Source-over keeps highlights bounded over bright content.
-            brush.setAlpha(Math.round(255 * opacity));
+            brush.setBlendMode(BlendMode.PLUS);
+            brush.setAlpha(Math.round(64 * opacity));
             brush.setStyle(Paint.Style.STROKE);
-            brush.setStrokeWidth(Math.max(1, .42f * dp));
+            brush.setStrokeWidth(Math.max(1, .5f * dp));
             canvas.save();
             canvas.translate(box.left, box.top);
             if (bend != 0f) {
@@ -305,6 +296,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             }
             canvas.restore();
             brush.setShader(null);
+            brush.setBlendMode(BlendMode.SRC_OVER);
             brush.setStyle(Paint.Style.FILL);
             brush.setColor(Color.WHITE);
         }
@@ -354,7 +346,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             corners[2] = corners[3] = corners[4] = corners[5] = r * (1f - .18f * Math.max(0f, bend));
             bubble.rewind();
             bubble.addRoundRect(selection, corners, Path.Direction.CW);
-            veil.setShader(dark ? nightVeil : dayVeil);
+            int surface = dark ? 0x66121212 : 0x66fafafa;
             // Rerecord a new page independently of the tray's optical geometry.
             // The runtime effect only depends on pressure and texture dimensions.
             if (trayDirty || !tray.hasDisplayList()) {
@@ -370,14 +362,13 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             canvas.save();
             canvas.clipPath(shell);
             canvas.drawRenderNode(tray);
-            canvas.drawPaint(veil);
+            canvas.drawColor(surface);
             canvas.clipOutPath(bubble);
             row(canvas, dark ? white : black, 1, dpX, slots);
             canvas.restore();
             canvas.save();
             canvas.clipOutPath(bubble);
-            float lift = progress * progress * (3f - 2f * progress);
-            rim(canvas, base, (dark ? .17f : .28f) * (1f - .26f * lift), 0);
+            rim(canvas, base, 1, 0);
             canvas.restore();
 
             PorterDuffColorFilter accent = dark ? blueDark : blueLight;
@@ -402,7 +393,7 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 try {
                     contents.translate(-left, -top);
                     contents.drawRenderNode(tray);
-                    contents.drawPaint(veil);
+                    contents.drawColor(surface);
                     row(contents, accent, number(call, "symbolScale"), dpX, slots);
                 } finally { lens.endRecording(); }
                 if (lensPressure != progress || lensBend != bend || !lastLens.equals(local)) {
@@ -421,13 +412,13 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
             canvas.drawColor(Color.argb(Math.round(25.5f * (1 - progress)),
                     Color.red(tint), Color.green(tint), Color.blue(tint)));
             canvas.drawColor(Color.argb(Math.round(7.65f * progress), 0, 0, 0));
-            int glowAlpha = Math.round((dark ? 10 : 15) * lift);
-            if (glowAlpha > 0) {
-                // Use the existing clip. Keep the light above the symbols.
-                glow.setAlpha(glowAlpha);
+            if (progress > .001f) {
+                // The existing bubble clip already defines the rounded edge.
+                float radius = Math.max(w, h) * .63f;
+                glow.setAlpha((int) (28 * progress));
                 canvas.save();
-                canvas.translate(x + (bend * .21f - .20f) * w, selection.top);
-                canvas.scale(w * .54f, h * .28f);
+                canvas.translate(x + bend * w * .15f, y);
+                canvas.scale(radius, radius);
                 canvas.drawRect(-1, -1, 1, 1, glow);
                 canvas.restore();
             }
@@ -437,11 +428,11 @@ final class KyantDock implements MethodChannel.MethodCallHandler {
                 shade.setFloatUniform("unit", dpX, dp);
                 shade.setFloatUniform("halfBox", w / (2 * dpX), h / (2 * dp));
                 shade.setFloatUniform("radii", corners[0] / dp, corners[2] / dp);
-                shade.setFloatUniform("strength", lift);
+                shade.setFloatUniform("strength", progress * progress * (3f - 2f * progress));
                 canvas.drawRect(selection.left - 10 * dpX, selection.top - 10 * dp,
                         selection.right + 10 * dpX, selection.bottom + 10 * dp, shadow);
             }
-            rim(canvas, selection, (dark ? .25f : .42f) * lift, bend);
+            rim(canvas, selection, progress, bend);
             if (first) {
                 Log.i(TAG, "Backdrop 2.0.2 active: " + trayLens.getClass().getName()
                         + ", AGSL Refraction + Dispersion + DefaultHighlight, " + bounds);
