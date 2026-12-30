@@ -66,16 +66,16 @@ const videoBitrateValues = [
 const videoBitrateModeOptions = ['自动', '动态 VBR', '恒定 CBR', '画质优先 CQ'];
 const videoGopOptions = ['1 秒', '2 秒', '3 秒', '5 秒', '10 秒'];
 const videoGopValues = [1, 2, 3, 5, 10];
-const videoQualityOptions = ['低', '中', '高', '极高', '自定义'];
-const upscaleQualityOptions = ['高', '极高', '自定义'];
+const videoQualityOptions = ['高', '极高', '自定义'];
+// Stored IDs are shared with native jobs. 0 and 1 were retired in 1.2.3.
+const highQualityId = 2;
+const ultraQualityId = 3;
 
-// Quality IDs stay stable in saved forms and native jobs, independent of position.
 int exportQuality(MapData form, int page) {
   final level = form['export$page'];
-  return level is int && level >= (page == 2 ? 2 : 0) && level <= 3
-      ? level
-      : 2;
+  return level is int && level == ultraQualityId ? ultraQualityId : highQualityId;
 }
+
 const videoBitratePresets = [
   2000, 4000, 6000, 8000, 12000, 16000, 20000, 30000,
   40000, 50000, 60000, 80000, 100000, 150000,
@@ -127,7 +127,7 @@ int resolvedVideoBitrateKbps(MapData x, int page) {
 
 const _legacyDefaults = <String, dynamic>{
   'animations': true,
-  'reduceMotionWhileProcessing': true,
+  'reduceMotionWhileProcessing': false,
   'liquidGlass': true,
   'sliderBounce': true,
   'swipePages': false,
@@ -217,15 +217,15 @@ MapData restoreOptions(MapData saved) {
     'blurRate': (0, 100),
     'blurBlend': (0, 100),
     'blurDirection': (0, 2),
-    'export3': (0, 3),
+    'export3': (highQualityId, ultraQualityId),
     'scale0': (0, 2),
     'scale1': (0, 2),
     'scale2': (0, 2),
     'jpeg': (0, 1),
     'jpegQuality': (1, 100),
     'videoSharpen': (0, 100),
-    'export1': (0, 3),
-    'export2': (2, 3),
+    'export1': (highQualityId, ultraQualityId),
+    'export2': (highQualityId, ultraQualityId),
     'codec1': (0, 3),
     'codec2': (0, 3),
     'codec3': (0, 3),
@@ -369,7 +369,7 @@ MapData snapshot(int page, MapData prefs, MapData x, List<MapData> files) {
         'VideoBitrateKbps': resolvedVideoBitrateKbps(x, page),
         'VideoBitrateMode': x['bitrateMode$page'] ?? 0,
         'VideoKeyFrameSec': videoGopValues[x['gop$page'] ?? 1],
-        'HighQuality': exportQuality(x, page) >= 2,
+        'HighQuality': true, // Legacy export flag, separate from the blur algorithm.
       },
       if (page == 2) ...{
         'Sharpen': x['videoSharpen'] ?? 0,

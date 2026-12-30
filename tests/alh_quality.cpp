@@ -8,10 +8,44 @@
 #include <vector>
 
 extern "C" {
+int alh_motion_sample_rows(const uint8_t*, int, uint8_t*, int, int, int,
+                           const int32_t*, int, const uint32_t*, int, int, int);
 int alh_adaptive_luma(uint8_t*, int, int, uint8_t*, int, int);
 void alh_bgra_to_nchw_rows(const uint8_t*, int, int, int, int, int, int, float*, int, int);
 void alh_nchw_to_bgra_rows(const float*, int, int, uint8_t*, int, int, int, int, int, int, int, int, int, int);
 void alh_resize_bgra_rows(const uint8_t*, int, int, int, uint8_t*, int, int, int, int, int);
+}
+
+// One pixel of negative X displacement yields a half-pixel luma tap
+// and a quarter-pixel chroma tap. Include unaligned planes and split rows.
+static bool motion_rows() {
+    constexpr int w = 122, h = 126, n = w*h*3/2;
+    constexpr int count = ((w+23)/24)*((h+23)/24), masks = ((w+7)/8)*((h+7)/8);
+    std::vector<uint8_t> src(n), out(n+1, 0x81);
+    std::vector<int32_t> flow(count*2);
+    std::vector<uint32_t> cells(masks, UINT32_MAX);
+    for (int i=0; i<n; ++i) src[i] = (i*73+13)%256;
+    for (int i=0; i<count; ++i) flow[i*2] = 256;
+    auto run = [&](int start, int end, int len = n, int points = count, int mask = masks) {
+        return alh_motion_sample_rows(src.data(), n, out.data(), len, w,h,
+                                      flow.data(),points,cells.data(),mask,start,end);
+    };
+    if (!run(1,h) || !run(0,h+2) || !run(0,h,n-1) ||
+        !run(0,h,n,count-1) || !run(0,h,n,count,masks-1)) return false;
+    flow[0] = INT32_MIN;
+    if (!run(0,h)) return false;
+    flow[0] = 256;
+    if (run(64,h) || run(0,64) || out[n] != 0x81) return false;
+    int i = 0;
+    for (int d : {1,2,2})
+        for (int y=0; y<h/d; y++) for (int x=0; x<w/d; x++,i++) {
+            int den = 2*d;
+            int expected = !x || y+1 == h/d ? src[i] :
+                (src[i]*(den-1) + src[i-1] + den/2)/den;
+            if (out[i] != expected) return false;
+        }
+    std::fill(cells.begin(),cells.end(),0);
+    return run(0,h)==0 && std::equal(src.begin(),src.end(),out.begin());
 }
 
 static bool pixel_roundtrip(int w, bool rgba) {
@@ -142,10 +176,13 @@ static bool sequence_reset(AlhCtx* ctx, int w, int h) {
             const bool text = i>=40 && i<160 && j>=80 && j<100 && i%10<3;
             frames[t*bytes+j*w+i] = text ? 235 : 32 + (x*13 + j*19 + (x/8)*17)%144;
         }
-    auto interpolate = [&](int pair, std::vector<uint8_t>& dst) {
+    auto sample = [&](int pair, std::vector<uint8_t>& dst, int count, const float* phases) {
         const auto a = frames.data()+pair*bytes, b = a+bytes;
         return alh_interp_planes(ctx,a,a+y,a+5*y/4,b,b+y,b+5*y/4,
-                                 3,times,dst.data(),dst.size()) == 3;
+                                 count,phases,dst.data(),dst.size()) == count;
+    };
+    auto interpolate = [&](int pair, std::vector<uint8_t>& dst) {
+        return sample(pair,dst,3,times);
     };
     alh_reset_sequence(ctx);
     if (!interpolate(0,first) || !interpolate(1,second)) return false;
@@ -153,10 +190,52 @@ static bool sequence_reset(AlhCtx* ctx, int w, int h) {
         return false;
     alh_reset_sequence(ctx);
     std::vector<uint8_t> again(3*bytes);
-    return interpolate(0,again) && first==again && interpolate(1,again) && second==again;
+    if (!interpolate(0,again) || first!=again || !interpolate(1,again) || second!=again)
+        return false;
+
+    // A reduced exposure must preserve both the selected taps and the flow
+    // history consumed on the following pair, including after a direction change.
+    struct Plan { int full, start, keep; float t[4]; };
+    const Plan plans[] = {
+        {4,1,2,{.125f,5.f/24,1-5.f/24,.875f}},
+        {3,1,1,{1.f/12,.25f,5.f/12}},
+        {3,0,2,{17.f/72,.625f,65.f/72}},
+        {3,1,2,{1-65.f/72,.375f,1-17.f/72}},
+    };
+    for (const auto& p : plans) {
+        std::vector<uint8_t> full(bytes*p.full), reduced(bytes*p.keep);
+        alh_reset_sequence(ctx);
+        if (!sample(0,full,p.full,p.t) || !interpolate(1,second)) return false;
+        alh_reset_sequence(ctx);
+        if (!sample(0,reduced,p.keep,p.t+p.start) || !interpolate(1,again) ||
+            !std::equal(reduced.begin(),reduced.end(),full.begin()+p.start*bytes) ||
+            second!=again) return false;
+
+        // Keep the I420 stride for motion-only Y slots. A rejected request
+        // cannot touch the caller's memory or change subsequent frame history.
+        alh_reset_sequence(ctx);
+        std::fill(reduced.begin(),reduced.end(),0xab);
+        const auto a = frames.data(), b = a+bytes;
+        auto probe = [&](size_t cap) {
+            return alh_interp_motion_luma(ctx,a,a+y,a+5*y/4,b,b+y,b+5*y/4,
+                                         p.keep,p.t+p.start,reduced.data(),cap);
+        };
+        if (probe(reduced.size()-1) != ALH_ERR_CAP ||
+            !std::all_of(reduced.begin(),reduced.end(),[](uint8_t z){return z==0xab;}) ||
+            probe(reduced.size()) != p.keep) return false;
+        for (int j=0; j<p.keep; ++j) {
+            auto slot = reduced.begin()+j*bytes;
+            if (!std::equal(slot,slot+y,full.begin()+(j+p.start)*bytes) ||
+                !std::all_of(slot+y,slot+bytes,[](uint8_t z){return z==0xab;})) return false;
+        }
+        if (!interpolate(1,again) || second!=again) return false;
+    }
+    return true;
 }
 
 int main() {
+    if (!motion_rows()) { fprintf(stderr, "CPU trajectory mismatch\n"); return 7; }
+    puts("PASS CPU motion rows, chroma, static mask, stripe boundaries and guards");
     if (!luma_filter()) { fprintf(stderr, "Luma filter mismatch\n"); return 6; }
     puts("PASS luma, borders, chroma and row buffer guards");
     luma_timing(1920,1080);
@@ -226,10 +305,10 @@ int main() {
             if (!std::all_of(out.begin()+frames*N,out.end(),[](uint8_t v){return v==0x55;})) return 8;
         }
         if (!sequence_reset(ctx,W,H)) {
-            fprintf(stderr,"Temporal reset failed tier=%d\n",tier);
+            fprintf(stderr,"Temporal reset or sparse exposure mismatch tier=%d\n",tier);
             return 10;
         }
-        printf("%s tier %d darkest=%d failures=%d\n",alh_build_tag(),tier,darkest,failures);
+        printf("%s tier %d darkest=%d failures=%d sparse exposure and motion luma OK\n",alh_build_tag(),tier,darkest,failures);
         alh_destroy(ctx);
     }
     return failures != 0;

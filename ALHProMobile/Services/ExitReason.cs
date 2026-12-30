@@ -8,6 +8,14 @@ internal static class ExitReason
     internal static bool StartupFailure(int pid, long start, int exitPid, long timestamp, int reason)
         => reason is 4 or 5 or 6 && Matches(pid, start, exitPid, timestamp) && timestamp - start <= 15000;
 
+    internal static bool StartupFailure(string previous, IEnumerable<(int Pid, long Time, int Reason)> exits)
+    {
+        var fields = previous.Split(',');
+        return fields.Length == 2 && int.TryParse(fields[0], out var pid) &&
+            long.TryParse(fields[1], out var start) &&
+            exits.Any(e => StartupFailure(pid, start, e.Pid, e.Time, e.Reason));
+    }
+
     internal static string Summary(int code, string reason) => code switch
     {
         3 => "系统内存不足",

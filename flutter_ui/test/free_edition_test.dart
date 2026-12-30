@@ -12,6 +12,6 @@ void main() {
     final restored = restoreOptions({'codec3': 1, 'export3': 0, 'scale0': 2});
     expect(restored['scale0'], 2);
     expect(restored['codec3'], 1);
-    expect(restored['export3'], 0);
+    expect(restored['export3'], 2);
   });
 }

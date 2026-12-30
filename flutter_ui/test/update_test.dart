@@ -244,6 +244,24 @@ void main() {
     expect(d.showChanges, isFalse);
     expect(find.byType(UpdateDialog), findsNothing);
   });
+  testWidgets('1.2.3 shows the installed changes after an upgrade', (t) async {
+    final notes = installedNotes('1.2.3');
+    expect(notes, contains('ALH 光流'));
+    expect(notes, contains('手动选择 GPU'));
+    expect(notes, contains('自适应锐化'));
+    expect(notes, contains('默认关闭'));
+    expect(notes, contains('自定义码率保留'));
+    expect(stable('v1.2.3').newerThan('1.2.2'), isTrue);
+    final d = UpdateDevice()
+      ..version = '1.2.3'
+      ..showChanges = true
+      ..release = stable('v1.2.2');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.3'), findsOneWidget);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
+
   testWidgets('1.2.2 leads with ALH Frame on first launch and in previews', (
     t,
   ) async {

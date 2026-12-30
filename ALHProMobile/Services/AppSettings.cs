@@ -27,6 +27,17 @@ public enum AppThemeMode
 
 public static class AppSettings
 {
+	// Android can restore an older preference with a different Java type.
+	// Isolate that key without clearing the user's other settings.
+	internal static T ReadPreference<T>(string key, T fallback)
+	{
+		try { return Preferences.Default.Get(key, fallback); }
+		catch (Exception ex) when (ex is InvalidCastException or Java.Lang.ClassCastException)
+		{
+			return fallback;
+		}
+	}
+
 	private const string KeyKeepScreen = "keep_screen_on";
 
 	private const string KeyShowLog = "show_log_panel";
@@ -75,7 +86,7 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("keep_screen_on", true);
+			return ReadPreference("keep_screen_on", true);
 		}
 		set
 		{
@@ -87,11 +98,11 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("show_log_panel", true);
+			return ReadPreference("show_log_panel", true);
 		}
 		set
 		{
-			if (Preferences.Default.Get("show_log_panel", true) == value)
+			if (ReadPreference("show_log_panel", true) == value)
 			{
 				return;
 			}
@@ -312,7 +323,7 @@ public static class AppSettings
 		{
 			try
 			{
-				return Preferences.Default.Get(KeyRifeHalfResFlow, false);
+				return ReadPreference(KeyRifeHalfResFlow, false);
 			}
 			catch
 			{
@@ -323,7 +334,12 @@ public static class AppSettings
 		{
 			try
 			{
-				if (Preferences.Default.Get(KeyRifeHalfResFlow, false) == value)
+				// A restored value of a different type must be replaced on the
+				// next explicit selection, even when selecting the default.
+				bool unchanged = Preferences.Default.ContainsKey(KeyRifeHalfResFlow)
+					? ReadPreference(KeyRifeHalfResFlow, !value) == value
+					: !value;
+				if (unchanged)
 				{
 					return;
 				}
@@ -341,12 +357,12 @@ public static class AppSettings
 		get
 		{
 			// build 54: 图片页默认模型改为 0=通用（不再默认 1=动漫）；已主动保存过偏好的旧用户保留原值。
-			return Math.Clamp(Preferences.Default.Get(KeyUpscaleModel, 0), 0, UpscaleService.MaxPhotoModelIndex);
+			return Math.Clamp(ReadPreference(KeyUpscaleModel, 0), 0, UpscaleService.MaxPhotoModelIndex);
 		}
 		set
 		{
 			int num = Math.Clamp(value, 0, UpscaleService.MaxPhotoModelIndex);
-			if (Preferences.Default.Get(KeyUpscaleModel, 0) != num)
+			if (ReadPreference(KeyUpscaleModel, 0) != num)
 			{
 				Preferences.Default.Set(KeyUpscaleModel, num);
 				UpscaleService.ResetSession();
@@ -359,7 +375,7 @@ public static class AppSettings
 	{
 		get
 		{
-			int stored = Preferences.Default.Get(KeyBlurRepairMode, 0);
+			int stored = ReadPreference(KeyBlurRepairMode, 0);
 			int mode = (int)BlurPreScalePolicy.FromPreference(stored);
 			if (stored != mode) Preferences.Default.Set(KeyBlurRepairMode, mode);
 			return mode;
@@ -386,7 +402,7 @@ public static class AppSettings
 	{
 		get
 		{
-			return VideoUpscalePolicy.Model(Preferences.Default.Get(KeyVideoModel, 0));
+			return VideoUpscalePolicy.Model(ReadPreference(KeyVideoModel, 0));
 		}
 		set
 		{
@@ -415,11 +431,11 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_quality", 0) == 1 ? 1 : 0;
+			return ReadPreference("interp_quality", 0) == 1 ? 1 : 0;
 		}
 		set
 		{
-			if (Preferences.Default.Get("interp_quality", 0) != value)
+			if (ReadPreference("interp_quality", 0) != value)
 			{
 				Preferences.Default.Set("interp_quality", value);
 				RifeService.ResetSession();
@@ -431,11 +447,11 @@ public static class AppSettings
 	{
 		get
 		{
-			return Preferences.Default.Get("interp_model", 0) == 1 ? 1 : 0;
+			return ReadPreference("interp_model", 0) == 1 ? 1 : 0;
 		}
 		set
 		{
-			if (Preferences.Default.Get("interp_model", 0) != value)
+			if (ReadPreference("interp_model", 0) != value)
 			{
 				Preferences.Default.Set("interp_model", value);
 				RifeService.ResetSession();
@@ -467,7 +483,7 @@ public static class AppSettings
 		get
 		{
 			// 老版本可能写过越界值(或整型损坏),读的时候也夹一次,避免把非法档位传给原生层。
-			return Math.Clamp(Preferences.Default.Get("alh_tier", 1), 0, 2);
+			return Math.Clamp(ReadPreference("alh_tier", 1), 0, 2);
 		}
 		set
 		{
@@ -663,7 +679,7 @@ public static class AppSettings
 		try
 		{
 			InferenceBackendMode backend = InferenceBackend;
-			L("推理后端: " + InferenceBackendName(backend) + "（超分与补帧共用；自动=实测择快并缓存；ALH Frame 始终 CPU）");
+			L("推理后端: " + InferenceBackendName(backend) + "（ALH 光流使用 CPU，高质量运动模糊仅在手动选择 GPU 时尝试加速轨迹采样）");
 		}
 		catch
 		{

@@ -250,6 +250,17 @@ internal static class JobMetrics
             Interlocked.CompareExchange(ref active, null, call);
         }
     }
+    // The queue batches notifications. Read the current unit for the live panel
+    // without sending a notification or copying the batch on every frame.
+    internal static string LiveFrameMessage(string message, string stage, int current, int total)
+    {
+        if (stage != "运动模糊" || current <= 0 || total <= 0) return message;
+        const string label = "运动模糊 第";
+        int start = message.IndexOf(label, StringComparison.Ordinal);
+        if (start < 0 || !message.EndsWith("帧", StringComparison.Ordinal)) return message;
+        return $"{message[..start]}{label}{current}帧/共{total}帧";
+    }
+
     internal static string ProgressText(string message, bool stopping, bool paused = false)
     {
         var call = Volatile.Read(ref active);

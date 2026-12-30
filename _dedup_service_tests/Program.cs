@@ -39,6 +39,7 @@ internal static class Program
         Run("abi.nativeImportsAndBundledSoExports", TestNativeImportsAndLibs);
         Run("abi.headerContractCrossCheck", TestHeaderContract);
         Run("alh.beginRunToleratesMissingNative", TestBeginRunMissingNative);
+        Run("alh.retryTemporaryExposureFailure", TestTemporaryExposureFailure);
         Run("alh.disableV2WarnsOnce", TestDisableV2WarnsOnce);
         Run("source.alhFlowServiceWiring", TestAlhFlowWiring);
 
@@ -326,7 +327,7 @@ internal static class Program
             .Select(m => new { Method = m, Attr = m.GetCustomAttribute<DllImportAttribute>() })
             .Where(x => x.Attr != null)
             .ToList();
-        string[] want = { "alh_interp_pair", "alh_set_tier", "alh_set_threads", "alh_set_flags", "alh_reset", "alh_build_tag", "alh_tier_fingerprint", "alh_create", "alh_reconfigure", "alh_reset_sequence", "alh_destroy", "alh_interp_planes" };
+        string[] want = { "alh_interp_pair", "alh_set_tier", "alh_set_threads", "alh_set_flags", "alh_reset", "alh_build_tag", "alh_tier_fingerprint", "alh_create", "alh_reconfigure", "alh_reset_sequence", "alh_destroy", "alh_interp_planes", "alh_interp_motion_luma" };
         var entries = imports.Select(x => x.Attr!.EntryPoint ?? x.Method.Name).ToList();
         foreach (var w in want) Assert(entries.Contains(w), "missing DllImport " + w);
         Eq(imports.Count, want.Length, "DllImport count");
@@ -398,6 +399,25 @@ internal static class Program
         Eq(StubLog.Lines.Count(l => l.Contains("ALH Frame 初始化失败")), 1, "missing-native warning stays once");
     }
 
+    private static void TestTemporaryExposureFailure()
+    {
+        var type = typeof(AlhFlowService);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        type.GetMethod("HandleContextFailure",flags)!.Invoke(null,new object[]{new OutOfMemoryException()});
+        Assert(!AlhFlowService.SupportsExposureTimes, "Context fault not isolated");
+        try
+        {
+            type.GetMethod("InterpPairTiered",flags)!.Invoke(null, new object[] {
+                new byte[6], new byte[6], 2, 2, 2, new byte[6], 1, new float[] { .25f }, true
+            });
+            throw new Exception("Exposure times silently used the uniform v1 kernel");
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException is InvalidOperationException e &&
+            e.Message.Contains("曝光采样初始化失败")) { }
+        AlhFlowService.BeginRun(1);
+        Assert(AlhFlowService.SupportsExposureTimes, "Transient exposure fault survived a new run");
+    }
+
     private static void TestDisableV2WarnsOnce()
     {
         var t = typeof(AlhFlowService);
@@ -406,6 +426,7 @@ internal static class Program
         StubLog.Clear();
         mi!.Invoke(null, new object[] { "单元测试-缺符号" });
         mi.Invoke(null, new object[] { "单元测试-第二次" });
+        AlhFlowService.BeginRun(1);
         Eq(StubLog.Lines.Count(l => l.Contains("回退 v1")), 1, "v1 fallback warning must be logged once per process");
         Eq((int)t.GetField("_v2Unavailable", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!, 1, "_v2Unavailable latched");
     }

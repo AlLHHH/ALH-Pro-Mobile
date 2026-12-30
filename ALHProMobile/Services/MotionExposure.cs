@@ -1,6 +1,8 @@
 #nullable enable
 using System;
+using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace ALHProMobile.Services;
 
@@ -42,13 +44,14 @@ internal sealed class MotionExposure
     private readonly int columns, rows;
     private (int X, int Y)[]? motion;
 
-    internal MotionExposure(int width, int height, MotionBlurSettings settings)
+    internal MotionExposure(int width, int height, MotionBlurSettings settings, int threadBudget = 1)
     {
         if (width < 2 || height < 2 || ((width | height) & 1) != 0)
             throw new ArgumentException("运动模糊需要宽高均为偶数的视频");
         this.width = width;
         this.height = height;
         this.settings = settings;
+        workers = (long)width * height < 320 * 240 ? 1 : Math.Clamp(threadBudget, 1, 3);
         size = checked(width * height * 3 / 2);
         past = settings.Backward ? new byte[size] : Array.Empty<byte>();
         columns = (width + Block - 1) / Block;
@@ -81,17 +84,55 @@ internal sealed class MotionExposure
         int sides = settings.Direction == BlurDirection.Both ? 2 : 1;
         int count = Math.Min(capacity / sides, sides == 2 ? 3 : 5);
         if (count < 1) throw new InvalidOperationException("当前分辨率超出 ALH 运动模糊的内存上限，请选择快速算法");
+        bool track = MotionTrajectory.Fits(width, height);
+        if (track) count = Math.Min(count, sides == 2 ? 2 : 3);
         var times = new float[count * sides];
         // If the shutters overlap, both integrations share the same ordered
         // midpoint samples. Never ask the flow kernel to produce duplicates.
         double reach = Math.Min(Reach(intervalRatio), 1.0 / sides);
         for (int i = 0; i < count; i++)
         {
-            float t = (float)Tap((i + .5) / count, reach);
+            float t = (float)Tap(PhasePosition(i, count, track && sides == 2), reach);
             if (settings.Forward) times[i] = t;
             if (settings.Backward) times[times.Length - 1 - i] = 1 - t;
         }
         return times;
+    }
+
+    // The two middle phases protect against disappearing subjects and
+    // fragmentation. Trajectory sampling needs only those plus the selected
+    // endpoint(s). Keep the original phase grid for exposure length and VFR.
+    internal readonly record struct ExposurePlan(float[] Times, int FullCount, int First, double IntervalRatio);
+    private ExposurePlan? cachedPlan;
+    private int cachedCapacity;
+
+    internal ExposurePlan Plan(int capacity, double intervalRatio)
+    {
+        if (cachedCapacity == capacity && cachedPlan is { } previous && previous.IntervalRatio == intervalRatio)
+            return previous;
+        var times = Phases(capacity, intervalRatio);
+        int count = times.Length, first = 0, last = count - 1;
+        if (MotionTrajectory.Fits(width, height))
+        {
+            int probe = TrackingProbe(count, intervalRatio).Index;
+            first = (count - 1) / 2;
+            last = count / 2;
+            if (settings.Forward)
+            {
+                first = Math.Min(first, probe);
+                last = Math.Max(last, probe);
+            }
+            if (settings.Backward)
+            {
+                first = Math.Min(first, count - 1 - probe);
+                last = Math.Max(last, count - 1 - probe);
+            }
+            if (first != 0 || last != count - 1) times = times[first..(last + 1)];
+        }
+        var plan = new ExposurePlan(times, count, first, intervalRatio);
+        cachedPlan = plan;
+        cachedCapacity = capacity;
+        return plan;
     }
 
     // Fade out tiny changes from codec noise. The static endpoint test is
@@ -112,6 +153,35 @@ internal sealed class MotionExposure
         if (settings.Backward) past[i] = (byte)Protect(b, behind, change);
     }
 
+    private static readonly Lazy<bool> NativeBlendReady = new(() =>
+    {
+        try
+        {
+            if (!NativeLibrary.TryLoad("alhpix", typeof(MotionExposure).Assembly, null, out nint handle) ||
+                handle == IntPtr.Zero) return false;
+            try { return NativeLibrary.TryGetExport(handle, "alh_motion_blend_i420", out _); }
+            finally { NativeLibrary.Free(handle); }
+        }
+        catch { return false; }
+    });
+
+    [DllImport("alhpix", CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe int alh_motion_blend_i420(
+        byte* src, byte* past, byte* output, int size, int flags, int weight);
+
+    private unsafe bool TryNativeBlend(byte[] src, byte[] output, bool includeOutput)
+    {
+        if (size < 32768 || weight is < 0 or > Scale ||
+            src.Length < size || output.Length < size || (hasPast && past.Length < size) ||
+            !NativeBlendReady.Value) return false;
+        int flags = (hasPast ? 1 : 0) | (includeOutput ? 2 : 0);
+        if (flags == 0) return false;
+        fixed (byte* pSrc = src, pOut = output, pPast = past)
+        {
+            return alh_motion_blend_i420(pSrc, hasPast ? pPast : null, pOut, size, flags, weight) == 0;
+        }
+    }
+
     // Close a shot with the part that belongs to it. Never mix a cut,
     // seek gap, or last frame with the next shot.
     internal void Finish(byte[] current, byte[] output, CancellationToken token)
@@ -119,8 +189,11 @@ internal sealed class MotionExposure
         token.ThrowIfCancellationRequested();
         if (hasPast)
         {
-            for (int i = 0; i < size; i++)
-                output[i] = (byte)((current[i] * (Scale - weight) + past[i] * weight + Scale / 2) / Scale);
+            if (!TryNativeBlend(current, output, includeOutput: false))
+            {
+                for (int i = 0; i < size; i++)
+                    output[i] = (byte)((current[i] * (Scale - weight) + past[i] * weight + Scale / 2) / Scale);
+            }
         }
         else current.AsSpan(0, size).CopyTo(output);
         hasPast = false;
@@ -163,6 +236,26 @@ internal sealed class MotionExposure
         if ((Fixed(i-stride-1) && Fixed(i+stride+1)) ||
             (Fixed(i-stride+1) && Fixed(i+stride-1))) return 0;
         return support;
+    }
+
+    // Two moving surfaces may happen to have the same colour at an
+    // endpoint. Require motion in this plane too, not just in the luma
+    // cell. Keep a stationary stroke even beside a moving subject.
+    private static bool MovingPatch(byte[] a, byte[] b, int i, int stride, bool wide)
+    {
+        bool Changed(int j) => Math.Abs(a[j]-b[j]) > 5;
+        if (!Changed(i-4) && !Changed(i+4) && !Changed(i-4*stride) && !Changed(i+4*stride))
+        {
+            // Fast pans can overlap a whole lock of hair, not just a
+            // single dot. Look farther only in a dense moving region.
+            if (!wide || (!Changed(i-12) && !Changed(i+12) &&
+                !Changed(i-12*stride) && !Changed(i+12*stride))) return false;
+        }
+        bool Fixed(int j) => !Changed(j) && Math.Abs(a[j]-a[i]) <= 8 && Math.Abs(b[j]-b[i]) <= 8;
+        bool Line(int step) => Fixed(i-step) && Fixed(i+step);
+        bool Edge(int j) => Math.Abs(a[j]-a[i]) > 10 && Math.Abs(b[j]-b[i]) > 10;
+        if (!Edge(i-1) && !Edge(i+1) && !Edge(i-stride) && !Edge(i+stride)) return true;
+        return !Line(1) && !Line(stride) && !Line(stride-1) && !Line(stride+1);
     }
 
     // Feather phase quantization only within the same moving edge. A
@@ -260,13 +353,247 @@ internal sealed class MotionExposure
         return drift != 0 && (left == right || drift == Drift(right));
     }
 
-    // All samples are borrowed from the same native call in time order.
-    // This loop consumes them before ALH can reuse its 64 MiB workspace.
-    internal void Accumulate(byte[] a, byte[] b, byte[] output, byte[] samples, int count,
-        CancellationToken token, double intervalRatio = 1)
+    // Evaluate the native warp before integrating it. On a failed match,
+    // especially at an occlusion, ALH can invent tiny corners in both
+    // middle phases. A moving straight edge by itself is not a corner.
+    private const int Cell = 32;
+    private readonly record struct Confidence(int Motion, int Risk);
+    private Confidence[]? confidence;
+    private Confidence[]? scan;
+
+    private int Corner(byte[] plane, int i)
+    {
+        int v = 2 * plane[i];
+        int h = Math.Abs(v - plane[i-2] - plane[i+2]);
+        int d = Math.Abs(v - plane[i-2*width] - plane[i+2*width]);
+        return Math.Max(0, Math.Min(h, d) - 20);
+    }
+
+    private bool IsFragmented(byte[] a, byte[] b, byte[] samples, int count,
+        int left, int right, CancellationToken token)
+    {
+        int cols = (width + Cell - 1) / Cell, rows = (height + Cell - 1) / Cell;
+        bool perPixel = !MotionTrajectory.Fits(width, height);
+        if (perPixel)
+        {
+            confidence ??= new Confidence[cols * rows];
+            scan ??= new Confidence[width];
+        }
+        long change = 0, sourceA = 0, sourceB = 0, midA = 0, midB = 0, total = 0;
+        int last = (count - 1) * size;
+        int sides = settings.Direction == BlurDirection.Both ? 2 : 1;
+        for (int row = 0; row < rows; row++)
+        {
+            token.ThrowIfCancellationRequested();
+            for (int col = 0; col < cols; col++)
+            {
+                int n = 0, delta = 0, moving = 0, residual = 0, low = 255, high = -255;
+                int ca = 0, cb = 0, cl = 0, cr = 0;
+                int bottom = Math.Min(height - 2, (row + 1) * Cell);
+                int end = Math.Min(width - 2, (col + 1) * Cell);
+                for (int y = row * Cell + 2; y < bottom; y += 3)
+                for (int x = col * Cell + 2; x < end; x += 3)
+                {
+                    int i = y * width + x, diff = Math.Abs(a[i] - b[i]);
+                    n++;
+                    delta += diff;
+                    ca += Corner(a, i);
+                    cb += Corner(b, i);
+                    cl += Corner(samples, left+i);
+                    cr += Corner(samples, right+i);
+                    if (!perPixel) continue;
+                    low = Math.Min(low, a[i] - b[i]);
+                    high = Math.Max(high, a[i] - b[i]);
+                    moving += Math.Clamp(diff - 5, 0, 24);
+                    // Only compare phases at the open end of each shutter.
+                    // The far end of a one-sided shutter need not resemble B.
+                    if (settings.Forward) residual += Math.Abs(samples[i] - a[i]);
+                    if (settings.Backward) residual += Math.Abs(samples[last+i] - b[i]);
+                }
+                if (n == 0)
+                {
+                    // A partial last cell may be narrower than the stencil.
+                    int nearest = end <= col*Cell+2 ? 1 : cols;
+                    if (perPixel) confidence![row*cols+col] = confidence[row*cols+col-nearest];
+                    continue;
+                }
+                change += delta; sourceA += ca; sourceB += cb;
+                midA += cl; midB += cr; total += n;
+                if (!perPixel) continue;
+                // Uniform brightness ramps do not move texture.
+                int variation = Math.Max(0, high - low - 8);
+                int miss = residual / (n * sides);
+                int motion = Math.Clamp(Math.Min(moving * 2 / n - 5, variation), 0, 12);
+                int excess = Math.Min(cl, cr) - Math.Max(ca, cb);
+                int damage = Math.Clamp(excess * 100 / n - 20, 0, 256);
+                int risk = Math.Clamp((Math.Min(miss, variation) - 8) * 8 + damage, 0, 256);
+                confidence![row*cols+col] = new(motion, risk);
+            }
+        }
+        // A hard edit on a common background can escape the video cut
+        // detector. Require widespread change AND new detail in BOTH
+        // middle samples. Do not reject a pan or an ordinary dissolve.
+        return change > total * 24 &&
+            Math.Min(midA, midB) * 100 > Math.Max(sourceA, sourceB) * 115 + total * 4;
+    }
+
+    // Interpolate between cell centres. Y and the subsampled U/V planes
+    // share the same confidence field, with no per-frame scratch images.
+    private void FillScan(int row, int divisor)
+    {
+        int cols = (width + Cell - 1) / Cell;
+        int rows = (height + Cell - 1) / Cell;
+        var grid = confidence!;
+        int y = Math.Max(0, row * divisor - Cell / 2);
+        int top = (y / Cell) * cols, bottom = Math.Min(top + cols, (rows - 1) * cols);
+        int fy = y % Cell;
+        Confidence VerticalAt(int c)
+        {
+            var a = grid[top+c]; var b = grid[bottom+c];
+            return new(a.Motion * (Cell-fy) + b.Motion * fy, a.Risk * (Cell-fy) + b.Risk * fy);
+        }
+        var left = VerticalAt(0);
+        for (int c = 0, x = 0; x < width / divisor; c++)
+        {
+            var right = VerticalAt(Math.Min(c, cols-1));
+            int end = Math.Min(width, c * Cell + Cell/2);
+            for (; x * divisor < end; x++)
+            {
+                int fx = x * divisor - c * Cell + Cell/2;
+                scan![x] = new((left.Motion*(Cell-fx) + right.Motion*fx + 512) >> 10,
+                    (left.Risk*(Cell-fx) + right.Risk*fx + 512) >> 10);
+            }
+            left = right;
+        }
+    }
+
+    // Under uncertain flow move exposure towards the current real frame,
+    // never towards the other face of the occlusion.
+    private static int Anchor(int mean, int source, int nearest, int second, int risk)
+    {
+        int local = (source + 2 * nearest + second + 2) >> 2;
+        return (mean * (256-risk) + local * risk + 128) >> 8;
+    }
+
+    private MotionTrajectory? trajectory;
+    private readonly int workers;
+    internal MotionGpuRoute? Gpu { get; init; }
+    internal int NativeCpuSamples { get; private set; }
+
+    // Match the two useful phases of a three-bin half-shutter. A tiny
+    // displacement in the nearest bin is often below pixel precision.
+    private static double PhasePosition(int i, int count, bool halfShutter) =>
+        halfShutter && count == 2 ? (i + 1.5) / 3 : (i + .5) / count;
+
+    private (int Index, double Scale) TrackingProbe(int count, double intervalRatio)
     {
         int sides = settings.Direction == BlurDirection.Both ? 2 : 1;
-        if (count < sides || count % sides != 0 || samples.Length < checked(size * count))
+        int steps = count / sides;
+        double reach = Reach(intervalRatio);
+        double span = Math.Min(reach, 1.0 / sides);
+        double Time(int index) => Tap(PhasePosition(index, steps, sides == 2), span);
+        int probe = 0;
+        while (probe+1 < steps && Time(probe+1) <= .30) probe++;
+        double time = Time(probe);
+        return (probe, time > 0 ? reach / time : 0);
+    }
+
+    private void IntegrateTrajectories(byte[] a, byte[] b, byte[] output, byte[] samples,
+        int count, int first, double intervalRatio, CancellationToken token)
+    {
+        var paths = trajectory ??= new MotionTrajectory(width, height);
+        var (probe, scale) = TrackingProbe(count, intervalRatio);
+        paths.Measure(a, b, token);
+        if (!paths.HasActivity)
+        {
+            // No contribution on either side. Close any previous exposure
+            // before dropping its history; the native sequence is still valid.
+            Finish(a, output, token);
+            return;
+        }
+        if (settings.Forward) paths.Track(a, samples, (probe-first)*size, scale, token);
+        // All readers must finish using the previous half shutter before
+        // the backward pass overwrites it. Each worker owns whole rows.
+        Render(a, false);
+        if (!settings.Backward) return;
+        paths.Track(b, samples, (count-1-probe-first)*size, scale, token);
+        Render(b, true);
+        hasPast = true;
+
+        void Render(byte[] src, bool save)
+        {
+            if (!save && (!settings.Forward || !paths.HasMotion))
+            {
+                Finish(src, output, token);
+                return;
+            }
+            if (save && !paths.HasMotion)
+            {
+                src.AsSpan(0, size).CopyTo(past);
+                return;
+            }
+            byte[] dest = save ? past : output;
+            bool sampled = Gpu?.TrySample(paths, src, dest, workers, token) == true;
+            if (!sampled && paths.TryNativeSample(src, dest, workers, token))
+            {
+                NativeCpuSamples++;
+                sampled = true;
+            }
+            if (save && sampled) return;
+            if (sampled && weight == Scale) return;
+            if (sampled && TryNativeBlend(src, output, includeOutput: true)) return;
+            void Stripe(int part)
+            {
+                int start = 0;
+                for (int plane = 0; plane < 3; plane++)
+                {
+                    int divisor = plane == 0 ? 1 : 2;
+                    int w = width / divisor, h = height / divisor;
+                    int end = h*(part+1)/workers;
+                    for (int y = h*part/workers; y < end; y++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        int i = start+y*w;
+                        for (int x = 0; x < w; x++,i++)
+                        {
+                            if (save)
+                                past[i] = (byte)paths.Sample(src,i,x,y,divisor);
+                            else
+                            {
+                                int delta = hasPast ? past[i] - src[i] : 0;
+                                delta += (sampled ? output[i] : paths.Sample(src,i,x,y,divisor)) - src[i];
+                                output[i] = (byte)((src[i]*Scale + delta*weight + Scale/2)/Scale);
+                            }
+                        }
+                    }
+                    start += w*h;
+                }
+            }
+            if (workers == 1) Stripe(0);
+            else Parallel.For(0, workers, new ParallelOptions
+            {
+                CancellationToken = token, MaxDegreeOfParallelism = workers
+            }, Stripe);
+        }
+    }
+
+    // All samples are borrowed from the same native call in time order.
+    // This loop consumes them before ALH can reuse its 64 MiB workspace.
+    // A false return closes this exposure and invalidates native flow history.
+    internal bool Accumulate(byte[] a, byte[] b, byte[] output, byte[] samples, int count,
+        CancellationToken token, double intervalRatio = 1) =>
+        AccumulateCore(a, b, output, samples, count, 0, count, token, intervalRatio);
+
+    internal bool Accumulate(byte[] a, byte[] b, byte[] output, byte[] samples, ExposurePlan plan,
+        CancellationToken token) =>
+        AccumulateCore(a, b, output, samples, plan.FullCount, plan.First, plan.Times.Length, token, plan.IntervalRatio);
+
+    private bool AccumulateCore(byte[] a, byte[] b, byte[] output, byte[] samples, int count,
+        int firstPhase, int written, CancellationToken token, double intervalRatio)
+    {
+        int sides = settings.Direction == BlurDirection.Both ? 2 : 1;
+        if (count < sides || count % sides != 0 || firstPhase < 0 || written <= 0 || firstPhase > count - written ||
+            samples.Length < checked(size * written))
             throw new ArgumentException("ALH 运动模糊采样不完整");
         int n = count / sides;
         // For a long exposure, integrate full bins plus the fractional bin at
@@ -278,15 +605,23 @@ internal sealed class MotionExposure
         bool shared = sides == 2 && bins == count;
         int area = width * height;
         int start = 0, end = area, stride = width;
-        int middleLeft = (count - 1) / 2 * size, middleRight = count / 2 * size;
+        int middleLeft = ((count - 1) / 2 - firstPhase) * size, middleRight = (count / 2 - firstPhase) * size;
         token.ThrowIfCancellationRequested();
-        if (LostSubject(a, b, samples, area, middleLeft, middleRight))
+        bool measure = width >= 32 && height >= 32 && count >= 2;
+        if (LostSubject(a, b, samples, area, middleLeft, middleRight) ||
+            (measure && IsFragmented(a, b, samples, count, middleLeft, middleRight, token)))
         {
             // Keep valid exposure from the previous pair and clear the next
             // one, just as for an invalid luma plane in MotionBlurRenderer.
             Finish(a, output, token);
-            return;
+            return false;
         }
+        if (MotionTrajectory.Fits(width, height))
+        {
+            IntegrateTrajectories(a,b,output,samples,count,firstPhase,intervalRatio,token);
+            return true;
+        }
+        int column = 0;
         for (int i = 0; i < size; i++)
         {
             if ((i & 65535) == 0) token.ThrowIfCancellationRequested();
@@ -296,22 +631,40 @@ internal sealed class MotionExposure
                 end += area / 4;
                 stride = width / 2;
             }
+            if (measure && column == 0) FillScan((i-start) / stride, start == 0 ? 1 : 2);
+            int col = column++;
+            if (column == stride) column = 0;
+            Confidence cell = measure ? scan![col] : default;
             int x = a[i], y = b[i];
             int change = Math.Abs(x - y);
+            if (change <= 3 && Math.Abs(samples[i+middleLeft] - x) <= 3 &&
+                Math.Abs(samples[i+middleRight] - y) <= 3 && cell.Motion <= 3)
+            {
+                Store(i, x, y, x, y, output);
+                continue;
+            }
             int lo = Math.Min(x,y), hi = Math.Max(x,y), mask = 0;
             int support = 0;
             bool interior = i >= start+stride && i < end-stride;
-            if (interior && (change < 11 ||
+            bool moving = cell.Motion >= 8;
+            if (!moving && interior && (change < 11 ||
                 samples[i+middleLeft] < lo || samples[i+middleLeft] > hi ||
                 samples[i+middleRight] < lo || samples[i+middleRight] > hi) &&
                 (Math.Abs(samples[i+middleLeft] - x) > 3 || Math.Abs(samples[i+middleRight] - y) > 3))
             {
-                int col = (i-start) % stride;
                 if (col > 0 && col < stride-1)
                 {
                     support = MotionSupport(a,b,i,stride);
                     if (support > 3) mask |= Texture;
                 }
+            }
+            if (cell.Motion > 3 && change < 11 && support < cell.Motion &&
+                col >= 4 && col < stride-4 && i >= start+4*stride && i < end-4*stride &&
+                MovingPatch(a, b, i, stride, moving && col >= 12 && col < stride-12 &&
+                    i >= start+12*stride && i < end-12*stride))
+            {
+                support = cell.Motion;
+                mask |= Texture;
             }
             bool crossing = change <= 3 && support <= 3;
             if (crossing)
@@ -322,7 +675,6 @@ internal sealed class MotionExposure
                 if (Math.Abs(samples[i + middleLeft] - bg) >= 12 ||
                     (middleLeft != middleRight && Math.Abs(samples[i + middleRight] - bg) >= 12))
                 {
-                    int col = (i - start) % stride;
                     if (col > 0 && col < stride - 1) ink = Crossing(a,b,i,1,bg);
                     if (Math.Abs(ink - bg) < 12 && i >= start + stride && i < end - stride)
                         ink = Crossing(a,b,i,stride,bg);
@@ -338,7 +690,6 @@ internal sealed class MotionExposure
             }
             else
             {
-                int col = (i - start) % stride;
                 if (col > 0 && col < stride-1) mask |= Horizontal;
                 if (interior) mask |= Vertical;
                 // A real passing outline can be outside the endpoint range
@@ -349,7 +700,11 @@ internal sealed class MotionExposure
                     int first = samples[i], last = samples[i+(count-1)*size];
                     bool dark = Math.Max(first,last) < lo-12;
                     bool light = Math.Min(first,last) > hi+12;
-                    if (dark || light)
+                    // A real moving contour can cross the interval and
+                    // return. Clamp persistent outliers, not that excursion.
+                    if ((dark || light) && (!moving || (Math.Abs(first-last) <= 12 &&
+                        Math.Abs(first-samples[i+middleLeft]) <= 12 &&
+                        Math.Abs(last-samples[i+middleRight]) <= 12)))
                     {
                         bool Matches(int j) => dark ? Math.Min(a[j],b[j]) < lo-8 : Math.Max(a[j],b[j]) > hi+8;
                         if (!(col > 0 && Matches(i-1)) && !(col < stride-1 && Matches(i+1)) &&
@@ -357,7 +712,7 @@ internal sealed class MotionExposure
                             mask |= dark ? ClampDark : ClampLight;
                     }
                 }
-                if (change >= 40 || (mask & (ClampDark | ClampLight)) != 0)
+                if ((!moving && change >= 40) || (mask & (ClampDark | ClampLight)) != 0)
                 {
                     bool SameEdge(int j) => Math.Abs(a[j] - x) <= 8 && Math.Abs(b[j] - y) <= 8;
                     if (col > 0 && SameEdge(i-1)) mask |= Left;
@@ -366,26 +721,50 @@ internal sealed class MotionExposure
                     if (i < end-stride && SameEdge(i+stride)) mask |= Down;
                 }
             }
-            // Bound each tap before integration. A single bad warp must not
-            // leave a dark/bright fringe or tint the next frame via past[].
+            // A fast object can traverse the full pixel between exposures.
+            // Where motion is dense, keep the trajectory continuous instead
+            // of clipping it to each pair of endpoint colours.
+            bool direct = moving && !crossing && (mask & (ClampDark | ClampLight)) == 0;
             int forward = 0, backward = 0;
-            for (int k = 0; k < bins; k++)
+            if (direct)
             {
-                if (settings.Forward) forward += TapValue(samples, i + k*size, lo, hi, stride, mask);
-                if (settings.Backward && !shared)
-                    backward += TapValue(samples, i + (count-k-1)*size, lo, hi, stride, mask);
+                for (int k = 0; k < bins; k++)
+                {
+                    if (settings.Forward) forward += samples[i+k*size];
+                    if (settings.Backward && !shared) backward += samples[i+(count-k-1)*size];
+                }
             }
+            else
+            {
+                for (int k = 0; k < bins; k++)
+                {
+                    if (settings.Forward) forward += TapValue(samples, i+k*size, lo, hi, stride, mask);
+                    if (settings.Backward && !shared)
+                        backward += TapValue(samples, i+(count-k-1)*size, lo, hi, stride, mask);
+                }
+            }
+            int Read(int k) => direct ? samples[i+k*size] : TapValue(samples, i+k*size, lo, hi, stride, mask);
             if (shared) backward = forward;
             forward *= 256;
             backward *= 256;
             if (fraction != 0)
             {
-                forward += TapValue(samples, i + bins*size, lo, hi, stride, mask) * fraction;
-                backward += TapValue(samples, i + (count-bins-1)*size, lo, hi, stride, mask) * fraction;
+                forward += Read(bins) * fraction;
+                backward += Read(count-bins-1) * fraction;
             }
-            Store(i, x, y, (forward + coverage / 2) / coverage, (backward + coverage / 2) / coverage, output, support);
+            int ahead = (forward + coverage / 2) / coverage;
+            int behind = (backward + coverage / 2) / coverage;
+            if (cell.Risk > 0 && bins >= 2)
+            {
+                if (settings.Forward)
+                    ahead = Anchor(ahead, x, Read(0), Read(1), cell.Risk);
+                if (settings.Backward)
+                    behind = Anchor(behind, y, Read(count-1), Read(count-2), cell.Risk);
+            }
+            Store(i, x, y, ahead, behind, output, support);
         }
         hasPast = settings.Backward;
+        return true;
     }
 
     // Search a sparse luma patch in both directions, sharing one motion

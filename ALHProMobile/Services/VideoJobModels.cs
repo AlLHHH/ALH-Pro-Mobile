@@ -48,33 +48,22 @@ public sealed class VideoJobSpec
 	public int VideoKeyFrameSec { get; set; }
 
 	private int _exportQuality = VideoExportQuality.Default;
-	private bool _exportQualitySet;
-	private bool _highQuality;
-	private bool _highQualitySet;
 
-	/// <summary>导出质量:0 低 / 1 中 / 2 高 / 3 极高;默认高。旧存档只有 HighQuality 时自动换算。</summary>
+	/// <summary>2 高，3 极高。历史档位和非法值统一按高处理。</summary>
 	public int ExportQuality
 	{
-		get
-		{
-			int quality = VideoExportQuality.Resolve(_exportQuality, _exportQualitySet, _highQuality, _highQualitySet);
-			return Kind == VideoJobKind.Upscale ? VideoExportQuality.ForUpscale(quality) : quality;
-		}
-		set
-		{
-			_exportQuality = value;
-			_exportQualitySet = true;
-		}
+		get => _exportQuality;
+		set => _exportQuality = VideoExportQuality.Clamp(value);
 	}
 
-	/// <summary>旧版两档开关(仅兼容旧存档/非 Flutter 调用):true = 高,false = 中(旧标准)。</summary>
+	/// <summary>旧布尔档位现均为高。读取旧字段时保留显式极高，不依赖 JSON 字段顺序。</summary>
 	public bool HighQuality
 	{
-		get => VideoExportQuality.IsHigh(ExportQuality);
+		get => ExportQuality >= VideoExportQuality.High;
 		set
 		{
-			_highQuality = value;
-			_highQualitySet = true;
+			if (_exportQuality != VideoExportQuality.Ultra)
+				_exportQuality = VideoExportQuality.FromLegacy(value);
 		}
 	}
 
@@ -219,10 +208,6 @@ public sealed class VideoJobSpec
 		VideoBitrateKbps = VideoExportEncoding.ClampBitrateKbps(VideoBitrateKbps);
 		VideoBitrateMode = VideoExportEncoding.ClampBitrateMode(VideoBitrateMode);
 		VideoKeyFrameSec = VideoExportEncoding.ClampKeyFrameSec(VideoKeyFrameSec);
-		_exportQuality = ExportQuality;
-		_exportQualitySet = true;
-		_highQuality = VideoExportQuality.IsHigh(_exportQuality);
-		_highQualitySet = true;
 		InterpFactor = Math.Clamp(InterpFactor, 2, 4);
 		VfrMode = Math.Clamp(VfrMode, 0, 2);
 		DedupLevel = Math.Clamp(DedupLevel, 0, 2);

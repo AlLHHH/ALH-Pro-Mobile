@@ -1,0 +1,353 @@
+--- a/alh_api.h
++++ b/alh_api.h
+@@ -81,6 +81,15 @@
+                                  int n_out, const float* times,
+                                  uint8_t* out, size_t out_cap);
+
++// Motion trajectory probes only. Inputs are full I420. Output keeps the
++// same stride/capacity as alh_interp_planes, but writes only Y in each
++// slot. U and V are untouched and MUST NOT be consumed by the caller.
++ALH_EXPORT int alh_interp_motion_luma(AlhCtx* ctx,
++                                 const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
++                                 const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
++                                 int n_out, const float* times,
++                                 uint8_t* out, size_t out_cap);
++
+ ALH_EXPORT const AlhStats* alh_stats(const AlhCtx* ctx);
+ ALH_EXPORT uint32_t        alh_tier_fingerprint(int tier);
+ ALH_EXPORT const char*     alh_build_tag(void);
+--- a/alh_engine.h
++++ b/alh_engine.h
+@@ -18,7 +18,7 @@
+                const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+                const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
+                int n_out, const float* times,
+-               uint8_t* out, size_t out_cap);
++               uint8_t* out, size_t out_cap, bool motionLumaOnly = false);
+ // 判定两帧是否为噪声/编码级的重复帧（供 CLI Span-based 动漫去重重定时使用）
+ bool    is_dup_pair(Engine* e,
+                     const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+--- a/alh_flow_dis.h
++++ b/alh_flow_dis.h
+@@ -134,8 +134,9 @@
+     if (n < 16) return;
+
+     float a_val[64], gx[64], gy[64];
+-    float mgx = 0.f, mgy = 0.f;
+-    float hxx = 0.f, hxy = 0.f, hyy = 0.f;
++    // Gradients are multiples of 1/2. Their doubled products sum to
++    // at most 64*255*255, exactly representable by both int and float.
++    int dxSum = 0, dySum = 0, xx = 0, xy = 0, yy = 0;
+     int idx = 0;
+     for (int y = y0; y < y1; ++y) {
+         const uint8_t* r = a.row(y);
+@@ -143,18 +144,20 @@
+         const uint8_t* rd = a.row(std::min(a.h - 1, y + 1));
+         for (int x = x0; x < x1; ++x, ++idx) {
+             float val = (float)r[x];
+-            float dx = 0.5f * ((float)r[std::min(a.w - 1, x + 1)] - (float)r[std::max(0, x - 1)]);
+-            float dy = 0.5f * ((float)rd[x] - (float)ru[x]);
++            int dx = r[std::min(a.w - 1, x + 1)] - r[std::max(0, x - 1)];
++            int dy = rd[x] - ru[x];
+             a_val[idx] = val;
+-            gx[idx] = dx;
+-            gy[idx] = dy;
+-            mgx += dx;
+-            mgy += dy;
+-            hxx += dx * dx;
+-            hxy += dx * dy;
+-            hyy += dy * dy;
++            gx[idx] = dx * 0.5f;
++            gy[idx] = dy * 0.5f;
++            dxSum += dx;
++            dySum += dy;
++            xx += dx * dx;
++            xy += dx * dy;
++            yy += dy * dy;
+         }
+     }
++    const float mgx = 0.5f * dxSum, mgy = 0.5f * dySum;
++    float hxx = 0.25f * xx, hxy = 0.25f * xy, hyy = 0.25f * yy;
+     const float invN = 1.f / (float)n;
+     // 跳过极弱梯度纯平块，避免无纹理区受噪声拉偏
+     if (hxx + hyy < (float)n * 1.0f) return;
+@@ -172,7 +175,11 @@
+     const Vec2 vInit = p.v;
+     Vec2 v = vInit;
+     float bestErr = 1e30f;
+-    float bestL1 = p.cost;
++    // The search accepts candidates by zmErr only. Keep the last accepted
++    // residuals, then compute the L1 score exactly once for the winning step.
++    float residuals[2][64];
++    float* bestDiff = nullptr;
++    float bestSum = 0.f;
+
+     for (int it = 0; it <= iters; ++it) {
+         const int ix = (int)floorf(v.x), iy = (int)floorf(v.y);
+@@ -182,7 +189,7 @@
+         const float w00 = (1.f - fx) * (1.f - fy), w10 = fx * (1.f - fy);
+         const float w01 = (1.f - fx) * fy,         w11 = fx * fy;
+
+-        float diffs[64];
++        float* diffs = residuals[it & 1];
+         float rx = 0.f, ry = 0.f, sumR = 0.f, ssd = 0.f;
+         int k = 0;
+         for (int y = y0; y < y1; ++y) {
+@@ -204,11 +211,8 @@
+         if (zmErr >= bestErr) break;
+         bestErr = zmErr;
+         p.v = v;
+-        // 统一计算与 dis_patch_cost_f 完全一致的零均值 L1 代价，彻底杜绝 L1/L2 尺度打架！
+-        const float meanR = sumR * invN;
+-        float zmsad = 0.f;
+-        for (int i = 0; i < n; ++i) zmsad += fast_abs(diffs[i] - meanR);
+-        bestL1 = (zmsad + 0.16f * fast_abs(sumR)) * invN;
++        bestDiff = diffs;
++        bestSum = sumR;
+         if (it == iters) break;
+
+         rx -= dc * mgx * sumR;
+@@ -223,7 +227,11 @@
+         }
+         v = cand;
+     }
+-    p.cost = bestL1;
++    if (!bestDiff) return;
++    const float meanR = bestSum * invN;
++    float zmsad = 0.f;
++    for (int i = 0; i < n; ++i) zmsad += fast_abs(bestDiff[i] - meanR);
++    p.cost = (zmsad + 0.16f * fast_abs(bestSum)) * invN;
+ }
+
+ // 3x3 轻度高斯平滑（仅用于计算平滑一阶/二阶导数，杜绝细线振铃）
+@@ -638,7 +646,7 @@
+             }
+         }
+     });
+-    par_rows(E, rows, [&](int r0, int r1) {
++    par_motion_rows(E, rows, [&](int r0, int r1) {
+         for (int j = r0; j < r1; ++j) {
+             const int y = j * stride - halfOff;
+             if (y < 0 || y > H - 8) continue;
+@@ -736,7 +744,7 @@
+         // 1) 初始化：
+         //    - 最粗层：精确零均值大位移穷举 + 低纹理块自适应距离正则（防平色渐变区锁飞 ±128px）；
+         //    - 细层：上层亚像素投影 vs 零位移 (0,0) 自救 vs 跨帧运动先验三方竞争，彻底终结粗层错流遗传与帧间抖动！
+-        par_rows(E, rows, [&](int r0, int r1) {
++        par_motion_rows(E, rows, [&](int r0, int r1) {
+             for (int j = r0; j < r1; ++j) {
+                 const int py = j * stride - halfOff;
+                 const float pcy = (float)py + 3.5f;
+@@ -873,7 +881,7 @@
+         // 3) 精确零均值逆向组合 Lucas-Kanade 子像素精修（统一 L1 代价尺度）
+         const int lkIters = E.t.lk_iters;
+         const float maxDrift = isCoarse ? 8.f : 6.f;
+-        par_rows(E, rows, [&](int r0, int r1) {
++        par_motion_rows(E, rows, [&](int r0, int r1) {
+             for (int j = r0; j < r1; ++j) {
+                 const int py = j * stride - halfOff;
+                 for (int i = 0; i < cols; ++i)
+@@ -889,7 +897,7 @@
+         // 细层邻域精挑（stride=2 时额外检查 2-hop 邻域，确保高密网格视野严格不小于 stride=3！）
+         if (l < 2) {
+             const int hop = (stride <= 2) ? 2 : 1;
+-            par_rows(E, rows, [&](int r0, int r1) {
++            par_motion_rows(E, rows, [&](int r0, int r1) {
+                 for (int j = r0; j < r1; ++j) {
+                     const int py = j * stride - halfOff;
+                     for (int i = 0; i < cols; ++i) {
+@@ -911,14 +919,15 @@
+                     }
+                 }
+             });
+-            std::copy_n(propTmp, nPat, patches);
++            // Both arrays live to levelMark. Only the selected buffer is read below.
++            patches = propTmp;
+         }
+
+         // 4) 重叠 Patch 稳健居中逆残差加权密度聚合（兼顾锐利边界、1px 细线与纯色块抗坏块）
+         std::vector<Vec2> curBuf(nPix);
+         FlowGrid cur{curBuf.data(), W, H};
+         const float spK = 0.06f;
+-        par_rows(E, H, [&](int top, int bottom) {
++        par_motion_rows(E, H, [&](int top, int bottom) {
+             for (int y = top; y < bottom; ++y) {
+                 const uint8_t* ra = a.row(y);
+                 const int j0 = std::max(0, (y + halfOff - ps + stride) / stride);
+--- a/alh_flow_v4.h
++++ b/alh_flow_v4.h
+@@ -397,7 +397,7 @@
+     };
+
+     // 1) 亮度平面 Y 零颗粒高清 Gather + 全分辨率内联对称亚像素微对齐 + 原地静止一致保护
+-    par_rows(E, H, [&](int top, int bottom) {
++    par_motion_rows(E, H, [&](int top, int bottom) {
+         auto refine_sym = [&](float& ax, float& ay, float& bx, float& by,
+                               float& pA, float& pB, float& err, int steps, float minErr, float minG2) {
+             if (steps <= 0 || err < minErr || err > 28.f) return;
+@@ -775,6 +775,8 @@
+     }
+     E.arena.restore(casMark);
+
++    if (p.motionLumaOnly) return;
++
+     // 2) 色度 U/V 半分辨率同步双向误差择优高清 Gather + 静止保护（彻底消灭彩边渗色发灰！）
+     const int cw = W / 2, ch = H / 2;
+     const Img au{cw, ch, const_cast<uint8_t*>(p.A->u)};
+@@ -786,7 +788,7 @@
+     const float ckx = (float)cw / (float)mf.w;
+     const float cky = (float)ch / (float)mf.h;
+
+-    par_rows(E, ch, [&](int top, int bottom) {
++    par_motion_rows(E, ch, [&](int top, int bottom) {
+         for (int y = top; y < bottom; ++y) {
+             const float ly = ((float)y + 0.5f) * csy - 0.5f;
+             const int ly0 = clampi((int)floorf(ly), 0, mf.h - 1);
+@@ -1062,6 +1064,7 @@
+             });
+         };
+         plane(p.a, p.b, shift, dst);
++        if (p.motionLumaOnly) continue;
+         const int w = p.W / 2, h = p.H / 2;
+         plane({w, h, const_cast<uint8_t*>(p.A->u)}, {w, h, const_cast<uint8_t*>(p.B->u)}, mul(shift, 0.5f),
+               dst + ny);
+--- a/alh_v3.h
++++ b/alh_v3.h
+@@ -110,6 +110,7 @@
+         });
+     };
+     plane(p.A->y, p.B->y, p.W, p.H, out);
++    if (p.motionLumaOnly) return;
+     plane(p.A->u, p.B->u, p.W / 2, p.H / 2, out + n);
+     plane(p.A->v, p.B->v, p.W / 2, p.H / 2, out + n + c);
+ }
+--- a/alhift.cpp
++++ b/alhift.cpp
+@@ -5,7 +5,7 @@
+ //   - 持久线程池 + 1/4/8 线程逐字节确定性一致
+ //   - 单帧 Arena 复用（低内存峰值）
+ //   - NEON/SSE2 整数精确加速（ALH_SCALAR=1 与 SIMD 逐字节完全一致）
+-//   - 100% 保持 C ABI v2 + v1 兼容（13 导出、4 个系统 NEEDED 库）
++//   - 100% 保持 C ABI v2 + v1 兼容（14 导出、4 个系统 NEEDED 库）
+
+ #include "alh_api.h"
+ #include "alh_tiers.h"
+@@ -13,6 +13,7 @@
+ #include "alh_engine.h"
+
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
+@@ -318,6 +319,7 @@
+     const Frame* B = nullptr;
+     Img a, b;
+     int W = 0, H = 0;
++    bool motionLumaOnly = false;
+ };
+
+ struct Engine {
+@@ -367,6 +369,23 @@
+         int y0 = (int)((long long)rows * id / p);
+         int y1 = (int)((long long)rows * (id + 1) / p);
+         f(y0, y1);
++    });
++}
++
++// LK, patch recovery and gather can have very different work per row.
++// Keep a whole row on one worker, and preserve the barrier between passes.
++// Uniform and small passes continue to use static scheduling.
++static void par_motion_rows(Engine& E, int rows, const std::function<void(int,int)>& f) {
++    const int n = E.pool.n;
++    if (n <= 1 || rows < 32 || tls_in_worker) { f(0, rows); return; }
++    const int batch = std::max(2, rows / (n * 8));
++    std::atomic<int> next{0};
++    E.pool.run(n, [&](int, int) {
++        for (;;) {
++            int first = next.fetch_add(batch, std::memory_order_relaxed);
++            if (first >= rows) break;
++            f(first, std::min(first + batch, rows));
++        }
+     });
+ }
+
+@@ -506,7 +525,7 @@
+                        const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+                        const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
+                        int n_out, const float* times,
+-                       uint8_t* out, size_t out_cap) {
++                       uint8_t* out, size_t out_cap, bool motionLumaOnly) {
+     if (!E || !y0 || !y1 || !u0 || !v0 || !u1 || !v1 || !out) return ALH_ERR_ARG;
+     if (n_out <= 0) return 0;
+     const int W = E->W, H = E->H;
+@@ -525,6 +544,7 @@
+     Frame fb{y1, u1, v1};
+     Pair p{&fa, &fb, Img{W, H, const_cast<uint8_t*>(y0)}, Img{W, H, const_cast<uint8_t*>(y1)}, W, H};
+
++    p.motionLumaOnly = motionLumaOnly;
+     if (!E->calibrated) {
+         E->sigma = y_sigma(p.a, E->arena);
+         E->arena.reset();  // 首帧噪声估计的临时直方样本不参与流场求解。
+@@ -543,7 +563,11 @@
+     const bool dup = E->t.dedup && withinBound && still;
+     if (dup) {
+         E->hasPrevFlow = false;
+-        for (int i = 0; i < n_out; ++i) write_frame(out + fsz * (size_t)i, y0, u0, v0, W, H);
++        for (int i = 0; i < n_out; ++i) {
++            uint8_t* dst = out + fsz * (size_t)i;
++            if (motionLumaOnly) memcpy(dst, y0, (size_t)W * H);
++            else write_frame(dst, y0, u0, v0, W, H);
++        }
+         E->st.dup_frames += n_out;
+         E->st.frames_out += n_out;
+         E->st.ms_total += now_ms() - tStart;
+@@ -592,7 +616,8 @@
+         for (int i = 0; i < n_out; ++i) {
+             const float t = times ? times[i] : (float)(i + 1) / (float)(n_out + 1);
+             const Frame& vis = (t >= 0.5f) ? fb : fa;
+-            write_frame(out + fsz * (size_t)i, vis.y, vis.u, vis.v, W, H);
++            if (motionLumaOnly) memcpy(out + fsz * (size_t)i, vis.y, (size_t)W * H);
++            else write_frame(out + fsz * (size_t)i, vis.y, vis.u, vis.v, W, H);
+         }
+         E->st.cut_frames += n_out;
+         E->st.frames_out += n_out;
+@@ -607,9 +632,9 @@
+ int interp(Engine* E,
+            const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+            const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
+-           int n_out, const float* times, uint8_t* out, size_t out_cap) {
++           int n_out, const float* times, uint8_t* out, size_t out_cap, bool motionLumaOnly) {
+     try {
+-        return interp_impl(E, y0, u0, v0, y1, u1, v1, n_out, times, out, out_cap);
++        return interp_impl(E, y0, u0, v0, y1, u1, v1, n_out, times, out, out_cap, motionLumaOnly);
+     } catch (const std::bad_alloc&) {
+         if (E) {
+             E->arena.release();
+--- a/alhift_lib.cpp
++++ b/alhift_lib.cpp
+@@ -72,6 +72,13 @@
+     return alh::interp(eng(ctx), y0, u0, v0, y1, u1, v1, n_out, times, out, out_cap);
+ }
+
++int alh_interp_motion_luma(AlhCtx* ctx,
++                           const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
++                           const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
++                           int n_out, const float* times, uint8_t* out, size_t out_cap) {
++    return alh::interp(eng(ctx), y0, u0, v0, y1, u1, v1, n_out, times, out, out_cap, true);
++}
++
+ const AlhStats* alh_stats(const AlhCtx* ctx) {
+     return ctx ? alh::stats(eng(ctx)) : nullptr;
+ }
+--- a/build.ps1
++++ b/build.ps1
+@@ -55,7 +55,7 @@
+     @{ abi = "x86_64";      cxx = "x86_64-linux-android24-clang++.cmd" }
+ )
+ $need = @("alh_create", "alh_reconfigure", "alh_reset_sequence", "alh_destroy",
+-          "alh_interp_planes", "alh_stats", "alh_tier_fingerprint", "alh_build_tag",
++          "alh_interp_planes", "alh_interp_motion_luma", "alh_stats", "alh_tier_fingerprint", "alh_build_tag",
+           "alh_interp_pair", "alh_set_tier", "alh_set_threads", "alh_set_flags", "alh_reset")
+ $versionMap = Join-Path $inc "alhift.exports"
+ $mapText = "{ global: " + ($need -join "; ") + "; local: *; };"

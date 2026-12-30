@@ -185,62 +185,26 @@ internal static class VideoUpscalePolicy
 	}
 }
 
-// Export quality shared by interpolation and upscale jobs. 0=low, 1=medium,
-// 2=high (default), 3=ultra; legacy HighQuality bool maps to medium/high.
+// Keep the original IDs used by saved jobs, CQ and Flutter. Old low/medium
+// values, legacy boolean-only jobs and unknown IDs all use high.
 internal static class VideoExportQuality
 {
-	internal const int Low = 0;
-	internal const int Medium = 1;
 	internal const int High = 2;
 	internal const int Ultra = 3;
 	internal const int Default = High;
 
-	internal static int Clamp(int quality) => Math.Clamp(quality, Low, Ultra);
-
-	internal static int ForUpscale(int quality) => quality == Ultra ? Ultra : High;
-
-	internal static bool IsHigh(int quality) => Clamp(quality) >= High;
-
-	internal static int FromLegacy(bool high) => high ? High : Medium;
-
-	internal static string Name(int quality) => Clamp(quality) switch
-	{
-		Low => "低",
-		Medium => "中",
-		High => "高",
-		_ => "极高",
-	};
-
-	internal static double BitrateFactor(int quality) => Clamp(quality) switch
-	{
-		Low => 0.04,
-		Medium => 0.07,
-		High => 0.14,
-		_ => 0.24,
-	};
-
-	// Explicit ExportQuality wins when both fields agree. Inconsistent pairs come
-	// from legacy callers mutating HighQuality; archives omit ExportQuality entirely.
-	internal static int Resolve(int exportQuality, bool exportSpecified, bool highQuality, bool highSpecified)
-	{
-		if (exportSpecified && highSpecified)
-			return IsHigh(exportQuality) == highQuality ? Clamp(exportQuality) : FromLegacy(highQuality);
-		if (exportSpecified) return Clamp(exportQuality);
-		if (highSpecified) return FromLegacy(highQuality);
-		return Default;
-	}
-
-	internal static int SoftwareQp(int quality) => Clamp(quality) switch
-	{
-		Low => 31, Medium => 26, High => 21, _ => 17,
-	};
+	internal static int Clamp(int quality) => quality == Ultra ? Ultra : Default;
+	internal static int FromLegacy(bool high) => Default;
+	internal static string Name(int quality) => Clamp(quality) == Ultra ? "极高" : "高";
+	internal static double BitrateFactor(int quality) => Clamp(quality) == Ultra ? 0.24 : 0.14;
+	internal static int SoftwareQp(int quality) => Clamp(quality) == Ultra ? 17 : 21;
 
 	// A high-bitrate source can exceed the resolution-only target. Intermediate
 	// frames share motion with their neighbours, so reserve less than another
 	// whole source bitrate for each extra frame. This is a VBR target, not padding.
 	internal static int InterpolationFloor(int sourceBits, int factor, int quality)
 	{
-		if (sourceBits <= 0 || !IsHigh(quality)) return 0;
+		if (sourceBits <= 0) return 0;
 		double increment = Clamp(quality) == Ultra ? .35 : .20;
 		return (int)Math.Min(int.MaxValue, Math.Round(sourceBits * (1 + increment * (Math.Max(1, factor) - 1))));
 	}
@@ -249,7 +213,7 @@ internal static class VideoExportQuality
 	// linear increase, bounded by the output pixel rate to avoid runaway sizes.
 	internal static int UpscaleFloor(int sourceBits, long sourcePixels, long outputPixels, int fps, int quality)
 	{
-		if (sourceBits <= 0 || !IsHigh(quality) || sourcePixels <= 0 || outputPixels < sourcePixels) return 0;
+		if (sourceBits <= 0 || sourcePixels <= 0 || outputPixels < sourcePixels) return 0;
 		double ratio = Math.Sqrt((double)outputPixels / sourcePixels);
 		double sourceTarget = sourceBits * ratio * (quality == Ultra ? 1.25 : 1);
 		double limit = TargetBitrate(outputPixels, fps, quality) * 2d;
@@ -259,7 +223,7 @@ internal static class VideoExportQuality
 	internal static int TargetBitrate(long px, int fps, int quality)
 	{
 		int q = Clamp(quality);
-		double min = q switch { Low => 1_000_000, Medium => 2_000_000, High => 3_000_000, _ => 4_000_000 };
+		double min = q == Ultra ? 4_000_000 : 3_000_000;
 		return (int)Math.Clamp((double)px * (double)Math.Max(1, fps) * BitrateFactor(q), min, int.MaxValue);
 	}
 }

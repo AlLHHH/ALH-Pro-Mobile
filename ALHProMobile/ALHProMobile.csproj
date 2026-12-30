@@ -15,8 +15,8 @@
 
     <ApplicationTitle>ALH Pro</ApplicationTitle>
     <ApplicationId>com.alhhh.alhpro</ApplicationId>
-    <ApplicationDisplayVersion>1.2.2</ApplicationDisplayVersion>
-    <ApplicationVersion>76</ApplicationVersion>
+    <ApplicationDisplayVersion>1.2.3</ApplicationDisplayVersion>
+    <ApplicationVersion>77</ApplicationVersion>
 
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <TargetSdkVersion>34</TargetSdkVersion>

@@ -84,6 +84,10 @@ internal static class MotionExposureTests
         TestFlowEdges(check);
         TestMotionTexture(check);
         TestCollapsedFlow(check);
+        TestWarpConfidence(check);
+        TestTrajectory(check);
+        TestExposurePlans(check);
+        TestGpuSampling(check);
         TestFlowReversal(check);
         TestWideSearch(check);
         try
@@ -298,11 +302,307 @@ internal static class MotionExposureTests
         Console.WriteLine("PASS ALH persistent bright/dark seams, moving texture, fixed strokes, YUV and blend weights");
     }
 
+    private static void TestWarpConfidence(Action<bool, string> check)
+    {
+        // Exercise partial cells on both axes (including a 1-pixel chroma tail).
+        const int w = 98, h = 98, area = w*h, size = area*3/2, center = 48*w+48;
+        var a = Enumerable.Repeat((byte)128, size).ToArray();
+        var b = (byte[])a.Clone();
+        for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            int i = y*w+x;
+            a[i] = (byte)(x < 48 ? 40 : 200);
+            b[i] = (byte)(240-a[i]);
+            if (Math.Abs(x-48) <= 5) a[i] = b[i] = 40;
+            if (x == 32) a[i] = b[i] = 225;
+        }
+        foreach (int direction in new[] { 0, 1, 2 })
+        foreach (int rate in new[] { 50, 100 })
+        {
+            var state = new MotionExposure(w,h,new(1,rate,100,direction));
+            int count = state.Phases(6,1).Length;
+            byte[] good = new byte[size*count], result = new byte[size], tail = new byte[size];
+            for (int k = 0; k < count; k++)
+            {
+                var tap = good.AsSpan(k*size, size);
+                tap.Fill(128);
+                // Retain contrast in the warp. A flat plane is a different
+                // failure mode caught by the existing lost-subject guard.
+                for (int y = 0; y < h; y++)
+                    tap.Slice(y*w, w).Fill((byte)(y < h/3 ? 60 : 190));
+                if (k == 0 || k == count-1)
+                {
+                    (k == 0 ? a : b).CopyTo(tap);
+                    tap[center-16] = 130;
+                }
+                // A chroma warp over a completely stationary plane.
+                tap[area+24*w/2+24] = 245;
+            }
+            check(state.Accumulate(a,b,result,good,count,default), "Coherent crossing was rejected");
+            state.Finish(b,tail,default);
+            check((result[center] > 50) == (direction != 1) && (tail[center] > 50) == (direction != 0),
+                "Overlapping moving colours froze a hard seam");
+            check(result[center-16] == 225 && tail[center-16] == 225 &&
+                  result.AsSpan(area).SequenceEqual(a.AsSpan(area)) && tail.AsSpan(area).SequenceEqual(b.AsSpan(area)),
+                "Fixed hairline or stationary chroma leaked in moving texture");
+
+            // Both middle samples shatter, despite the same background.
+            // Keep the good half on this frame, carry nothing into the next.
+            var broken = (byte[])good.Clone();
+            foreach (int k in new[] { (count-1)/2, count/2 })
+                for (int i = 0; i < area; i++)
+                    broken[k*size+i] = (byte)(((i%w/2 + i/w/2) & 1) == 0 ? 16 : 235);
+            state.Accumulate(a,b,result,good,count,default);
+            check(!state.Accumulate(b,a,result,broken,count,default), "Fragmented warp accepted");
+            check(result.SequenceEqual(tail), "Rejected warp discarded previous valid exposure");
+            state.Finish(a,tail,default);
+            check(tail.SequenceEqual(a), "Rejected warp leaked across the cut");
+            if (direction == 2)
+            {
+                good.AsSpan(count/2*size, size).CopyTo(broken.AsSpan(count/2*size));
+                check(state.Accumulate(a,b,result,broken,count,default), "A single noisy tap rejected the pair");
+                state.Finish(b,tail,default);
+            }
+        }
+        Console.WriteLine("PASS ALH wide crossings, stationary strokes and chroma, fragmented warp and cut history");
+    }
+
+    private static void TestExposurePlans(Action<bool, string> check)
+    {
+        int cases = 0;
+        foreach (int direction in new[] { 0, 1, 2 })
+        foreach (int capacity in new[] { 2, 3, 4, 6 })
+        foreach (int rate in new[] { 1, 35, 50, 60, 61, 64, 65, 80, 100 })
+        {
+            const int w = 128, h = 122, size = w*h*3/2;
+            var settings = new MotionBlurSettings(1,rate,73,direction);
+            var reference = new MotionExposure(w,h,settings);
+            var reduced = new MotionExposure(w,h,settings);
+            byte[] Frame(int x)
+            {
+                var f = new byte[size];
+                for (int i=0; i<size; i++)
+                    f[i] = (byte)(40+((i%w+x)/6 + i/w/9)%3*65);
+                return f;
+            }
+            byte[] a = Frame(0), left = new byte[size], right = new byte[size];
+            int step = 0;
+            foreach (double ratio in new[] { 1.0, .5, .9, 1.0 })
+            {
+                var full = reference.Phases(capacity,ratio);
+                var plan = reduced.Plan(capacity,ratio);
+                check(ReferenceEquals(plan.Times,reduced.Plan(capacity,ratio).Times),
+                    "Constant cadence recreated the native phase table");
+                check(plan.FullCount == full.Length && full.AsSpan(plan.First,plan.Times.Length).SequenceEqual(plan.Times)
+                    && plan.First <= (full.Length-1)/2 && plan.First+plan.Times.Length > full.Length/2,
+                    "Missing exposure guard or changed original phase time");
+                if (ratio == 1 && capacity >= 4 && direction == 2 && (rate == 64 || rate == 65))
+                    check(plan.Times.Length == (rate == 64 ? 2 : 4),
+                        $"Unexpected two-sided sampling threshold at {rate}%");
+                if (ratio == 1 && capacity >= 4 && (rate == 50 || rate == 100))
+                    check(plan.Times.Length == (direction == 2 ? 2 : 1)*(rate == 50 ? 1 : 2),
+                        $"Unexpected native sample count at {rate}%, direction {direction}");
+                var b = Frame((step+1)*8);
+                var taps = full.SelectMany(t => Frame(step*8+(int)Math.Round(t*8))).ToArray();
+                var compact = taps.AsSpan(plan.First*size,plan.Times.Length*size).ToArray();
+                // Motion-only probes write Y in each I420 slot. Poison both unused
+                // planes, including the last slot, to detect an accidental chroma read.
+                for (int i = 0; i < plan.Times.Length; i++)
+                    compact.AsSpan(i*size+w*h, size-w*h).Fill((byte)((i+step)%2==0 ? 0 : 255));
+                bool accepted = reference.Accumulate(a,b,left,taps,full.Length,default,ratio);
+                bool selected = reduced.Accumulate(a,b,right,compact,plan,default);
+                check(accepted == selected && left.SequenceEqual(right),
+                    $"Sparse phases changed pair {step} at {rate}%, direction {direction}, capacity {capacity}");
+                a = b;
+                step++;
+                cases++;
+            }
+            reference.Finish(a,left,default);
+            reduced.Finish(a,right,default);
+            check(left.SequenceEqual(right), "Exposure history diverged after a cadence change");
+        }
+        var small = new MotionExposure(118,120,new(1,50,100,2));
+        check(small.Plan(6,1).Times.Length == 6, "Per-pixel mode lost samples");
+        Console.WriteLine($"PASS {cases} sparse exposure vs dense pairs, VFR, clipping and tail");
+    }
+
+    private sealed class FakeDevice(string failure) : IMotionDevice
+    {
+        internal int Calls, Releases;
+        public void Sample(MotionTrajectory paths, byte[] source, byte[] destination, CancellationToken token)
+        {
+            Calls++;
+            if (Calls == 2 && failure == "cancel") throw new OperationCanceledException();
+            if (Calls == 2 && failure == "partial")
+            {
+                destination.AsSpan(0, paths.Size / 2).Fill(255);
+                throw new TimeoutException();
+            }
+            paths.SampleFrame(source, destination, 1, token);
+            if (Calls == 1 && failure == "wrong") destination[1241] ^= 1;
+            if (Calls == 2 && failure == "later") destination[paths.Size-1] ^= 1;
+            if (Calls == 2 && failure == "centre") destination[105*386+193] ^= 1;
+        }
+        public void Dispose() => Releases++;
+    }
+
+    private static void TestGpuSampling(Action<bool, string> check)
+    {
+        const int w = 386, h = 210, area = w*h, size = area*3/2;
+        var opts = new MotionBlurSettings(1, 100, 73, 2);
+        check(MotionGpuRoute.Eligible(opts, w, h, true) &&
+              !MotionGpuRoute.Eligible(opts, w, h, false) &&
+              !MotionGpuRoute.Eligible(new(0, 100, 100, 0), w, h, true) &&
+              !MotionGpuRoute.Eligible(new(1, 100, 0, 1), w, h, true) &&
+              !MotionGpuRoute.Eligible(opts, 118, h, true) &&
+              !MotionGpuRoute.Eligible(opts, 385, h, true) &&
+              !MotionGpuRoute.Eligible(opts, 5120, 2880, true), "Unexpected GLES eligibility");
+
+        static byte[] Frame(int shift)
+        {
+            var bytes = new byte[size];
+            for (int i = 0; i < area; i++)
+                bytes[i] = (byte)(40 + ((i%w+shift)/7 + i/w/5)%5*32);
+            for (int i = area; i < size; i++) bytes[i] = (byte)(50 + ((i+shift/2)%17)*8);
+            return bytes;
+        }
+
+        var still = Frame(0);
+        var grid = new MotionTrajectory(w,h);
+        grid.Measure(still,still,default);
+        check(grid.Vectors.Length == 17*9*8 && grid.Activity.Length == 49*27 &&
+            grid.Size % 4 == 2, "I420 and compute buffer layout");
+        using (var idle = new MotionGpuRoute(() => throw new Exception("Unexpected driver probe"),
+            () => false, _ => throw new Exception("Unexpected device activity")))
+        {
+            var dest = new byte[size];
+            check(idle.TrySample(grid, still, dest, 2, default) && dest.SequenceEqual(still),
+                "No GPU initialization on stills");
+        }
+
+        foreach (int direction in new[] { 0, 1, 2 })
+        foreach (var fault in new[] { "none", "wrong", "later", "centre", "partial", "memory", "init", "cancel" })
+        {
+            var gpu = new FakeDevice(fault);
+            var logs = new List<string>();
+            using var route = new MotionGpuRoute(
+                () => fault == "init" ? throw new NotSupportedException() : gpu,
+                () => fault == "memory" && gpu.Calls > 0, logs.Add);
+            var settings = new MotionBlurSettings(1, 100, 73, direction);
+            var cpu = new MotionExposure(w,h,settings,3);
+            var hybrid = new MotionExposure(w,h,settings,3) { Gpu = route };
+            var expected = new byte[size];
+            var result = new byte[size+8];
+            result.AsSpan(size).Fill(111);
+            var a = still;
+            bool canceled = false;
+            for (int step = 0; step < 3; step++)
+            {
+                var b = Frame((step+1)*8);
+                var times = cpu.Phases(6,1);
+                var taps = times.SelectMany(t => Frame(step*8 + (int)Math.Round(t*8))).ToArray();
+                check(cpu.Accumulate(a,b,expected,taps,times.Length,default), "Unexpected cut in GPU fixture");
+                try { hybrid.Accumulate(a,b,result,taps,times.Length,default); }
+                catch (OperationCanceledException) { canceled = true; break; }
+                check(expected.AsSpan().SequenceEqual(result.AsSpan(0,size)) && result.Skip(size).All(v=>v==111),
+                    $"GPU fallback leaked or changed a plane ({fault}, direction {direction}, pair {step})");
+                a = b;
+            }
+            if (!canceled)
+            {
+                cpu.Finish(a,expected,default);
+                hybrid.Finish(a,result,default);
+                check(result.AsSpan(0,size).SequenceEqual(expected), "GPU altered shutter history");
+            }
+            route.Dispose();
+            check(canceled == (fault == "cancel") && gpu.Releases == (fault == "init" ? 0 : 1),
+                $"GPU cancellation / disposal ({fault}, {direction})");
+            int calls = fault switch { "none" => direction == 2 ? 6 : 3, "init" => 0,
+                "wrong" or "memory" => 1, _ => 2 };
+            check(gpu.Calls == calls && logs.Any(line => line.Contains("回退")) == (fault is not ("none" or "cancel")),
+                $"GPU selection or repeated probe ({fault}, {direction}, {gpu.Calls} calls)");
+        }
+        Console.WriteLine("PASS 24 GPU sampling, cancellation, partial-write fallback and history checks");
+    }
+
+    private static void TestTrajectory(Action<bool, string> check)
+    {
+        // Partial cells, an object crossing several blocks and a stationary
+        // caption. The native phases contain a false line and saturated U/V.
+        const int w = 386, h = 210, area = w*h, size = area*3/2;
+        static byte[] Frame(int left)
+        {
+            var frame = Enumerable.Repeat((byte)128, size).ToArray();
+            frame.AsSpan(0,area).Fill(42);
+            for (int y = 12; y < 26; y++)
+            for (int x = 20; x < w-20; x++)
+                frame[y*w+x] = (byte)(x%8 < 4 ? 206 : 52);
+            for (int y = 60; y < 178; y++)
+            for (int x = left; x < left+90; x++)
+                frame[y*w+x] = (byte)(172 + ((x-left)/9 + y/7)%2*24);
+            return frame;
+        }
+
+        var a = Frame(101);
+        var b = Frame(113);
+        var c = Frame(125);
+        foreach (int direction in new[] { 0, 1, 2 })
+        {
+            int Process(int rate, int budget, out byte[] mid)
+            {
+                var state = new MotionExposure(w,h,new(1,rate,100,direction),budget);
+                var times = state.Phases(6,1);
+                check(times.Length == (direction == 2 ? 4 : 3) &&
+                    times.Zip(times.Skip(1)).All(p => p.First < p.Second), "Wrong trajectory probes");
+                var output = new byte[size];
+                for (int step = 0; step <= 1; step++)
+                {
+                    var taps = times.SelectMany(t => Frame(101 + step*12 + (int)Math.Round(t*12))).ToArray();
+                    for (int k = 0; k < times.Length; k++)
+                    {
+                        taps.AsSpan(k*size+area,area/2).Fill(255);
+                        for (int y = 60; y < 178; y++) taps[k*size+y*w+157] = 0;
+                    }
+                    check(state.Accumulate(step==0 ? a : b,step==0 ? b : c,output,taps,times.Length,default),
+                        "Coherent motion rejected");
+                }
+                check(output.AsSpan(0,30*w).SequenceEqual(b.AsSpan(0,30*w)), "Static caption moved");
+                check(output.AsSpan(area).SequenceEqual(b.AsSpan(area)), "Invented U/V reached the output");
+                int forward = 0, back = 0;
+                for (int y = 80; y < 160; y++)
+                {
+                    check(output[y*w+157] >= 172, "Synthesized stripe appeared inside the object");
+                    for (int dx = 0; dx < 12; dx++)
+                    {
+                        forward += output[y*w+203+dx] - 42;
+                        back += output[y*w+112-dx] - 42;
+                    }
+                }
+                check((forward > 0) == (direction != 1) && (back > 0) == (direction != 0),
+                    $"Trajectory direction {direction}, rate {rate}, energies {forward}/{back}");
+                mid = output;
+                state.Finish(c,new byte[size],default);
+                output = new byte[size];
+                state.Finish(a,output,default);
+                check(output.SequenceEqual(a), "Trajectory crossed a reset");
+                return forward + back;
+            }
+            int shortTrail = Process(50,1,out _);
+            int longTrail = Process(100,1,out var serial);
+            Process(100,3,out var parallel);
+            check(serial.SequenceEqual(parallel), "Row scheduling changed exposure");
+            check(longTrail > shortTrail, "Full exposure did not extend travel");
+        }
+
+        Console.WriteLine("PASS ALH original-frame trails, phase and row budgets, corrupt luma/chroma, caption and history");
+    }
+
     private static void TestFlowReversal(Action<bool, string> check)
     {
         var rng = new Random(902);
         int cases = 0;
-        foreach ((int w, int h) in new[] { (2,2), (2,18), (34,2), (18,14), (96,54) })
+        foreach ((int w, int h) in new[] { (2,2), (2,18), (34,2), (18,14), (96,54), (34,34), (98,98), (120,122), (246,142) })
         foreach (int direction in new[] { 0, 1, 2 })
         foreach (int capacity in new[] { 2, 3, 4, 6 })
         foreach (int rate in new[] { 1, 50, 82, 100 })

@@ -22,7 +22,12 @@ $exports = @(
     'alh_bgra_rows_to_yuv420',
     'alh_resize_bgra_rows',
     'alh_bgra_to_nchw_rows',
-    'alh_nchw_to_bgra_rows'
+    'alh_nchw_to_bgra_rows',
+    'alh_motion_gles_create',
+    'alh_motion_gles_sample',
+    'alh_motion_gles_destroy',
+    'alh_motion_blend_i420',
+    'alh_motion_sample_rows'
 )
 
 foreach ($t in $targets) {
@@ -35,7 +40,7 @@ foreach ($t in $targets) {
         '-std=c99', '-O3', '-shared', '-fPIC', '-fvisibility=hidden',
         '-Wall', '-Wextra', '-Wno-unused-parameter',
         '-Wl,-z,max-page-size=16384', '-Wl,--gc-sections',
-        '-o', $outSo, $src, '-lm'
+        '-Wl,-s', '-o', $outSo, $src, '-ldl', '-lm'
     ) + $t.Extra
 
     Write-Host "=== Building $($t.Abi) -> $outSo ==="

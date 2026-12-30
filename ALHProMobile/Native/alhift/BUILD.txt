@@ -1,21 +1,21 @@
 ALH kernel build
   ndk      = Android NDK 29.0.14206865
-  build id = g83c733a7
-  source   = ALH-Frame 22dc7b1e689142b8faca811c9beb6815700b4f93
-  time     = 2026-12-28 17:27:01
+  build id = g38c6908e
+  source   = ALH-Frame 22dc7b1e689142b8faca811c9beb6815700b4f93 + mobile-flow.patch
+  time     = 2026-12-30 12:21:12
 
 [arm64-v8a]
-  so       = ALHProMobile/Platforms/Android/libs/arm64-v8a/libalhift.so (3032416 bytes)
-  exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
+  so       = ALHProMobile/Platforms/Android/libs/arm64-v8a/libalhift.so (3038096 bytes)
+  exports  = alh_build_tag alh_create alh_destroy alh_interp_motion_luma alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 [armeabi-v7a]
-  so       = ALHProMobile/Platforms/Android/libs/armeabi-v7a/libalhift.so (2349084 bytes)
-  exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
+  so       = ALHProMobile/Platforms/Android/libs/armeabi-v7a/libalhift.so (2353268 bytes)
+  exports  = alh_build_tag alh_create alh_destroy alh_interp_motion_luma alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 [x86_64]
-  so       = ALHProMobile/Platforms/Android/libs/x86_64/libalhift.so (2908216 bytes)
-  exports  = alh_build_tag alh_create alh_destroy alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
+  so       = ALHProMobile/Platforms/Android/libs/x86_64/libalhift.so (2912832 bytes)
+  exports  = alh_build_tag alh_create alh_destroy alh_interp_motion_luma alh_interp_pair alh_interp_planes alh_reconfigure alh_reset alh_reset_sequence alh_set_flags alh_set_threads alh_set_tier alh_stats alh_tier_fingerprint
   NEEDED   = libm.so liblog.so libdl.so libc.so
 
-tag = alhift-5.1+g83c733a7+abi2
+tag = alhift-5.1+g38c6908e+abi2
 Tier table v22 fingerprints = 01B2E6EF B51B52A2 3FFCC033

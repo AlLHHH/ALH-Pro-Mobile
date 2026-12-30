@@ -124,17 +124,17 @@ public static partial class VideoService
 
 		private int _exportQuality = VideoExportQuality.Default;
 
-		/// <summary>导出质量:0 低 / 1 中 / 2 高 / 3 极高;默认高。</summary>
+		/// <summary>导出质量为 2 高或 3 极高，默认高。</summary>
 		public int ExportQuality
 		{
-			get => Upscale ? VideoExportQuality.ForUpscale(_exportQuality) : _exportQuality;
+			get => _exportQuality;
 			set => _exportQuality = VideoExportQuality.Clamp(value);
 		}
 
-		/// <summary>旧版两档开关(兼容非 Flutter 调用):true = 高,false = 中(旧标准)。</summary>
+		/// <summary>兼容旧调用，历史布尔档位均按高处理。</summary>
 		public bool HighQuality
 		{
-			get => VideoExportQuality.IsHigh(ExportQuality);
+			get => ExportQuality >= VideoExportQuality.High;
 			set => _exportQuality = VideoExportQuality.FromLegacy(value);
 		}
 
@@ -627,7 +627,7 @@ public static partial class VideoService
 			progress?.Report((0, "正在读取视频信息"));
 			var info = opt.SourceInfo is { } prepared && prepared.Path == input
 				? prepared
-				: await ProbeSourceAsync(input, opt.VideoBitrateKbps <= 0 && VideoExportQuality.IsHigh(opt.ExportQuality), ct)
+				: await ProbeSourceAsync(input, opt.VideoBitrateKbps <= 0, ct)
 					.ConfigureAwait(false);
 			ct.ThrowIfCancellationRequested();
 			srcFps = info.Fps;
@@ -649,7 +649,7 @@ public static partial class VideoService
 			long num = FreeBytes();
 			int probeBatch = ChooseBatchFrames(px, item3, opt, num, out _);
 			totalEst = info.FrameCount;
-			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || opt.Blur.HasValue || target is { SoftwareHevc: false }) && VideoExportQuality.IsHigh(opt.ExportQuality)
+			int sourceBits = opt.VideoBitrateKbps <= 0 && (opt.Interpolate || opt.Blur.HasValue || target is { SoftwareHevc: false })
 				? info.Bitrate : 0;
 			int bitrateFloor = opt.Interpolate
 				? VideoExportQuality.InterpolationFloor(sourceBits, opt.InterpFactor, opt.ExportQuality)
@@ -1041,6 +1041,7 @@ public static partial class VideoService
 					{
 						while (upscaleQueue != null && upscaleQueue.TryTake(out var leftover))
 							leftover.Dispose();
+						blur?.Dispose();
 						left?.Dispose();
 						previousInput?.Dispose();
 						previousOutput?.Dispose();
@@ -1616,7 +1617,7 @@ public static partial class VideoService
 			string value2 = text;
 			string text5 = (o.Upscale ? ("开(" + UpscaleService.ScaleLabel(o.UpscaleScale) + " · 模型 " + ModelLabelFor(o) + ")") : "关");
 			text = $"超分 {text5} · 补帧 {(o.Interpolate ? $"{o.InterpFactor}x · {value}" : "关")} · 去除重复帧 {value2}";
-			string text2 = (o.HasEnhance ? ($" · 清晰度 {o.Clarity} · 锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
+			string text2 = (o.HasEnhance ? ($" · 清晰度 {o.Clarity} · 自适应锐化 {o.Sharpen} · 钝化蒙版 {o.Unsharp} · 去雾 {o.Dehaze} · 细节 {o.Detail} · 去模糊 {o.Deblur}" + (o.Upscale ? "" : " · ⚠ 超分关:增强按「只增强不放大」单独跑一趟")) : "");
 			string text3 = "MP4 导出质量 " + VideoExportQuality.Name(o.ExportQuality)
 				+ $" · 编码格式 {VideoExportEncoding.CodecName(o.VideoCodec)} · 目标码率 {VideoExportEncoding.BitrateName(o.VideoBitrateKbps)}"
 				+ $" · 码率模式 {VideoExportEncoding.BitrateModeName(o.VideoBitrateMode)} · 关键帧间隔 {VideoExportEncoding.KeyFrameSecName(o.VideoKeyFrameSec)}";

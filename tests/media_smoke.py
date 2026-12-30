@@ -158,17 +158,33 @@ def run_media(device, command, tmp, remote):
         print("Visible controls:", [s[:48] for s, _ in nodes if s], flush=True)
         raise RuntimeError("UI control unavailable: " + label)
 
-    nodes = snapshot()
+    # The activity can be resumed while Flutter is still building its
+    # accessibility tree. Do not assume a missing agreement means consent.
+    def wait_for_home(allow_agreement):
+        for _ in range(12):
+            nodes = snapshot()
+            if allow_agreement and find(nodes, "使用协议") is not None:
+                return nodes
+            if find(nodes, "更新详情") is not None and find(nodes, "知道了") is not None:
+                return nodes
+            if find(nodes, "设置", exact=True) is not None:
+                return nodes
+            time.sleep(0.75)
+        raise RuntimeError("No agreement, release notes or main navigation")
+
+    nodes = wait_for_home(allow_agreement=True)
     if find(nodes, "使用协议") is not None:
         # Exercise only the test profile's first-run flow with online checks disabled.
-        seek("我已阅读并同意", scroll=True, attempts=8)
+        # A cold software-rendered AVD can miss most of a fling while the
+        # agreement is first laid out. Keep scrolling to the actual control.
+        seek("我已阅读并同意", scroll=True, attempts=18)
         switch = seek("启动时自动检查更新")
         if switch.get("checked") == "true":
             tap(switch)
         if seek("启动时自动检查更新").get("checked") != "false":
             raise RuntimeError("Automatic update switch is still enabled")
         tap(seek("我已阅读并同意"))
-        time.sleep(1)
+        nodes = wait_for_home(allow_agreement=False)
     def outputs():
         paths = device(
             "shell", "find /sdcard/Pictures /sdcard/Movies -type f -name 'ALHPro_*'"
@@ -184,10 +200,10 @@ def run_media(device, command, tmp, remote):
             device("shell", "screencap", "-p", target)
             device("pull", target, Path(screenshots) / (name + ".png"))
 
-    nodes = snapshot()
     if find(nodes, "更新详情") is not None and find(nodes, "知道了") is not None:
         screenshot("release-notes")
         tap(find(nodes, "知道了"))
+    seek("设置", exact=True, attempts=10)
 
     def reset_backend(expected, capture):
         # The long media-picker fling can skip this row entirely.
@@ -375,8 +391,34 @@ def run_media(device, command, tmp, remote):
                 f'Unexpected {page or "photo"} size or frame count: {shape}, {v["nb_read_frames"]}'
             )
         log = device("shell", "logcat", "-d", "-s", "ALHPro:D")
+        if page == "运动模糊":
+            samples = re.search(r"GPU 已采样 (\d+) 次", log)
+            gpu = os.environ.get("ALH_TEST_MOTION_GPU") == "1" and algorithm == "高质量 (ALH)"
+            diagnostics = [line for line in log.splitlines() if "运动模糊 · GPU" in line]
+            if gpu:
+                if ("逐字节校验通过" not in log or "GPU 轨迹采样回退" in log
+                        or not samples or int(samples[1]) == 0):
+                    raise RuntimeError("Expected real GPU trajectory dispatches: " + str(diagnostics))
+                print("PASS", *diagnostics, sep="\n", flush=True)
+            elif diagnostics:
+                raise RuntimeError("Unexpected GPU activation: " + str(diagnostics))
+            if algorithm == "高质量 (ALH)":
+                if "已启用中间帧亮度采样" not in log:
+                    raise RuntimeError("Motion probes did not use the luma-only entry point")
+                if not gpu:
+                    cpu = re.search(r"原生 CPU 采样 (\d+) 次", log)
+                    if not cpu or int(cpu[1]) == 0:
+                        raise RuntimeError("Missing native CPU trajectory samples")
+                    print("PASS", cpu[0], flush=True)
+                work = re.search(r"运动模糊 · (\d+) 对 · ALH 实算 (\d+) 张，省去 (\d+) 张", log)
+                if not work:
+                    raise RuntimeError("Missing ALH exposure accounting")
+                pairs, rendered, saved = map(int, work.groups())
+                if pairs <= 0 or rendered != pairs * (2 if direction == "前后" else 1) or saved != 2*pairs:
+                    raise RuntimeError("Unexpected 50% shutter work: " + work[0])
+                print("PASS", work[0], flush=True)
         if expect_flow:
-            marker = "ALH Frame alhift-5.1+g83c733a7+abi2 · 标准"
+            marker = "ALH Frame alhift-5.1+g38c6908e+abi2 · 标准"
             if marker not in log or "切换至 RIFE" in log or "ALH Frame 初始化失败" in log:
                 raise RuntimeError("ALH Frame v22 was not active for this export: " +
                                    str([line for line in log.splitlines() if "ALH Frame" in line][-5:]))
@@ -391,7 +433,7 @@ def run_media(device, command, tmp, remote):
             command("ffmpeg", "-v", "error", "-i", out, "-vf", "extractplanes=y",
                     "-f", "rawvideo", plane)
             if enhance:
-                if not re.search(r"超分画面增强 · 锐化 [1-9]\d*%\s*$", log, re.MULTILINE):
+                if not re.search(r"超分画面增强 · 自适应锐化 [1-9]\d*%\s*$", log, re.MULTILINE):
                     raise RuntimeError("Missing video enhancement in encoder log")
                 before = (tmp / "standard.y").read_bytes()
                 after = plane.read_bytes()
@@ -581,6 +623,8 @@ def run_media(device, command, tmp, remote):
     if device("shell", "pidof", package) != pid:
         raise RuntimeError("Settings restarted the app after processing")
     print("PASS NPU untested -> unavailable after auto batch -> untested after reset", flush=True)
+    if os.environ.get("ALH_TEST_MOTION_GPU") == "1":
+        tap(seek("GPU", exact=True, above_dock=True))
     first = True
     for algorithm in ("快速", "高质量 (ALH)"):
         for direction in ("前后", "向前", "向后"):

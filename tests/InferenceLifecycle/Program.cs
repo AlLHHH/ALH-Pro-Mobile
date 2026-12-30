@@ -176,6 +176,12 @@ VideoLumaTests.Run(Check);
           strips.Feather(false,480).Length>=480,"Independent top/left strips reuse storage and grow on demand");
     strips.Trim();
     Check(strip1 != strips.Feather(true,900),"Trim drops strip storage");
+    const string frameMsg = "1/2 运动模糊 第1152帧/共1440帧";
+    Check(JobMetrics.LiveFrameMessage(frameMsg, "运动模糊", 1153, 1440) == "1/2 运动模糊 第1153帧/共1440帧" &&
+          JobMetrics.LiveFrameMessage(frameMsg, "运动模糊", -1, -1) == frameMsg &&
+          JobMetrics.LiveFrameMessage(frameMsg, "保存", 1, 2) == frameMsg &&
+          JobMetrics.LiveFrameMessage("等待编码器", "运动模糊", 2, 10) == "等待编码器",
+          "Show the latest blur frame even between percent reports, preserving other stages");
     Check(JobMetrics.HeartbeatGap(1984934,215385,false)?.Contains("设备休眠约") == true &&
           JobMetrics.HeartbeatGap(747545,747545,false)?.Contains("不足 5 秒") == true &&
           JobMetrics.HeartbeatGap(1984934,215385,true)==null &&
@@ -507,6 +513,11 @@ Check(ThrottlePolicy.Delay(false, 2, .3, 500) == 0 && ThrottlePolicy.Delay(false
     Check(input!=work.AcquireInput(48) && output!=work.Acquire(192), "Drop both cached arrays");
     Console.WriteLine("PASS dynamic memory, tile caps, hysteresis, buffer release, thermal response and full speed");
 }
+Check(ExitReason.StartupFailure("311,1000", new[] { (312, 1500L, 10), (311, 1300L, 5) }) &&
+      !ExitReason.StartupFailure("311,1000", new[] { (312, 1300L, 5), (311, 900L, 5) }) &&
+      !ExitReason.StartupFailure("oops", new[] { (311, 1200L, 5) }) &&
+      !ExitReason.StartupFailure("311,1000", new[] { (311, 1200L, 16) }),
+      "Search all previous exits independently of the interrupted job, ignoring upgrades");
 Check(ExitReason.StartupFailure(311, 1000, 311, 16000, 5) &&
       ExitReason.StartupFailure(311, 1000, 311, 1200, 4) &&
       !ExitReason.StartupFailure(311, 1000, 311, 16001, 5) &&
@@ -969,14 +980,14 @@ Console.WriteLine("PASS anime reconstruction, bounded luma, deterministic 2x/3x/
 Console.WriteLine("PASS anime chroma and ArtCNN DS directional edge recovery");
 // Freeze the same ABI and decision ownership across all packaged targets.
 foreach (var (abi, expectedHash) in new[] {
-    ("arm64-v8a", "1835B6A86EA330938FB77D9AE276C31B4D9D040D09E9F06E494F381511F80EAB"),
-    ("armeabi-v7a", "8AE6BC6BE5FC73C5FB377B0122FC5E0CB78C39D4B85444216FE4E23122CEFD19"),
-    ("x86_64", "697B9E3A7AADEF099069EC4C0E4B42A9134EB2116CBEE8CB10B54A1F6853C886")
+    ("arm64-v8a", "675F5DB012A94353FE202AA113D80FFA9F7A7648CF6B61F35A0A148D4C11EF42"),
+    ("armeabi-v7a", "FA4014860D706DD290CD848A7F3B851D853F76516CD57ADD29535F6AA5D5C47C"),
+    ("x86_64", "2803A4E16B5837C28B368564114BC03BC49E964F79003475A0A23FBAE1BA9022")
 })
 {
     var lib = File.ReadAllBytes(Path.Combine(app, "Platforms", "Android", "libs", abi, "libalhift.so"));
     Check(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(lib)) == expectedHash, "ALH v5.1 library " + abi);
-    Check(lib.AsSpan().IndexOf("alhift-5.1+g83c733a7+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
+    Check(lib.AsSpan().IndexOf("alhift-5.1+g38c6908e+abi2"u8) >= 0, "ALH v5.1 build tag " + abi);
 }
 string flow = Service("AlhFlowService");
 Check(flow.Contains("AlhV2FlagDedupOff = 1 << 1") &&
@@ -1281,7 +1292,7 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
           detail2.Skip(2).Take(detail.Length - 2).SequenceEqual(detail.Skip(2).Select(l => l.Replace("/Add_output_0 output ", "/Add_output_0 video_x4 "))) &&
           detail2[^2].Contains("video_x4 reduced 0=3 1=0.5 2=0.5") && detail2[^1].Contains("reduced output 0=0.0 1=1.0") &&
           upscaler.Contains("lsdir_compact_r3_video_x2.ncnn.param") &&
-          Service("AppSettings").Contains("Get(KeyVideoModel, 0)") &&
+          Service("AppSettings").Contains("ReadPreference(KeyVideoModel, 0)") &&
           endpoint.Contains("VideoUpscalePolicy.MaxVideoModel"), "Video Detail runs the full network then reduces inside ncnn");
     foreach (int id in new[] { -5, -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, int.MaxValue })
         Check(VideoUpscalePolicy.Model(id) == (id is 1 or 2 or 5 or 6 or 7 ? id : (id is 3 or 4 ? 3 : 0)),
@@ -1350,7 +1361,7 @@ Check(endpoint.Contains("logStart = AppDebug.UiLogSequence") &&
     }
     Check(VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 2) == 36000000 &&
           VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 3) == 45000000 &&
-          VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 1) == 0 &&
+          VideoExportQuality.UpscaleFloor(18000000, 1920 * 1080, 3840 * 2160, 30, 1) == 36000000 &&
           VideoExportQuality.UpscaleFloor(int.MaxValue, 1024, 4096, 24, 2) == 6000000 &&
           VideoExportQuality.UpscaleFloor(0, 100, 400, 30, 3) == 0 &&
           pipeline.Contains("VideoExportQuality.UpscaleFloor(sourceBits, px, item3"), "Bound source-aware high-quality video bitrate");
@@ -1816,56 +1827,34 @@ Check(JobMetrics.InferenceSummary().Contains("CPU 0 次，GPU 0 次，NPU 0 次�
 Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit matching, frozen flow budget");
 {
     long hd = 1920L * 1080;
-    Check(VideoExportQuality.Default == VideoExportQuality.High && VideoExportQuality.Clamp(-3) == 0 && VideoExportQuality.Clamp(9) == 3,
-        "Export quality defaults to high and clamps to four tiers");
-    Check(VideoExportQuality.Name(0) == "低" && VideoExportQuality.Name(1) == "中" &&
-          VideoExportQuality.Name(2) == "高" && VideoExportQuality.Name(3) == "极高", "Export quality names");
-    Check(VideoExportQuality.FromLegacy(true) == 2 && VideoExportQuality.FromLegacy(false) == 1 &&
-          !VideoExportQuality.IsHigh(1) && VideoExportQuality.IsHigh(2) && VideoExportQuality.IsHigh(3),
-        "Legacy high quality maps to new tiers");
-    for (int i=1;i<=3;++i)
-        Check(VideoExportQuality.TargetBitrate(768 * 432, 10, i) > VideoExportQuality.TargetBitrate(768 * 432, 10, i - 1),
-            "Small clips must also have four distinct bitrate targets");
-    double f0 = VideoExportQuality.BitrateFactor(0), f1 = VideoExportQuality.BitrateFactor(1),
-        f2 = VideoExportQuality.BitrateFactor(2), f3 = VideoExportQuality.BitrateFactor(3);
-    Check(f0 > 0 && f0 < f1 && f1 == 0.07 && f2 == 0.14 && f3 >= f2 * 1.5,
-        "Export quality bitrate ramp preserves old high and lifts ultra");
-    Check(VideoExportQuality.InterpolationFloor(18000000,2,2) == 21600000 &&
-          VideoExportQuality.InterpolationFloor(18000000,4,2) == 28800000 &&
-          VideoExportQuality.InterpolationFloor(18000000,4,3) == 36900000 &&
-          VideoExportQuality.InterpolationFloor(0,4,3) == 0 &&
-          VideoExportQuality.InterpolationFloor(int.MaxValue,4,3) == int.MaxValue &&
-          VideoExportQuality.InterpolationFloor(18000000,4,1) == 0, "Source-aware high quality target, no padding at low quality");
-    Check(VideoExportQuality.SoftwareQp(0)>VideoExportQuality.SoftwareQp(1) &&
-          VideoExportQuality.SoftwareQp(1)>VideoExportQuality.SoftwareQp(2) &&
-          VideoExportQuality.SoftwareQp(2)>VideoExportQuality.SoftwareQp(3), "Software quality tiers");
-    int b0 = VideoExportQuality.TargetBitrate(hd, 30, 0), b1 = VideoExportQuality.TargetBitrate(hd, 30, 1),
-        b2 = VideoExportQuality.TargetBitrate(hd, 30, 2), b3 = VideoExportQuality.TargetBitrate(hd, 30, 3);
-    Check(b0 < b1 && b1 < b2 && b2 == 8709120 && b3 >= b2 * 3 / 2,
-        "Export quality bitrates at 1080p30");
-    Check(VideoExportQuality.TargetBitrate(hd, 30, VideoExportQuality.FromLegacy(false)) == 4354560 &&
-          VideoExportQuality.TargetBitrate(hd, 30, VideoExportQuality.FromLegacy(true)) == 8709120,
-          "Old standard and high bitrate formulas stay intact");
-    Check(VideoExportQuality.Resolve(0, true, false, true) == 0 && VideoExportQuality.Resolve(1, true, false, true) == 1 &&
-          VideoExportQuality.Resolve(2, true, true, true) == 2 && VideoExportQuality.Resolve(3, true, true, true) == 3 &&
-          VideoExportQuality.Resolve(2, false, false, true) == 1 && VideoExportQuality.Resolve(2, false, true, true) == 2 &&
-          VideoExportQuality.Resolve(2, false, false, false) == 2 && VideoExportQuality.Resolve(2, true, false, true) == 1,
-        "Export quality resolves new JSON, legacy archives and old callers");
+    Check(VideoExportQuality.Default == 2 && VideoExportQuality.Ultra == 3 &&
+          VideoExportQuality.FromLegacy(true) == 2 && VideoExportQuality.FromLegacy(false) == 2,
+          "Quality IDs remain stable and legacy switches migrate to high");
+    foreach (int q in new[] { int.MinValue, -1, 0, 1, 2, 3, 4, int.MaxValue })
+    {
+        bool ultra = q == 3;
+        Check(VideoExportQuality.Clamp(q) == (ultra ? 3 : 2) &&
+              VideoExportQuality.Name(q) == (ultra ? "极高" : "高") &&
+              VideoExportQuality.SoftwareQp(q) == (ultra ? 17 : 21) &&
+              VideoExportQuality.BitrateFactor(q) == (ultra ? 0.24 : 0.14) &&
+              VideoExportQuality.TargetBitrate(hd, 30, q) == (ultra ? 14929920 : 8709120) &&
+              VideoExportQuality.TargetBitrate(768 * 432, 10, q) == (ultra ? 4000000 : 3000000),
+              $"All encoding paths honor migrated tier {q}");
+        Check(VideoExportQuality.InterpolationFloor(18000000,4,q) == (ultra ? 36900000 : 28800000) &&
+              VideoExportQuality.InterpolationFloor(0,4,q) == 0 &&
+              VideoExportQuality.InterpolationFloor(int.MaxValue,4,q) == int.MaxValue,
+              $"Source-aware interpolation floor for tier {q}");
+    }
+    Check(VideoExportQuality.InterpolationFloor(18000000,2,2) == 21600000, "2x source floor");
     string model = Service("VideoJobModels");
-    Check(VideoExportQuality.ForUpscale(0) == 2 && VideoExportQuality.ForUpscale(1) == 2 &&
-          VideoExportQuality.ForUpscale(2) == 2 && VideoExportQuality.ForUpscale(3) == 3 &&
-          model.Contains("Kind == VideoJobKind.Upscale ? VideoExportQuality.ForUpscale") &&
-          Service("VideoService").Contains("Upscale ? VideoExportQuality.ForUpscale") &&
-          Service("MediaFrameIO").Contains("upscale ? VideoExportQuality.ForUpscale"),
-          "Only SR jobs migrate legacy low/medium to high throughout encoding");
     Check(model.Contains("public int ExportQuality") && model.Contains("public bool HighQuality") &&
-          model.Contains("VideoExportQuality.Resolve(") && model.Contains("videoOptions.ExportQuality = ExportQuality") &&
+          model.Contains("_exportQuality = VideoExportQuality.Clamp(value)") && model.Contains("_exportQuality != VideoExportQuality.Ultra") && model.Contains("videoOptions.ExportQuality = ExportQuality") &&
           model.Contains("导出质量 {VideoExportQuality.Name(ExportQuality)}") &&
           !model.Contains("SourceMix") && !model.Contains("原片混合") && !model.Contains("原片占比") && !model.Contains("\"高质量\" : \"标准\""),
           "VideoJobSpec carries export quality without source mixing");
     string videoSvc = Service("VideoService");
     Check(videoSvc.Contains("public int ExportQuality") && videoSvc.Contains("public bool HighQuality") &&
-          videoSvc.Contains("VideoExportQuality.FromLegacy(value)") &&
+          videoSvc.Contains("VideoExportQuality.FromLegacy(value)") && videoSvc.Contains("_exportQuality = VideoExportQuality.Clamp(value)") &&
           videoSvc.Contains("TargetBitrate(outPx, (int)Math.Max(1.0, Math.Round(a)), opt.ExportQuality)") &&
           videoSvc.Contains("FrameEncodeSession.Open(null, output, encKeyFps, opt.ExportQuality, input,") &&
           videoSvc.Contains("VideoExportQuality.Name(o.ExportQuality)") && !videoSvc.Contains("MP4 高质量"),
@@ -1880,8 +1869,8 @@ Console.WriteLine("PASS build 53 deadlines, EOS, cancellation, telemetry, exit m
           media.Contains("TargetBitrate(_w, _h, bitrateFps, quality)") &&
           media.Contains("VideoExportQuality.Name(quality)") && media.Contains("BitrateRange") &&
           media.Contains("编码器码率范围调整") && media.Contains("导出质量 {VideoExportQuality.Name(quality)}"),
-          "Encoder honors four export quality tiers and encoder bitrate range");
-    Console.WriteLine("PASS four export quality tiers, legacy mapping, bitrate ramp, logs and encoder wiring");
+          "Encoder honors both export quality tiers and encoder bitrate range");
+    Console.WriteLine("PASS high and ultra export quality, legacy mapping, bitrate floors, logs and encoder wiring");
 }
 foreach (string mode in new[] { "success", "timeout", "promotion failed", "gallery error" })
 {
@@ -2638,7 +2627,7 @@ internal static class VideoExportEncodingTests
             Require(VideoExportEncoding.EffectiveBitrate(px, 30, 2, 26000000, mime, 0) == 26000000,
                 "Preserve source floor for automatic bitrate");
             for (int q = 0; q < 4; q++)
-                Require(VideoExportEncoding.EffectiveBitrate(16, 1, q, 0, mime, 0) == (q + 1) * 1000000,
+                Require(VideoExportEncoding.EffectiveBitrate(16, 1, q, 0, mime, 0) == (q == 3 ? 4 : 3) * 1000000,
                     "Automatic bitrate keeps every quality minimum");
         }
         int Auto(int codec, int q) => VideoExportEncoding.EffectiveBitrate(px, 30, q, 0, mimes[codec], 0);
@@ -2646,8 +2635,8 @@ internal static class VideoExportEncodingTests
             Auto(2, 2) < Auto(1, 2) && Auto(2, 3) >= Auto(1, 3) * .9 && Auto(3, 3) >= Auto(1, 3) * .8,
             "Automatic bitrate adapts to the actual MIME without starving Ultra");
         Require(Enumerable.Range(0, 4).Select(q => VideoExportEncoding.MapCqQuality(q, 10, 100))
-            .SequenceEqual(new[] { 10, 40, 70, 100 }) && VideoExportEncoding.MapCqQuality(-1, 4, 9) == 4 &&
-            VideoExportEncoding.MapCqQuality(8, 10, int.MaxValue) == int.MaxValue &&
+            .SequenceEqual(new[] { 70, 70, 70, 100 }) && VideoExportEncoding.MapCqQuality(-1, 4, 9) == 7 &&
+            VideoExportEncoding.MapCqQuality(3, 10, int.MaxValue) == int.MaxValue &&
             VideoExportEncoding.MapCqQuality(2, 10, 10) == 10, "CQ ranges are bounded and monotonic");
         string Order(int codec, params int[] ids) => string.Concat(ids.OrderBy(id => VideoExportEncoding.CodecRank(codec, mimes[id])));
         Require(Order(0, 1, 2, 1, 2) == "1212" && Order(1, 1, 2, 1, 2) == "1122" &&

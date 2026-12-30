@@ -45,7 +45,14 @@ public sealed class FlutterEndpoint : ContentProvider
     // task is in flight separately, including across Activity/process restarts.
     private static Dictionary<string,int> PendingSettings()
     {
-        try { return JsonSerializer.Deserialize<Dictionary<string,int>>(Preferences.Default.Get(PendingKey,"{}")) ?? new(); }
+        try
+        {
+            var saved = JsonSerializer.Deserialize<Dictionary<string,int>>(AppSettings.ReadPreference(PendingKey,"{}"));
+            // Pending work only contains model/backend indices. Never replay
+            // unrelated keys (e.g. stale boolean settings) during startup.
+            return saved?.Where(pair => DeferredLimit(pair.Key).HasValue)
+                .ToDictionary(pair => pair.Key, pair => pair.Value) ?? new();
+        }
         catch (JsonException) { Preferences.Default.Remove(PendingKey); return new(); }
     }
 
@@ -94,15 +101,15 @@ public sealed class FlutterEndpoint : ContentProvider
                 // Only processing requests may start driver discovery.
                 return new {
                     version = Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
-                    announcement = Preferences.Default.Get(AnnouncementKey, ""),
-                    showChanges = Preferences.Default.Get(NotesKey,"") != Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
+                    announcement = AppSettings.ReadPreference(AnnouncementKey, ""),
+                    showChanges = AppSettings.ReadPreference(NotesKey,"") != Microsoft.Maui.ApplicationModel.AppInfo.Current.VersionString,
                     agreement = AppSettings.NeedsDisclaimer(),
                     safeGraphics = AppDebug.SafeGraphics,
                     qqGroup = Agreement.OfficialGroup,
                     terms = Agreement.Sections.Select(x => new object[]{x.Head,x.Body,x.Important}),
                     alh = NativeProbe.AlhInstalled, pro = DeviceCapabilities.CanRunAlhPro,
                     hardware = new { cpuCores = DeviceCapabilities.Tier.CpuCores, gpuTested = false, npuTested = false },
-                    prefs = ReadSettings(), extra = Preferences.Default.Get(ExtraKey,"{}"), status = Status(includeHistory: true)
+                    prefs = ReadSettings(), extra = AppSettings.ReadPreference(ExtraKey,"{}"), status = Status(includeHistory: true)
                 };
                 }
             case "cacheAnnouncement":
@@ -120,7 +127,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     if (p.ValueKind == JsonValueKind.Object && p.TryGetProperty("muteUpdates", out var choice))
                     {
                         JsonObject options;
-                        try { options = JsonNode.Parse(Preferences.Default.Get(ExtraKey,"{}")) as JsonObject ?? new(); }
+                        try { options = JsonNode.Parse(AppSettings.ReadPreference(ExtraKey,"{}")) as JsonObject ?? new(); }
                         catch (JsonException) { options = new(); }
                         options["muteUpdates"] = choice.GetBoolean();
                         Preferences.Default.Set(ExtraKey, options.ToJsonString());
@@ -392,7 +399,7 @@ public sealed class FlutterEndpoint : ContentProvider
                 hint = active != null ? JobMetrics.CurrentHint : "",
                 pending = active is { IsCancellationRequested:false } && approval?.Task.IsCompleted==false ? TaskLogTail.Display(question) : "",
                 approvalId, hasCompatibleSize,
-                pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.Msg, active.IsCancellationRequested, JobPause.Paused)),
+                pct = JobHost.Pct, message = TaskLogTail.Display(active==null ? last : JobMetrics.ProgressText(JobHost.LiveMessage, active.IsCancellationRequested, JobPause.Paused)),
                 outputs = active == null && lastOutputs.Count > 0 ? lastOutputs.Select(o => new { uri = o.Uri, mime = o.Mime }).ToArray() : Array.Empty<object>(),
                 history = AppSettings.ShowLogPanel && (includeHistory || active == null) ? AppDebug.RecentTasks() : null,
                 log = active != null && page >= 0 && AppSettings.ShowLogPanel ? TaskLogTail.Display(AppDebug.Recent(5, logStart)) : ""
@@ -693,7 +700,7 @@ public sealed class FlutterEndpoint : ContentProvider
                         job.UpscaleScale = Math.Min(job.UpscaleScale, VideoUpscalePolicy.MaxScale(job.UpscaleModel));
                         JobHost.Report(0, $"正在读取视频信息 {jobs.Count + 1}/{paths.Count}");
                         var meta = await VideoService.ProbeSourceAsync(path,
-                            job.VideoBitrateKbps <= 0 && VideoExportQuality.IsHigh(job.ExportQuality), ct);
+                            job.VideoBitrateKbps <= 0, ct);
                         job.SourceInfo = meta;
                         int jobFps = Math.Max(1, (int)Math.Round(meta.Fps));
                         job.UpscalePlan = VideoService.PrepareUpscale(meta.Width,meta.Height,job.UpscaleScale,job.UpscaleModel, jobFps);

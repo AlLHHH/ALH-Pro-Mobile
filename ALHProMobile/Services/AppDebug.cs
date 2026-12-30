@@ -466,11 +466,16 @@ public static class AppDebug
 			// Only a matching system crash/ANR within the previous launch window
 			// qualifies. A swipe away, ordinary reboot or old crash file does not.
 			const string launchKey = "last_process_launch";
-			var previous = Preferences.Default.Get(launchKey, "").Split(',');
+			var previous = AppSettings.ReadPreference(launchKey, "");
 			Preferences.Default.Set(launchKey, $"{System.Environment.ProcessId},{DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()}");
 			var manager = context.GetSystemService("activity") as ActivityManager;
 			var exits = manager?.GetHistoricalProcessExitReasons(context.PackageName, 0, 8);
 			if (exits == null) return;
+			// A stale job marker may refer to a much older process. Decide
+			// startup recovery independently, before reading that marker.
+			SafeGraphics = ExitReason.StartupFailure(previous,
+				exits.Where(e => e.ProcessName == context.PackageName)
+					.Select(e => (e.Pid, e.Timestamp, (int)e.Reason)));
 			string marker = Path.Combine(LogDir, "active-job");
 			var parts = File.Exists(marker) ? File.ReadAllText(marker).Split(',') : Array.Empty<string>();
 			int pid = 0;
@@ -480,9 +485,6 @@ public static class AppDebug
 			foreach (var exit in exits)
 			{
 				if (exit.ProcessName != context.PackageName) continue;
-				if (!interrupted && previous.Length == 2 && int.TryParse(previous[0], out int launchPid) &&
-					long.TryParse(previous[1], out long launched))
-					SafeGraphics = ExitReason.StartupFailure(launchPid, launched, exit.Pid, exit.Timestamp, (int)exit.Reason);
 				if (interrupted && !ExitReason.Matches(pid, start, exit.Pid, exit.Timestamp)) continue;
 				string desc = (exit.Description ?? "").Replace('\n', ' ').Replace('\r', ' ');
 				string reason = ExitReason.Label((int)exit.Reason, desc);

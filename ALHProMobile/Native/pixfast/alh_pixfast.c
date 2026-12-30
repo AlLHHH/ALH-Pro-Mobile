@@ -1,7 +1,16 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <dlfcn.h>
+#include <pthread.h>
+#include <EGL/egl.h>
+#include <GLES3/gl31.h>
+#endif
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
 #include <arm_neon.h>
@@ -62,7 +71,7 @@ static inline uint16x4_t load_bgra4_u16(const uint8_t* p) {
 #endif
 
 ALH_EXPORT const char* alh_pix_build_tag(void) {
-    return "2026-12-29-neon-v2+uv16+adaptive4";
+    return "2026-12-30-neon-v3+uv16+adaptive4+motiongles+motioncpu";
 }
 
 // I420 and NV12 share a tightly packed Y plane. Stage three output rows:
@@ -725,3 +734,560 @@ ALH_EXPORT void alh_nchw_to_bgra_rows(
         }
     }
 }
+
+// CPU twin of MotionTrajectory.At / Active / Trace. Keep Q8 displacement,
+// signed truncation, half-step placement and edge weights identical to C#.
+static inline int motion_mix(const int32_t *v, int right, int down, int fx, int fy) {
+    int top = v[0]*(24-fx) + v[right]*fx;
+    int bottom = v[down]*(24-fx) + v[down+right]*fx;
+    return (top*(24-fy) + bottom*fy) / 576;
+}
+
+static inline uint8_t motion_trace(const uint8_t *src, int w, int h, int x, int y,
+                                   int dx, int dy, int alpha, int original) {
+    int extent = abs(dx) > abs(dy) ? abs(dx) : abs(dy);
+    if (extent < 32) return (uint8_t)original;
+    int steps = (extent + 255) >> 8;
+    if (steps > 22) steps = 22;
+    int sx = dx / steps, sy = dy / steps;
+    int px = x*256 + sx/2, py = y*256 + sy/2;
+    int sum = 0, weight = 0;
+    for (int k = steps; k > 0; k--, px += sx, py += sy) {
+        if ((unsigned)px >= (unsigned)(w-1)*256 || (unsigned)py >= (unsigned)(h-1)*256) break;
+        int at = (py >> 8)*w + (px >> 8), u = px & 255, t = py & 255;
+        int a = src[at], b = src[at+w];
+        int top = (a<<8) + (src[at+1]-a)*u;
+        int bottom = (b<<8) + (src[at+w+1]-b)*u;
+        sum += (((top<<8) + (bottom-top)*t + 32768) >> 16)*k;
+        weight += k;
+    }
+    if (!weight) return (uint8_t)original;
+    int blurred = (sum + weight/2) / weight;
+    return (uint8_t)((original*(255-alpha) + blurred*alpha + 127) / 255);
+}
+
+// [first,end) is measured in even luma rows. Each concurrent call writes
+// disjoint Y, U, V ranges. No retained pointers or native worker threads.
+ALH_EXPORT int alh_motion_sample_rows(const uint8_t *src, int src_len, uint8_t *dst, int dst_len,
+        int width, int height, const int32_t *vectors, int count, const uint32_t *cells,
+        int cell_count, int first, int end) {
+    if (!src || !dst || src == dst || !vectors || !cells ||
+        width < 2 || height < 2 || width > 16384 || height > 16384 ||
+        first < 0 || end <= first || end > height || ((width | height | first | end) & 1)) return -1;
+    int cols = (width+23)/24, rows = (height+23)/24, stride = (width+7)/8;
+    int size = width*height*3/2;
+    if (src_len < size || dst_len < size || count != cols*rows ||
+        cell_count != stride*((height+7)/8)) return -1;
+    // The smoothing limit is 44 pixels. Bound arithmetic even for malformed fields.
+    int begin = (first > 12 ? (first-12)/24 : 0);
+    int last = (end-1)/24+2;
+    if (last > rows) last = rows;
+    for (int i = 2*cols*begin; i < 2*cols*last; i++)
+        if (vectors[i] < -32768 || vectors[i] > 32768) return -1;
+    for (int plane = 0; plane < 3; plane++) {
+        int div = plane ? 2 : 1, w = width/div, h = height/div;
+        for (int y = first/div; y < end/div; y++) {
+            int gy = y*div > 4 ? y*div-4 : 0, fy = gy & 7;
+            int vy = y*div > 12 ? y*div-12 : 0, r = vy/24;
+            int down = r+1 < rows ? 2*cols : 0;
+            for (int x = 0; x < w; x++) {
+                int i = y*w+x, gx = x*div > 4 ? x*div-4 : 0;
+                uint32_t cell = cells[(gy/8)*stride + gx/8];
+                if (!cell) { dst[i] = src[i]; continue; }
+                int alpha = 255;
+                if (cell != UINT32_MAX) {
+                    int fx = gx & 7;
+                    uint32_t pair = (cell & 0x00ff00ffu)*(8-fx) + ((cell>>8) & 0x00ff00ffu)*fx;
+                    alpha = ((pair & 65535)*(8-fy) + (pair>>16)*fy) >> 6;
+                    if (!alpha) { dst[i] = src[i]; continue; }
+                }
+                int vx = x*div > 12 ? x*div-12 : 0, c = vx/24;
+                const int32_t *v = vectors + 2*(r*cols+c);
+                int right = c+1 < cols ? 2 : 0;
+                int dx = -motion_mix(v, right, down, vx%24, vy%24)/div;
+                int dy = -motion_mix(v+1, right, down, vx%24, vy%24)/div;
+                dst[i] = motion_trace(src, w, h, x, y, dx, dy, alpha, src[i]);
+            }
+        }
+        src += w*h;
+        dst += w*h;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// I420 linear exposure blend (exact integer parity with MotionExposure.cs)
+// flags: bit 0 = has_past (past non-null), bit 1 = include_output (sampled result)
+// ---------------------------------------------------------------------------
+ALH_EXPORT int alh_motion_blend_i420(
+    const uint8_t* src,
+    const uint8_t* past,
+    uint8_t* output,
+    int size,
+    int flags,
+    int weight) {
+    if (!src || !output || size <= 0 || weight < 0 || weight > 4096) return -1;
+    const int has_past = (flags & 1) != 0;
+    const int include_out = (flags & 2) != 0;
+    if (has_past && !past) return -1;
+    if (has_past && include_out && weight > 2048) return -1;
+
+    if (has_past && !include_out) {
+        const int inv = 4096 - weight;
+        for (int i = 0; i < size; i++) {
+            output[i] = (uint8_t)(((int)src[i] * inv + (int)past[i] * weight + 2048) / 4096);
+        }
+    } else if (!has_past && include_out) {
+        for (int i = 0; i < size; i++) {
+            int s = (int)src[i];
+            int delta = (int)output[i] - s;
+            output[i] = (uint8_t)((s * 4096 + delta * weight + 2048) / 4096);
+        }
+    } else if (has_past && include_out) {
+        for (int i = 0; i < size; i++) {
+            int s = (int)src[i];
+            int delta = (int)past[i] + (int)output[i] - 2 * s;
+            output[i] = (uint8_t)((s * 4096 + delta * weight + 2048) / 4096);
+        }
+    } else {
+        memcpy(output, src, (size_t)size);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// On-demand dlopen EGL/GLES 3.1 compute bridge (zero DT_NEEDED graphics libs)
+// Return codes: 0=ok, 1=canceled, -1=arg, -2=unsupported, -3=timeout, -4=error
+// ---------------------------------------------------------------------------
+#if defined(__ANDROID__)
+
+typedef struct {
+    int ready;
+    void* lib_egl;
+    void* lib_gles;
+    EGLDisplay (*eglGetDisplay)(EGLNativeDisplayType);
+    EGLBoolean (*eglInitialize)(EGLDisplay, EGLint*, EGLint*);
+    EGLBoolean (*eglChooseConfig)(EGLDisplay, const EGLint*, EGLConfig*, EGLint, EGLint*);
+    EGLContext (*eglCreateContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint*);
+    EGLSurface (*eglCreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint*);
+    EGLContext (*eglGetCurrentContext)(void);
+    EGLBoolean (*eglMakeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
+    EGLBoolean (*eglDestroySurface)(EGLDisplay, EGLSurface);
+    EGLBoolean (*eglDestroyContext)(EGLDisplay, EGLContext);
+    EGLBoolean (*eglTerminate)(EGLDisplay);
+    EGLint (*eglGetError)(void);
+    void (*glGetIntegerv)(GLenum, GLint*);
+    GLuint (*glCreateShader)(GLenum);
+    void (*glShaderSource)(GLuint, GLsizei, const GLchar* const*, const GLint*);
+    void (*glCompileShader)(GLuint);
+    void (*glGetShaderiv)(GLuint, GLenum, GLint*);
+    void (*glGetShaderInfoLog)(GLuint, GLsizei, GLsizei*, GLchar*);
+    void (*glDeleteShader)(GLuint);
+    GLuint (*glCreateProgram)(void);
+    void (*glAttachShader)(GLuint, GLuint);
+    void (*glLinkProgram)(GLuint);
+    void (*glGetProgramiv)(GLuint, GLenum, GLint*);
+    void (*glGetProgramInfoLog)(GLuint, GLsizei, GLsizei*, GLchar*);
+    void (*glDeleteProgram)(GLuint);
+    void (*glUseProgram)(GLuint);
+    GLint (*glGetUniformLocation)(GLuint, const GLchar*);
+    void (*glUniform3i)(GLint, GLint, GLint, GLint);
+    void (*glGenBuffers)(GLsizei, GLuint*);
+    void (*glBindBuffer)(GLenum, GLuint);
+    void (*glBufferData)(GLenum, GLsizeiptr, const void*, GLenum);
+    void (*glBindBufferBase)(GLenum, GLuint, GLuint);
+    void* (*glMapBufferRange)(GLenum, GLintptr, GLsizeiptr, GLbitfield);
+    GLboolean (*glUnmapBuffer)(GLenum);
+    GLenum (*glGetError)(void);
+    void (*glDispatchCompute)(GLuint, GLuint, GLuint);
+    void (*glMemoryBarrier)(GLbitfield);
+    GLsync (*glFenceSync)(GLenum, GLbitfield);
+    GLenum (*glClientWaitSync)(GLsync, GLbitfield, GLuint64);
+    void (*glDeleteSync)(GLsync);
+} AlhGlesApi;
+
+static pthread_once_t g_gles_once = PTHREAD_ONCE_INIT;
+static AlhGlesApi g_gles;
+
+static void alh_gles_load_once(void) {
+    memset(&g_gles, 0, sizeof(g_gles));
+    g_gles.lib_egl = dlopen("libEGL.so", RTLD_LAZY);
+    g_gles.lib_gles = dlopen("libGLESv3.so", RTLD_LAZY);
+    if (!g_gles.lib_egl || !g_gles.lib_gles) return;
+
+#define LOAD_SYM(lib, name) \
+    do { *(void**)(&g_gles.name) = dlsym(lib, #name); if (!g_gles.name) return; } while (0)
+
+    LOAD_SYM(g_gles.lib_egl, eglGetDisplay);
+    LOAD_SYM(g_gles.lib_egl, eglInitialize);
+    LOAD_SYM(g_gles.lib_egl, eglChooseConfig);
+    LOAD_SYM(g_gles.lib_egl, eglCreateContext);
+    LOAD_SYM(g_gles.lib_egl, eglCreatePbufferSurface);
+    LOAD_SYM(g_gles.lib_egl, eglGetCurrentContext);
+    LOAD_SYM(g_gles.lib_egl, eglMakeCurrent);
+    LOAD_SYM(g_gles.lib_egl, eglDestroySurface);
+    LOAD_SYM(g_gles.lib_egl, eglDestroyContext);
+    LOAD_SYM(g_gles.lib_egl, eglTerminate);
+    LOAD_SYM(g_gles.lib_egl, eglGetError);
+
+    LOAD_SYM(g_gles.lib_gles, glGetIntegerv);
+    LOAD_SYM(g_gles.lib_gles, glCreateShader);
+    LOAD_SYM(g_gles.lib_gles, glShaderSource);
+    LOAD_SYM(g_gles.lib_gles, glCompileShader);
+    LOAD_SYM(g_gles.lib_gles, glGetShaderiv);
+    LOAD_SYM(g_gles.lib_gles, glGetShaderInfoLog);
+    LOAD_SYM(g_gles.lib_gles, glDeleteShader);
+    LOAD_SYM(g_gles.lib_gles, glCreateProgram);
+    LOAD_SYM(g_gles.lib_gles, glAttachShader);
+    LOAD_SYM(g_gles.lib_gles, glLinkProgram);
+    LOAD_SYM(g_gles.lib_gles, glGetProgramiv);
+    LOAD_SYM(g_gles.lib_gles, glGetProgramInfoLog);
+    LOAD_SYM(g_gles.lib_gles, glDeleteProgram);
+    LOAD_SYM(g_gles.lib_gles, glUseProgram);
+    LOAD_SYM(g_gles.lib_gles, glGetUniformLocation);
+    LOAD_SYM(g_gles.lib_gles, glUniform3i);
+    LOAD_SYM(g_gles.lib_gles, glGenBuffers);
+    LOAD_SYM(g_gles.lib_gles, glBindBuffer);
+    LOAD_SYM(g_gles.lib_gles, glBufferData);
+    LOAD_SYM(g_gles.lib_gles, glBindBufferBase);
+    LOAD_SYM(g_gles.lib_gles, glMapBufferRange);
+    LOAD_SYM(g_gles.lib_gles, glUnmapBuffer);
+    LOAD_SYM(g_gles.lib_gles, glGetError);
+    LOAD_SYM(g_gles.lib_gles, glDispatchCompute);
+    LOAD_SYM(g_gles.lib_gles, glMemoryBarrier);
+    LOAD_SYM(g_gles.lib_gles, glFenceSync);
+    LOAD_SYM(g_gles.lib_gles, glClientWaitSync);
+    LOAD_SYM(g_gles.lib_gles, glDeleteSync);
+#undef LOAD_SYM
+    g_gles.ready = 1;
+}
+
+typedef struct {
+    EGLDisplay display;
+    EGLSurface surface;
+    EGLContext context;
+    int initialized;
+    int bound;
+    int w;
+    int h;
+    int size;
+    int lengths[4];
+    GLuint buffers[4];
+} AlhMotionGles;
+
+static void alh_set_err(char* err, int err_cap, const char* msg) {
+    if (!err || err_cap <= 0 || !msg) return;
+    snprintf(err, (size_t)err_cap, "%s", msg);
+}
+
+static inline int alh_align4(int n) { return (n + 3) & ~3; }
+
+static inline int alh_canceled(const volatile int* flag) {
+    return flag && __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0;
+}
+
+static double alh_now_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+ALH_EXPORT void alh_motion_gles_destroy(void* handle) {
+    AlhMotionGles* ctx = (AlhMotionGles*)handle;
+    if (!ctx) return;
+    if (ctx->initialized && g_gles.ready) {
+        ctx->initialized = 0;
+        if (ctx->bound) {
+            g_gles.eglMakeCurrent(ctx->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+            ctx->bound = 0;
+        }
+        if (ctx->surface != EGL_NO_SURFACE) g_gles.eglDestroySurface(ctx->display, ctx->surface);
+        if (ctx->context != EGL_NO_CONTEXT) g_gles.eglDestroyContext(ctx->display, ctx->context);
+        g_gles.eglTerminate(ctx->display);
+    }
+    free(ctx);
+}
+
+static int alh_gles_transfer(AlhMotionGles* ctx, int slot, const uint8_t* up, uint8_t* down,
+                             char* err, int err_cap) {
+    int n = ctx->lengths[slot];
+    int al = alh_align4(n);
+    int is_read = (slot == 3);
+    g_gles.glBindBuffer(GL_SHADER_STORAGE_BUFFER, ctx->buffers[slot]);
+    void* ptr = g_gles.glMapBufferRange(
+        GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)al,
+        is_read ? GL_MAP_READ_BIT : (GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT));
+    if (!ptr) {
+        if (err && err_cap > 0) {
+            snprintf(err, (size_t)err_cap, "GPU buffer map failed slot=%d err=0x%X",
+                     slot, (unsigned)g_gles.glGetError());
+        }
+        return -4;
+    }
+    if (is_read) {
+        memcpy(down, ptr, (size_t)n);
+    } else {
+        memcpy(ptr, up, (size_t)n);
+        if (al > n) memset((uint8_t*)ptr + n, 0, (size_t)(al - n));
+    }
+    if (!g_gles.glUnmapBuffer(GL_SHADER_STORAGE_BUFFER)) {
+        alh_set_err(err, err_cap, "GPU buffer unmap lost");
+        return -4;
+    }
+    return 0;
+}
+
+ALH_EXPORT void* alh_motion_gles_create(int w, int h, const char* kernel,
+                                        int* out_code, char* err, int err_cap) {
+    if (out_code) *out_code = -4;
+    if (err && err_cap > 0) err[0] = '\0';
+    if (w < 2 || h < 2 || ((w | h) & 1) != 0 || (int64_t)w * h > 4096LL * 2160LL || !kernel || !kernel[0]) {
+        if (out_code) *out_code = -1;
+        alh_set_err(err, err_cap, "Invalid dimensions or kernel");
+        return NULL;
+    }
+    pthread_once(&g_gles_once, alh_gles_load_once);
+    if (!g_gles.ready) {
+        if (out_code) *out_code = -2;
+        alh_set_err(err, err_cap, "System EGL/GLESv3 3.1 symbols unavailable");
+        return NULL;
+    }
+
+    AlhMotionGles* ctx = (AlhMotionGles*)calloc(1, sizeof(AlhMotionGles));
+    if (!ctx) {
+        alh_set_err(err, err_cap, "Out of memory");
+        return NULL;
+    }
+    ctx->display = EGL_NO_DISPLAY;
+    ctx->surface = EGL_NO_SURFACE;
+    ctx->context = EGL_NO_CONTEXT;
+    ctx->w = w;
+    ctx->h = h;
+    ctx->size = (int)((int64_t)w * h * 3 / 2);
+    ctx->lengths[0] = ctx->size;
+    ctx->lengths[1] = ((w + 23) / 24) * ((h + 23) / 24) * 8;
+    ctx->lengths[2] = ((w + 7) / 8) * ((h + 7) / 8);
+    ctx->lengths[3] = ctx->size;
+
+    ctx->display = g_gles.eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    EGLint egl_maj = 0, egl_min = 0;
+    if (ctx->display == EGL_NO_DISPLAY || !g_gles.eglInitialize(ctx->display, &egl_maj, &egl_min)) {
+        alh_set_err(err, err_cap, "EGL init failed");
+        free(ctx);
+        return NULL;
+    }
+    ctx->initialized = 1;
+
+    EGLConfig cfg = NULL;
+    EGLint count = 0;
+    const EGLint attrs[] = {
+        EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+        EGL_RENDERABLE_TYPE, 0x40, // EGL_OPENGL_ES3_BIT
+        EGL_NONE
+    };
+    if (!g_gles.eglChooseConfig(ctx->display, attrs, &cfg, 1, &count) || count == 0) {
+        if (out_code) *out_code = -2;
+        alh_set_err(err, err_cap, "No ES 3 offscreen pbuffer config");
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+
+    const EGLint ctx_attrs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
+    const EGLint pb_attrs[] = { EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE };
+    ctx->context = g_gles.eglCreateContext(ctx->display, cfg, EGL_NO_CONTEXT, ctx_attrs);
+    ctx->surface = g_gles.eglCreatePbufferSurface(ctx->display, cfg, pb_attrs);
+    if (ctx->context == EGL_NO_CONTEXT || ctx->surface == EGL_NO_SURFACE ||
+        g_gles.eglGetCurrentContext() != EGL_NO_CONTEXT ||
+        !g_gles.eglMakeCurrent(ctx->display, ctx->surface, ctx->surface, ctx->context)) {
+        alh_set_err(err, err_cap, "Cannot bind private EGL context");
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+    ctx->bound = 1;
+
+    GLint gl_maj = 0, gl_min = 0;
+    g_gles.glGetIntegerv(GL_MAJOR_VERSION, &gl_maj);
+    g_gles.glGetIntegerv(GL_MINOR_VERSION, &gl_min);
+    if (gl_maj * 10 + gl_min < 31) {
+        if (out_code) *out_code = -2;
+        alh_set_err(err, err_cap, "Requires OpenGL ES 3.1");
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+
+    GLuint shader = g_gles.glCreateShader(GL_COMPUTE_SHADER);
+    g_gles.glShaderSource(shader, 1, &kernel, NULL);
+    g_gles.glCompileShader(shader);
+    GLint ok = 0;
+    g_gles.glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        log[0] = '\0';
+        g_gles.glGetShaderInfoLog(shader, sizeof(log), NULL, log);
+        g_gles.glDeleteShader(shader);
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "Shader compile failed: %s", log);
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+
+    GLuint program = g_gles.glCreateProgram();
+    g_gles.glAttachShader(program, shader);
+    g_gles.glLinkProgram(program);
+    g_gles.glDeleteShader(shader);
+    g_gles.glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[512];
+        log[0] = '\0';
+        g_gles.glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        g_gles.glDeleteProgram(program);
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "Shader link failed: %s", log);
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+
+    g_gles.glUseProgram(program);
+    GLint dims_loc = g_gles.glGetUniformLocation(program, "dims");
+    if (dims_loc < 0) {
+        g_gles.glDeleteProgram(program);
+        alh_set_err(err, err_cap, "Shader uniform dims missing");
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+    g_gles.glUniform3i(dims_loc, w, h, ctx->size);
+    g_gles.glGenBuffers(4, ctx->buffers);
+    for (int i = 0; i < 4; i++) {
+        g_gles.glBindBuffer(GL_SHADER_STORAGE_BUFFER, ctx->buffers[i]);
+        g_gles.glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)alh_align4(ctx->lengths[i]),
+                            NULL, i == 3 ? GL_STREAM_READ : GL_STREAM_DRAW);
+        g_gles.glBindBufferBase(GL_SHADER_STORAGE_BUFFER, (GLuint)i, ctx->buffers[i]);
+    }
+
+    GLenum gl_err = g_gles.glGetError();
+    if (gl_err != GL_NO_ERROR) {
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "OpenGL ES 0x%X", (unsigned)gl_err);
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+
+    if (!g_gles.eglMakeCurrent(ctx->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+        alh_set_err(err, err_cap, "EGL context release failed");
+        alh_motion_gles_destroy(ctx);
+        return NULL;
+    }
+    ctx->bound = 0;
+    if (out_code) *out_code = 0;
+    return ctx;
+}
+
+ALH_EXPORT int alh_motion_gles_sample(
+    void* handle,
+    const uint8_t* src, int src_len,
+    const uint8_t* vec, int vec_len,
+    const uint8_t* act, int act_len,
+    uint8_t* dst, int dst_len,
+    const volatile int* cancel_flag,
+    char* err, int err_cap) {
+    if (err && err_cap > 0) err[0] = '\0';
+    AlhMotionGles* ctx = (AlhMotionGles*)handle;
+    if (!ctx || !ctx->initialized || !g_gles.ready || !src || !vec || !act || !dst ||
+        src_len < ctx->lengths[0] || vec_len != ctx->lengths[1] ||
+        act_len != ctx->lengths[2] || dst_len < ctx->lengths[3]) {
+        alh_set_err(err, err_cap, "Invalid sample arguments");
+        return -1;
+    }
+    if (alh_canceled(cancel_flag)) return 1;
+    if (g_gles.eglGetCurrentContext() != EGL_NO_CONTEXT ||
+        !g_gles.eglMakeCurrent(ctx->display, ctx->surface, ctx->surface, ctx->context)) {
+        alh_set_err(err, err_cap, "Cannot bind EGL context");
+        return -4;
+    }
+    ctx->bound = 1;
+
+    int rc = 0;
+    if ((rc = alh_gles_transfer(ctx, 0, src, NULL, err, err_cap)) != 0 ||
+        (rc = alh_gles_transfer(ctx, 1, vec, NULL, err, err_cap)) != 0 ||
+        (rc = alh_gles_transfer(ctx, 2, act, NULL, err, err_cap)) != 0) {
+        goto cleanup;
+    }
+
+    GLenum gl_err = g_gles.glGetError();
+    if (gl_err != GL_NO_ERROR) {
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "OpenGL ES 0x%X", (unsigned)gl_err);
+        rc = -4;
+        goto cleanup;
+    }
+    if (alh_canceled(cancel_flag)) { rc = 1; goto cleanup; }
+
+    int groups = (ctx->size + 255) / 256;
+    int cols = groups < 1024 ? groups : 1024;
+    g_gles.glDispatchCompute((GLuint)cols, (GLuint)((groups + cols - 1) / cols), 1);
+    g_gles.glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+    gl_err = g_gles.glGetError();
+    if (gl_err != GL_NO_ERROR) {
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "OpenGL ES 0x%X", (unsigned)gl_err);
+        rc = -4;
+        goto cleanup;
+    }
+
+    GLsync fence = g_gles.glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+    if (!fence) {
+        alh_set_err(err, err_cap, "glFenceSync failed");
+        rc = -4;
+        goto cleanup;
+    }
+    double start = alh_now_sec();
+    while (1) {
+        if (alh_canceled(cancel_flag)) { rc = 1; break; }
+        GLenum st = g_gles.glClientWaitSync(fence, GL_SYNC_FLUSH_COMMANDS_BIT, 10000000ULL);
+        if (st == GL_ALREADY_SIGNALED || st == GL_CONDITION_SATISFIED) break;
+        if (st != GL_TIMEOUT_EXPIRED || (alh_now_sec() - start) >= 2.0) {
+            alh_set_err(err, err_cap, "GPU sync failed or timed out");
+            rc = -3;
+            break;
+        }
+    }
+    g_gles.glDeleteSync(fence);
+    if (rc != 0) goto cleanup;
+
+    if (alh_canceled(cancel_flag)) { rc = 1; goto cleanup; }
+    if ((rc = alh_gles_transfer(ctx, 3, NULL, dst, err, err_cap)) != 0) goto cleanup;
+    gl_err = g_gles.glGetError();
+    if (gl_err != GL_NO_ERROR) {
+        if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "OpenGL ES 0x%X", (unsigned)gl_err);
+        rc = -4;
+    }
+
+cleanup:
+    if (!g_gles.eglMakeCurrent(ctx->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) {
+        if (rc == 0) {
+            alh_set_err(err, err_cap, "EGL context release failed");
+            rc = -4;
+        }
+    }
+    ctx->bound = 0;
+    return rc;
+}
+
+#else
+
+ALH_EXPORT void* alh_motion_gles_create(int w, int h, const char* kernel,
+                                        int* out_code, char* err, int err_cap) {
+    (void)w; (void)h; (void)kernel;
+    if (out_code) *out_code = -2;
+    if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "Unsupported platform");
+    return NULL;
+}
+
+ALH_EXPORT int alh_motion_gles_sample(void* handle,
+    const uint8_t* src, int src_len, const uint8_t* vec, int vec_len,
+    const uint8_t* act, int act_len, uint8_t* dst, int dst_len,
+    const volatile int* cancel_flag, char* err, int err_cap) {
+    (void)handle; (void)src; (void)src_len; (void)vec; (void)vec_len;
+    (void)act; (void)act_len; (void)dst; (void)dst_len; (void)cancel_flag;
+    if (err && err_cap > 0) snprintf(err, (size_t)err_cap, "Unsupported platform");
+    return -2;
+}
+
+ALH_EXPORT void alh_motion_gles_destroy(void* handle) { (void)handle; }
+
+#endif

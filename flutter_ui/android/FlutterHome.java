@@ -21,6 +21,7 @@ import android.view.WindowManager;
 import android.content.pm.PackageManager;
 import io.flutter.embedding.android.FlutterActivity;
 import io.flutter.embedding.engine.FlutterEngine;
+import io.flutter.embedding.engine.FlutterShellArgs;
 import io.flutter.plugin.common.MethodChannel;
 import java.io.*;
 import java.text.SimpleDateFormat;
@@ -55,7 +56,62 @@ public final class FlutterHome extends FlutterActivity {
     private DisplayManager.DisplayListener displayListener;
     private String lastRefreshLog;
 
+    // The Dart safe-graphics flag arrives after engine creation. If Android
+    // confirms a crash before Flutter displayed anything, retry this process
+    // using the compatibility renderer. Normal stops and upgrades do not count.
+    private boolean compatibilityRenderer;
+    private SharedPreferences launchPrefs;
+    private static final String LAUNCH_PID = "pendingFlutterPid";
+    private static final String LAUNCH_TIME = "pendingFlutterTime";
+
+    @android.annotation.TargetApi(30)
+    private boolean failedBeforeFirstFrame(int pid, long started) {
+        if (pid <= 0 || started <= 0 || pid == android.os.Process.myPid()) return false;
+        ActivityManager manager = (ActivityManager) getSystemService(ACTIVITY_SERVICE);
+        if (manager == null) return false;
+        for (android.app.ApplicationExitInfo exit :
+                manager.getHistoricalProcessExitReasons(getPackageName(), pid, 1)) {
+            long elapsed = exit.getTimestamp() - started;
+            int reason = exit.getReason();
+            if (exit.getPid() == pid && getPackageName().equals(exit.getProcessName())
+                    && elapsed >= 0 && elapsed <= 15000
+                    && (reason == android.app.ApplicationExitInfo.REASON_CRASH_NATIVE
+                        || reason == android.app.ApplicationExitInfo.REASON_CRASH)) return true;
+        }
+        return false;
+    }
+
+    @Override public FlutterShellArgs getFlutterShellArgs() {
+        FlutterShellArgs args = super.getFlutterShellArgs();
+        if (compatibilityRenderer) {
+            args.remove(FlutterShellArgs.ARG_ENABLE_IMPELLER);
+            args.add(FlutterShellArgs.ARG_DISABLE_IMPELLER);
+            Log.w("ALHStartup", "First-frame crash recovery: compatibility renderer");
+        }
+        return args;
+    }
+
+    @Override public void onFlutterUiDisplayed() {
+        super.onFlutterUiDisplayed();
+        if (launchPrefs == null) return;
+        try {
+            launchPrefs.edit().remove(LAUNCH_PID).remove(LAUNCH_TIME).apply();
+        } catch (RuntimeException ignored) { }
+        launchPrefs = null;
+    }
+
     @Override protected void onCreate(Bundle savedInstanceState) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                launchPrefs = getSharedPreferences("alh_native", MODE_PRIVATE);
+                compatibilityRenderer = failedBeforeFirstFrame(
+                        launchPrefs.getInt(LAUNCH_PID, 0), launchPrefs.getLong(LAUNCH_TIME, 0));
+                launchPrefs.edit().putInt(LAUNCH_PID, android.os.Process.myPid())
+                        .putLong(LAUNCH_TIME, System.currentTimeMillis()).apply();
+            } catch (RuntimeException | LinkageError error) {
+                Log.w("ALHStartup", "Launch history unavailable", error);
+            }
+        }
         super.onCreate(savedInstanceState);
         // Android 12+ otherwise fades out the same mark that Flutter is about
         // to animate. Hand it off on the first drawn frame, without a timer.

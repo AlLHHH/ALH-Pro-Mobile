@@ -262,6 +262,29 @@ internal static class Program
             Check(AppSettings.MigrateLegacyGpuAccelerate(true) == InferenceBackendMode.Auto && AppSettings.MigrateLegacyGpuAccelerate(false) == InferenceBackendMode.Cpu, "migration helper");
         });
 
+        Run("preferences.restoredTypesAndQualityReselection", () =>
+        {
+            prefs.Clear();
+            prefs.Set("keep_screen_on", "true");
+            prefs.Set("show_log_panel", false);
+            prefs.Set("alh_tier", "bad");
+            prefs.Set("interp_model", false);
+            prefs.Set("rife_halfres_flow", "true");
+            Check(AppSettings.KeepScreenOn && !AppSettings.ShowLogPanel &&
+                AppSettings.AlhTier == 1 && AppSettings.RifeQualityIndex == 0,
+                "wrong-type preferences must not block startup or discard valid settings");
+            AppSettings.RifeQualityIndex = 2;
+            Check(AppSettings.RifeQualityIndex == 2 && prefs.Get("rife_halfres_flow", false),
+                "explicit quality selection must replace a restored value of the wrong type");
+            AppSettings.RifeQualityIndex = 0;
+            Check(!prefs.Get("rife_halfres_flow", true) && !AppSettings.ShowLogPanel,
+                "switching back must persist without resetting other settings");
+            prefs.Set("rife_halfres_flow", 1);
+            AppSettings.RifeQualityIndex = 0;
+            Check(!prefs.Get("rife_halfres_flow", true), "explicit default also repairs the stored type");
+            prefs.Clear();
+        });
+
         Run("preferences.singleQualityPickerAndTheme", () =>
         {
             prefs.Clear();

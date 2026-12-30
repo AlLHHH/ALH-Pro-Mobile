@@ -32,6 +32,8 @@
     <Compile Include="../../ALHProMobile/Services/StreamingDedup.cs" Link="StreamingDedup.cs" />
     <Compile Include="../../ALHProMobile/Services/CodecDeadline.cs" Link="CodecDeadline.cs" />
     <Compile Include="../../ALHProMobile/Services/MotionExposure.cs" Link="MotionExposure.cs" />
+    <Compile Include="../../ALHProMobile/Services/MotionTrajectory.cs" Link="MotionTrajectory.cs" />
+    <Compile Include="../../ALHProMobile/Services/MotionGpuRoute.cs" Link="MotionGpuRoute.cs" />
     <Compile Include="../../ALHProMobile/Services/PhotoSizePolicy.cs" Link="PhotoSizePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/PhotoJpegQuality.cs" Link="PhotoJpegQuality.cs" />
     <Compile Include="../../ALHProMobile/Services/PhotoStripPng.cs" Link="PhotoStripPng.cs" />

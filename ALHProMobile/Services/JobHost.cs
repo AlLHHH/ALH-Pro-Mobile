@@ -215,6 +215,14 @@ public static class JobHost
 
 	public static string Msg { get; private set; } = "";
 
+	internal static string LiveMessage
+	{
+		get
+		{
+			lock (_gate) return JobMetrics.LiveFrameMessage(Msg, _unitStage, _unitCur, _unitMax);
+		}
+	}
+
 	public static int Reports { get; private set; }
 
 	public static DateTime LastReportAt { get; private set; }

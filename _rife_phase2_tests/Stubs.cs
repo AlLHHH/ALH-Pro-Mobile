@@ -18,7 +18,8 @@ namespace Microsoft.Maui.Storage
         {
             if (!_store.TryGetValue(key, out object? value)) return defaultValue;
             if (value is T typed) return typed;
-            return (T)Convert.ChangeType(value, typeof(T));
+            // SharedPreferences rejects a stored value of another type.
+            throw new Java.Lang.ClassCastException();
         }
 
         public void Set<T>(string key, T value) => _store[key] = value!;

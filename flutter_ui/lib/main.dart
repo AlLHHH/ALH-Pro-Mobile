@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.2';
+const fallbackVersion = '1.2.3';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1252,8 +1252,11 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       toast(e);
     } finally {
       reading = false;
-      if (mounted && running && !paused)
-        timer = Timer(const Duration(milliseconds: 420), poll);
+      if (mounted && running && !paused) {
+        final liveBlur =
+            tab == motionBlurPage && processing(tab) && job['paused'] != true;
+        timer = Timer(Duration(milliseconds: liveBlur ? 140 : 420), poll);
+      }
     }
   }
 
@@ -1823,8 +1826,6 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
 
   List<Widget> task(int i) {
     final image = i == 0, interp = i == 1, blur = i == motionBlurPage;
-    final qualityOptions = i == 2 ? upscaleQualityOptions : videoQualityOptions;
-    final firstQuality = i == 2 ? 2 : 0;
     const ratios = [4, 3, 5]; // Stored mode values, with 50% as the default.
     final repair = prefs['repair'] as int? ?? 0;
     final fixedRepair = ratios.contains(repair);
@@ -2104,8 +2105,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                     key: const PageStorageKey('video-enhance'),
                     title: '画面增强',
                     children: [
-                      slider('锐化', 'videoSharpen', 0, 100, 100, suffix: '%'),
-                      const Hint('40% 起增强细线，超过 70% 后力度提升更快。线条过重时可调回 70%。'),
+                      slider('自适应锐化', 'videoSharpen', 0, 100, 100, suffix: '%'),
                     ],
                   ),
                 ],
@@ -2124,16 +2124,16 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
                   Choice(
                     key: ValueKey('export$i'),
                     label: i == 2 ? '视频码率' : '视频码率 / 画质',
-                    items: qualityOptions,
+                    items: videoQualityOptions,
                     index: resolvedVideoBitrateKbps(x, i) > 0
-                        ? qualityOptions.length - 1
-                        : exportQuality(x, i) - firstQuality,
+                        ? videoQualityOptions.length - 1
+                        : exportQuality(x, i) - highQualityId,
                     onHelp: () =>
                         showHelp(nav.currentContext!, videoEncodingHelp),
                     onChanged: (v) {
-                      if (v < qualityOptions.length - 1) {
+                      if (v < videoQualityOptions.length - 1) {
                         changeBatch({
-                          'export$i': v + firstQuality,
+                          'export$i': v + highQualityId,
                           'bitrateKbps$i': 0,
                           'bitrate$i': 0,
                         });

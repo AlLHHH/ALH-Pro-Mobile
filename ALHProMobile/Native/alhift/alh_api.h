@@ -81,6 +81,15 @@ ALH_EXPORT int alh_interp_planes(AlhCtx* ctx,
                                  int n_out, const float* times,
                                  uint8_t* out, size_t out_cap);
 
+// Motion trajectory probes only. Inputs are full I420. Output keeps the
+// same stride/capacity as alh_interp_planes, but writes only Y in each
+// slot. U and V are untouched and MUST NOT be consumed by the caller.
+ALH_EXPORT int alh_interp_motion_luma(AlhCtx* ctx,
+                                 const uint8_t* y0, const uint8_t* u0, const uint8_t* v0,
+                                 const uint8_t* y1, const uint8_t* u1, const uint8_t* v1,
+                                 int n_out, const float* times,
+                                 uint8_t* out, size_t out_cap);
+
 ALH_EXPORT const AlhStats* alh_stats(const AlhCtx* ctx);
 ALH_EXPORT uint32_t        alh_tier_fingerprint(int tier);
 ALH_EXPORT const char*     alh_build_tag(void);

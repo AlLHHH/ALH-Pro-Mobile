@@ -31,7 +31,7 @@ class Device extends FakeEngine {
 
 void main() {
   test(
-    'export levels persist per tool and only upscale retires low and medium',
+    'all video tools migrate legacy export levels and keep stable IDs',
     () {
       final api = Device();
       for (final page in [1, 2, motionBlurPage]) {
@@ -42,10 +42,12 @@ void main() {
             'export$page': level,
           });
           final job = snapshot(page, api.prefs, values, [])['spec'];
-          final expected =
-              level is int && level >= (page == 2 ? 2 : 0) && level <= 3
-              ? level
-              : 2;
+          final expected = level == 3 ? 3 : 2;
+          final raw = snapshot(page, api.prefs, {
+            ...values,
+            'export$page': level,
+          }, [])['spec'];
+          expect(raw['ExportQuality'], expected);
           expect(values['export$page'], expected);
           expect(job['ExportQuality'], expected);
           expect(job['HighQuality'], expected >= 2);
@@ -74,6 +76,40 @@ void main() {
     await t.tap(find.text(name).last);
     await t.pumpAndSettle();
     expect(t.takeException(), isNull);
+  }
+
+  for (final page in [1, 2, motionBlurPage]) {
+    testWidgets('视频页 $page 只显示高、极高和自定义，切换不串档', (t) async {
+      final api = await start(t, height: 1400);
+      await tap(t, titles[page]);
+      final row = find.byKey(ValueKey('export$page'));
+      expect(row, findsOneWidget);
+      for (final name in ['低', '中']) {
+        expect(find.descendant(of: row, matching: find.text(name)), findsNothing);
+      }
+      for (final (label, level, kbps) in [
+        ('极高', 3, 0),
+        ('自定义', 3, 20000),
+        ('高', 2, 0),
+      ]) {
+        final option = find.descendant(of: row, matching: find.text(label));
+        await t.ensureVisible(option);
+        await t.pumpAndSettle();
+        await t.tap(option);
+        await t.pumpAndSettle();
+        await t.pump(const Duration(milliseconds: 300));
+        final saved = restoreOptions(api.last['extra']);
+        final job = snapshot(page, api.prefs, saved, [])['spec'];
+        expect(job['ExportQuality'], level);
+        expect(job['VideoBitrateKbps'], kbps);
+        expect(job['HighQuality'], isTrue);
+        for (final other in [1, 2, motionBlurPage]) {
+          if (other == page) continue;
+          expect(saved['export$other'], 2);
+          expect(resolvedVideoBitrateKbps(saved, other), 0);
+        }
+      }
+    });
   }
 
   testWidgets('去重复帧开关有独立的无障碍名称，开关状态传入补帧任务', (t) async {
@@ -109,6 +145,10 @@ void main() {
       expect(find.text('降噪'), findsNothing);
       expect(find.text('轻度'), findsNothing);
       expect(find.byKey(const ValueKey('videoDenoise')), findsNothing);
+      expect(find.text('自适应锐化'), findsOneWidget);
+      expect(find.text('锐化'), findsNothing);
+      expect(find.textContaining('40% 起'), findsNothing);
+      expect(find.textContaining('超过 70%'), findsNothing);
       final sharpen = find.byKey(const ValueKey('videoSharpen'));
       final slider = find.descendant(of: sharpen, matching: find.byType(Slider));
       expect(t.widget<Slider>(slider).value, 0);
@@ -126,8 +166,8 @@ void main() {
       expect(spec.containsKey('Denoise'), isFalse);
       await tap(t, '视频补帧');
       expect(find.byKey(const ValueKey('videoSharpen')), findsNothing);
-      expect(find.text('低'), findsOneWidget);
-      expect(find.text('中'), findsOneWidget);
+      expect(find.text('低'), findsNothing);
+      expect(find.text('中'), findsNothing);
     },
   );
   testWidgets(

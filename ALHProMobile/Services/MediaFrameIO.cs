@@ -929,7 +929,7 @@ public static class MediaFrameIO
 			int videoCodec, int bitrateKbps, int bitrateMode, int keyFrameSec, bool localPlayback, int sharpen)
 		{
 			ct.ThrowIfCancellationRequested();
-			int quality = upscale ? VideoExportQuality.ForUpscale(exportQuality) : VideoExportQuality.Clamp(exportQuality);
+			int quality = VideoExportQuality.Clamp(exportQuality);
 			videoCodec = VideoExportEncoding.ClampCodec(videoCodec);
 			bitrateKbps = VideoExportEncoding.ClampBitrateKbps(bitrateKbps);
 			bitrateMode = VideoExportEncoding.ClampBitrateMode(bitrateMode);
@@ -944,7 +944,7 @@ public static class MediaFrameIO
 			if (upscale && sharpen > 0)
 			{
 				_luma = VideoLumaFilter.Create(_w, _h, sharpen, PixFastNative.Available);
-				AppDebug.Log($"超分画面增强 · 锐化 {sharpen}%");
+				AppDebug.Log($"超分画面增强 · 自适应锐化 {sharpen}%");
 			}
 			if (!string.IsNullOrEmpty(audioSource))
 			{

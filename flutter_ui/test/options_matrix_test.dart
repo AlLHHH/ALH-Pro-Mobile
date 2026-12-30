@@ -142,6 +142,7 @@ void main() {
         if (page == 0) continue;
         expect(spec['VideoKeyFrameSec'], isIn(videoGopValues));
         expect(spec['VideoCodec'], inInclusiveRange(0, 3));
+        expect(spec['ExportQuality'], isIn([2, 3]));
         expect(
           spec['VideoBitrateKbps'],
           anyOf(0, inInclusiveRange(500, 250000)),
@@ -195,10 +196,10 @@ void main() {
                 [
                   codec,
                   mode,
-                  page == 2 && quality < 2 ? 2 : quality,
+                  quality == 3 ? 3 : 2,
                   seconds,
                   13219,
-                  page == 2 || quality >= 2,
+                  true,
                 ],
               );
             }

@@ -102,6 +102,33 @@ Future<void> tick(WidgetTester t) async {
 void main() {
   Finder dockTab(int i) =>
       find.descendant(of: find.byType(Dock), matching: find.text(titles[i]));
+  testWidgets('运动模糊同一百分比内刷新当前帧', (t) async {
+    final api = RegressionDevice()..ask(1);
+    api.status.addAll({
+      'pending': '',
+      'page': motionBlurPage,
+      'pct': 80,
+      'message': '1/1 运动模糊 第1152帧/共1440帧',
+    });
+    await open(t, api);
+    expect(find.textContaining('第1152帧'), findsOneWidget);
+    api.status['message'] = '1/1 运动模糊 第1153帧/共1440帧';
+    await t.pump(const Duration(milliseconds: 180));
+    await t.pump();
+    expect(find.textContaining('第1153帧'), findsOneWidget);
+    await t.pumpWidget(const SizedBox());
+  });
+
+  test('处理时削弱动效默认关闭，已保存的开关保持原值', () {
+    for (final input in [null, '{}', '{', '{"reduceMotionWhileProcessing":2}']) {
+      expect(readOptions(input)['reduceMotionWhileProcessing'], isFalse);
+    }
+    for (final enabled in [true, false]) {
+      final opts = readOptions('{"reduceMotionWhileProcessing":$enabled}');
+      expect(opts['reduceMotionWhileProcessing'], enabled);
+    }
+  });
+
   testWidgets('异常启动保护只影响当次玻璃效果，首页不触发驱动探测', (t) async {
     final api = RegressionDevice()
       ..safeGraphics = true
@@ -269,7 +296,7 @@ void main() {
     await t.pumpWidget(const SizedBox());
   });
   testWidgets(
-    'processing temporarily reduces motion and respects live opt-out',
+    'processing keeps animations by default and respects live opt-in',
     (t) async {
       final api = RegressionDevice()..ask(18);
       api.status['pending'] = '';
@@ -277,7 +304,7 @@ void main() {
       bool reduced() => MediaQuery.of(
         t.element(find.byType(Dock, skipOffstage: false)),
       ).disableAnimations;
-      expect(reduced(), isTrue);
+      expect(reduced(), isFalse);
       await t.tap(dockTab(settingsPage));
       await t.pumpAndSettle();
       await t.tap(find.text('主题和样式'));
@@ -285,8 +312,8 @@ void main() {
       final row = find.widgetWithText(Toggle, '丝滑回弹');
       Switch bounce() =>
           t.widget(find.descendant(of: row, matching: find.byType(Switch)));
-      expect(bounce().value, isFalse);
-      expect(bounce().onChanged, isNull);
+      expect(bounce().value, isTrue);
+      expect(bounce().onChanged, isNotNull);
       final log = find.widgetWithText(Panel, '显示运行日志');
       final reduction = find.widgetWithText(Panel, '处理时削弱界面动效');
       expect(t.getTopLeft(reduction).dy, greaterThan(t.getTopLeft(log).dy));
@@ -294,7 +321,7 @@ void main() {
         find.descendant(of: reduction, matching: find.byType(Switch)),
         findsOneWidget,
       );
-      for (final enable in [false, true]) {
+      for (final enable in [true, false, true]) {
         await t.tap(find.text('处理时削弱界面动效'));
         await t.pumpAndSettle();
         final stored = restoreOptions(api.last['extra']);

@@ -62,6 +62,7 @@ public static class AlhFlowService
 	private static int _v2NeedsReset = 1;
 
 	private static int _v2Unavailable;
+	private const int RetryV2NextRun = 2;
 
 	// v1 distributes samples uniformly and ignores the requested exposure.
 	internal static bool SupportsExposureTimes => Volatile.Read(ref _v2Unavailable) == 0;
@@ -116,6 +117,11 @@ public static class AlhFlowService
 
 	[DllImport("alhift", CallingConvention = CallingConvention.Cdecl, EntryPoint = "alh_interp_planes")]
 	private static extern int AlhInterpPlanesNative(IntPtr ctx, IntPtr y0, IntPtr u0, IntPtr v0, IntPtr y1, IntPtr u1, IntPtr v1, int nOut, IntPtr times, IntPtr outBuf, UIntPtr outCap);
+
+	// Optional v2 extension. Older engines continue to return all three planes.
+	[DllImport("alhift", CallingConvention = CallingConvention.Cdecl, EntryPoint = "alh_interp_motion_luma")]
+	private static extern int AlhInterpMotionLumaNative(IntPtr ctx, IntPtr y0, IntPtr u0, IntPtr v0, IntPtr y1, IntPtr u1, IntPtr v1, int nOut, IntPtr times, IntPtr outBuf, UIntPtr outCap);
+	private static bool _missingMotionLuma, _loggedMotionLuma;
 
 	public static int Threads
 	{
@@ -213,6 +219,10 @@ public static class AlhFlowService
 
 	private static void BeginRunCore(int tier)
 	{
+		_loggedMotionLuma = false;
+		// A temporary allocation/reset failure must not disable high-quality
+		// blur for every subsequent video. Missing symbols stay latched.
+		Interlocked.CompareExchange(ref _v2Unavailable, 0, RetryV2NextRun);
 		int num = ClampTier(tier);
 		_activeTier = num;
 		_tierDowngrades = 0;
@@ -271,7 +281,7 @@ public static class AlhFlowService
 		return (long)(nk - 1) <= (long)MaxPairFrames(width, height);
 	}
 
-	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0, float[]? phases = null)
+	public static List<string> InterpPair(SKBitmap left, SKBitmap right, int nk, Func<int, string> pathFor, Action<int>? onFrame = null, Action<int, SKBitmap>? onBitmap = null, Func<int, byte[], int, bool>? onPlanar = null, byte[]? rawA = null, byte[]? rawB = null, int rawW = 0, int rawH = 0, float[]? phases = null, bool motionLumaOnly = false)
 	{
 		NativeProbe.RequireAlh();
 		if (nk <= 1)
@@ -297,6 +307,8 @@ public static class AlhFlowService
 		int num = checked(width * height * 3 / 2);
 		if (rawA != null && (rawA.Length < num || rawB == null || rawB.Length < num || onPlanar == null))
 			throw new InvalidOperationException("光流输入平面不完整");
+		if (motionLumaOnly && (rawA == null || onPlanar == null || phases == null || onBitmap != null))
+			throw new ArgumentException("仅轨迹采样可请求中间帧亮度");
 		int num2 = nk - 1;
 		if (phases != null && phases.Length < num2)
 			throw new ArgumentException("补帧相位数量不足", nameof(phases));
@@ -332,7 +344,7 @@ public static class AlhFlowService
 			//   再换算成 fsz*n 字节交给 v2 内核,所以这里必须传帧数 num3(≤ num2,由 64 MiB 缓冲额度算出),
 			//   原生写出的字节数恰好 ≤ num*num3 == 本地缓冲长度,缓冲区上限保护始终有效。
 			//   (传字节数的旧写法会被新库当成"巨大帧数",反而绕过原生截断保护 —— 千万别改回去。)
-			int num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3, phases));
+			int num4 = JobMetrics.Infer("ALH CPU", width, height, () => InterpPairTiered(f, f2, width, height, nk, array, num3, phases, motionLumaOnly));
 			if (num4 < 0)
 			{
 				// 错误码口径见 native/alh_api.h: -1 参数 / -2 ABI / -3 OOM / -4 容量 / -5 内部 / -6 尺寸。
@@ -371,6 +383,8 @@ public static class AlhFlowService
 				{
 					onFrame?.Invoke(i + 1);
 				}
+				else if (motionLumaOnly)
+					throw new InvalidOperationException("轨迹亮度帧不能作为彩色补帧输出");
 				else if (onBitmap != null)
 				{
 					SKBitmap sKBitmap = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
@@ -404,16 +418,20 @@ public static class AlhFlowService
 	/// 直接把异常抛给上层做一次性回退。降挡是整趟生效的(后续帧不再重试已知会失败的档位)。
 	/// maxFrames 是 v1 alh_interp_pair 的 out_cap(= 最多输出帧数,不是字节数),由调用方按 64 MiB 缓冲额度算好。
 	/// </summary>
-	private static int InterpPairTiered(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases)
+	private static int InterpPairTiered(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases, bool motionLumaOnly)
 	{
 		if (Volatile.Read(ref _v2Unavailable) == 0)
 		{
-			int v2rc = InterpPairTieredV2(f0, f1, w, h, nk, outBuf, maxFrames, phases, out bool fallbackToV1);
+			int v2rc = InterpPairTieredV2(f0, f1, w, h, nk, outBuf, maxFrames, phases, motionLumaOnly, out bool fallbackToV1);
 			if (!fallbackToV1)
 			{
 				return v2rc;
 			}
 		}
+		if (phases != null)
+			throw new InvalidOperationException(Volatile.Read(ref _v2Unavailable) == RetryV2NextRun
+				? "ALH 曝光采样初始化失败，请重试或改用快速算法"
+				: "当前 ALH 内核不支持曝光时间采样，请使用快速算法");
 		int num = ClampTier(_activeTier);
 		while (true)
 		{
@@ -466,7 +484,7 @@ public static class AlhFlowService
 		}
 	}
 
-	private static int InterpPairTieredV2(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases, out bool fallbackToV1)
+	private static int InterpPairTieredV2(byte[] f0, byte[] f1, int w, int h, int nk, byte[] outBuf, int maxFrames, float[]? phases, bool motionLumaOnly, out bool fallbackToV1)
 	{
 		fallbackToV1 = false;
 		while (true)
@@ -491,7 +509,7 @@ public static class AlhFlowService
 				{
 					long frameBytes = (long)w * (long)h * 3L / 2L;
 					long outCap = (long)Math.Max(1, maxFrames) * frameBytes;
-					int rc = InterpPlanesV2(_v2Ctx, f0, f1, w, h, nk - 1, outBuf, outCap, phases);
+					int rc = InterpPlanesV2(_v2Ctx, f0, f1, w, h, nk - 1, outBuf, outCap, phases, motionLumaOnly);
 					if (rc >= 0)
 					{
 						return rc;
@@ -556,7 +574,7 @@ public static class AlhFlowService
 					IntPtr created = AlhCreateNative(ref cfg);
 					if (created == IntPtr.Zero)
 					{
-						DisableV2("alh_create 返回空(ABI 或初始化失败)");
+						SkipV2ForRun("alh_create 返回空");
 						return false;
 					}
 					_v2Ctx = created;
@@ -577,9 +595,9 @@ public static class AlhFlowService
 			{
 				throw;
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (ex is not OperationCanceledException)
 			{
-				DisableV2(ex.GetType().Name + ": " + FirstLine(ex.Message));
+				HandleContextFailure(ex);
 				return false;
 			}
 			_v2W = w;
@@ -599,9 +617,9 @@ public static class AlhFlowService
 			{
 				throw;
 			}
-			catch (Exception ex)
+			catch (Exception ex) when (ex is not OperationCanceledException)
 			{
-				DisableV2(ex.GetType().Name + ": " + FirstLine(ex.Message));
+				HandleContextFailure(ex);
 				return false;
 			}
 			Volatile.Write(ref _v2NeedsReset, 0);
@@ -625,7 +643,7 @@ public static class AlhFlowService
 		};
 	}
 
-	private static int InterpPlanesV2(IntPtr ctx, byte[] f0, byte[] f1, int w, int h, int nOut, byte[] outBuf, long outCap, float[]? phases)
+	private static int InterpPlanesV2(IntPtr ctx, byte[] f0, byte[] f1, int w, int h, int nOut, byte[] outBuf, long outCap, float[]? phases, bool motionLumaOnly)
 	{
 		long ysz = (long)w * (long)h;
 		long csz = (long)(w / 2) * (long)(h / 2);
@@ -642,7 +660,28 @@ public static class AlhFlowService
 			IntPtr p0 = pin0.AddrOfPinnedObject();
 			IntPtr p1 = pin1.AddrOfPinnedObject();
 			IntPtr po = pinOut.AddrOfPinnedObject();
-			return AlhInterpPlanesNative(ctx, p0, IntPtr.Add(p0, (int)ysz), IntPtr.Add(p0, (int)(ysz + csz)), p1, IntPtr.Add(p1, (int)ysz), IntPtr.Add(p1, (int)(ysz + csz)), nOut, pinPhases.IsAllocated ? pinPhases.AddrOfPinnedObject() : IntPtr.Zero, po, (UIntPtr)outCap);
+			IntPtr u0 = IntPtr.Add(p0, (int)ysz), v0 = IntPtr.Add(p0, (int)(ysz + csz));
+			IntPtr u1 = IntPtr.Add(p1, (int)ysz), v1 = IntPtr.Add(p1, (int)(ysz + csz));
+			IntPtr times = pinPhases.IsAllocated ? pinPhases.AddrOfPinnedObject() : IntPtr.Zero;
+			if (motionLumaOnly && !_missingMotionLuma)
+			{
+				try
+				{
+					int written = AlhInterpMotionLumaNative(ctx, p0, u0, v0, p1, u1, v1, nOut, times, po, (UIntPtr)outCap);
+					if (written == nOut && !_loggedMotionLuma)
+					{
+						_loggedMotionLuma = true;
+						AppDebug.Log("运动模糊 · 已启用中间帧亮度采样，成片色度取自原片");
+					}
+					return written;
+				}
+				catch (EntryPointNotFoundException)
+				{
+					_missingMotionLuma = true;
+					AppDebug.Log("运动模糊 · 当前内核使用完整 I420 中间帧");
+				}
+			}
+			return AlhInterpPlanesNative(ctx, p0, u0, v0, p1, u1, v1, nOut, times, po, (UIntPtr)outCap);
 		}
 		finally
 		{
@@ -718,13 +757,27 @@ public static class AlhFlowService
 		}
 	}
 
+	private static void HandleContextFailure(Exception ex)
+	{
+		string why = ex.GetType().Name + ": " + FirstLine(ex.Message);
+		if (ex is EntryPointNotFoundException or BadImageFormatException) DisableV2(why);
+		else SkipV2ForRun(why);
+	}
+
+	private static void SkipV2ForRun(string why)
+	{
+		Interlocked.CompareExchange(ref _v2Unavailable, RetryV2NextRun, 0);
+		ReleaseContext();
+		AppDebug.Log($"⚠ ALH Frame 本次无法初始化 v2（{why}），下个作业重试");
+	}
+
 	private static void DisableV2(string why)
 	{
 		Interlocked.Exchange(ref _v2Unavailable, 1);
 		ReleaseContext();
 		if (Interlocked.Exchange(ref _v2Warned, 1) == 0)
 		{
-			AppDebug.Log($"⚠ ALH Frame 原生 v2 接口不可用({why}),回退 v1 兼容路径");
+			AppDebug.Log($"⚠ ALH Frame 原生 v2 接口不可用({why})，普通补帧回退 v1，高质量运动模糊需要 v2");
 		}
 	}
 
