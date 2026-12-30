@@ -6,6 +6,8 @@
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
+> **本仓库不接受外部 Pull Request（PR）。** 欢迎通过 [Issues](https://github.com/AlLHHH/ALH-Pro-Mobile/issues) 反馈问题或提出建议。请先搜索已有讨论，遇到相同问题可直接补充信息。
+
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/photo-dark.png"><img width="24%" src="docs/screenshots/photo.png" alt="图片放大与模糊图智能修复"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/interpolation-dark.png"><img width="24%" src="docs/screenshots/interpolation.png" alt="视频补帧与算法选择"></picture>
@@ -126,7 +128,11 @@ Get-FileHash -Algorithm SHA256 .\ALH-Pro-Mobile.apk
 
 </details>
 
-**官方Q群 767832870**　可在「设置 → 关于 ALH Pro → 官方Q群」复制群号或查看二维码。反馈时请说明机型、Android 版本、素材分辨率、所选参数和复现步骤。
+**反馈问题**　可[新建 Issue](https://github.com/AlLHHH/ALH-Pro-Mobile/issues/new) 或加入官方 Q 群 **767832870**。在「设置 → 关于 ALH Pro → 官方Q群」可复制群号或查看二维码。
+
+- 请写明手机型号、系统版本、ALH Pro 版本和复现步骤。
+- 启动闪退时，请说明退出前最后看到的画面，以及再次打开能否进入首页。
+- 处理素材时闪退，请补充素材分辨率、模型、推理设备和其他处理参数。如有运行日志或崩溃报告，请先遮盖个人信息再附上。
 
 重要素材请先备份，异常发热时请停止处理。使用协议、免责声明和开源许可可在「设置 → 关于 ALH Pro」随时查阅。
 
