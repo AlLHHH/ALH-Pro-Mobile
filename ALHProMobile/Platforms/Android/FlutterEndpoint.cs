@@ -703,7 +703,7 @@ public sealed class FlutterEndpoint : ContentProvider
                             job.VideoBitrateKbps <= 0, ct);
                         job.SourceInfo = meta;
                         int jobFps = Math.Max(1, (int)Math.Round(meta.Fps));
-                        job.UpscalePlan = VideoService.PrepareUpscale(meta.Width,meta.Height,job.UpscaleScale,job.UpscaleModel, jobFps);
+                        job.UpscalePlan = VideoService.PrepareUpscale(meta.Width,meta.Height,job.UpscaleScale,job.UpscaleModel, jobFps, job.VideoCodec);
                         if(job.UpscalePlan.NeedsApproval) notes.Add($"第 {jobs.Count+1} 项  "+job.UpscalePlan.Adjustment);
                         if (job.UpscalePlan.SoftwareHevc && job.VideoCodec == 0)
                         {

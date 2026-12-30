@@ -1,5 +1,6 @@
 """UI-driven image and video tests for the disposable AVD created by android_checks."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,26 @@ import re
 import time
 import uuid
 import xml.etree.ElementTree as ET
+
+
+def check_gallery_video(device, name, out, shape):
+    """Query the public video collection and read the published URI as a different UID."""
+    collection = "content://media/external/video/media"
+    columns = "_id:_display_name:mime_type:width:height:duration:is_pending:_size"
+    rows = device("shell", f"content query --uri {collection} --projection {columns}")
+    matches = [line for line in rows.splitlines() if f"_display_name={name}," in line]
+    if len(matches) != 1:
+        raise RuntimeError(f"Expected one indexed movie for {name}, got {len(matches)}")
+    row = dict(re.findall(r"(\w+)=([^,]+)", matches[0]))
+    if (row["mime_type"] != "video/mp4" or row["is_pending"] != "0"
+            or int(row["_size"]) != out.stat().st_size or int(row["duration"]) <= 0
+            or (int(row["width"]), int(row["height"])) != shape):
+        raise RuntimeError(f"Incomplete gallery video: {row}")
+    uri = collection + "/" + str(int(row["_id"]))
+    digest = device("shell", f"content read --uri {uri} | sha256sum").split()[0]
+    if digest != hashlib.sha256(out.read_bytes()).hexdigest():
+        raise RuntimeError("Published video URI did not return the exported MP4")
+    print("PASS MediaStore video row and content URI", shape, row["duration"], "ms", flush=True)
 
 
 def run_media(device, command, tmp, remote):
@@ -356,12 +377,16 @@ def run_media(device, command, tmp, remote):
             if any("降噪" in label.splitlines() for label, _ in snapshot()):
                 raise RuntimeError("Video enhancement still exposes denoising")
             screenshot("upscale-enhanced")
+        strict_avc = not picture and os.environ.get("ALH_TEST_SHARE_AVC") == "1"
+        if strict_avc and not reuse:
+            tap(seek("H.264", exact=True, scroll=True, above_dock=True, fine=True, attempts=14))
         expect_flow = alh or algorithm == "高质量 (ALH)"
         if expect_flow:
             device("shell", "logcat", "-c")
         created = start_batch(1)
         out = tmp / ("result" + source.suffix)
-        device("pull", created.pop(), out)
+        published = created.pop()
+        device("pull", published, out)
         data = json.loads(
             command(
                 "ffprobe",
@@ -447,10 +472,15 @@ def run_media(device, command, tmp, remote):
         if source == portrait and "[图片分条] 保存完成 126×4222" not in log:
             raise RuntimeError("The portrait job did not use the rolling PNG writer")
         if not picture:
+            check_gallery_video(device, Path(published).name, out, shape)
+            if strict_avc and (v["codec_name"] != "h264" or v["codec_tag_string"] != "avc1"
+                               or v["pix_fmt"] != "yuv420p" or "[编码] 已启用 H.264" not in log):
+                raise RuntimeError("Explicit H.264 did not deliver an AVC MP4")
             if f"成片第 2 帧通过，{shape[0]}×{shape[1]}" not in log:
                 raise RuntimeError("The emulator did not verify the second encoded frame")
             if (
                 len(audio) != 1
+                or audio[0]["codec_name"] != "aac"
                 or abs(float(v["duration"]) - 1) > 0.05
                 or abs(float(audio[0]["duration"]) - 1) > 0.05
             ):

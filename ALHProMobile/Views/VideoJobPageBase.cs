@@ -4351,7 +4351,7 @@ public abstract class VideoJobPageBase : ContentPage
 							var media = await VideoService.ProbeMediaAsync(spec.InputPath).ConfigureAwait(false);
 							int fps = media.fps > 0 ? Math.Max(1, (int)Math.Round(media.fps)) : 30;
 							int model = spec.UpscaleModel < 0 ? UpscaleService.VideoModelIndex : spec.UpscaleModel;
-							return VideoService.PrepareUpscale(size.w, size.h, spec.UpscaleScale, model, fps);
+							return VideoService.PrepareUpscale(size.w, size.h, spec.UpscaleScale, model, fps, spec.VideoCodec);
 						});
 						if (spec.UpscalePlan.NeedsApproval)
 							adjustments.Add(_items[i].Name + "\n" + spec.UpscalePlan.Adjustment);

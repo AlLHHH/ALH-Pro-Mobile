@@ -244,6 +244,24 @@ void main() {
     expect(d.showChanges, isFalse);
     expect(find.byType(UpdateDialog), findsNothing);
   });
+  testWidgets('1.2.4 explains video export and sharing on upgrade', (t) async {
+    final notes = installedNotes('1.2.4');
+    expect(previewText(notes), startsWith('视频导出与分享'));
+    expect(notes, contains('H.264'));
+    expect(notes, contains('系统相册'));
+    expect(notes, contains('「分享」'));
+    expect(stable('v1.2.4').newerThan('1.2.3'), isTrue);
+    expect(stable('v1.2.4').newerThan('1.2.4'), isFalse);
+    final d = UpdateDevice()
+      ..version = '1.2.4'
+      ..showChanges = true
+      ..release = stable('v1.2.3');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.4'), findsOneWidget);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
+
   testWidgets('1.2.3 shows the installed changes after an upgrade', (t) async {
     final notes = installedNotes('1.2.3');
     expect(notes, contains('ALH 光流'));

@@ -1028,7 +1028,10 @@ Console.WriteLine("PASS frozen ALH v5.1 checksums, build tags and flag wiring");
           home.Contains("\"ALHPro-日志-\" + appVersion()") &&
           debug.Contains("===== ALH Pro {version} 日志 ====="),
           "Shared and exported logs identify the app version in name and content");
-    Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && SoftwareHevc.Available") &&
+    Check(Service("MediaFrameIO").Contains("if (!_muxerStarted && allowHevc && SoftwareHevc.Available") &&
+          Service("MediaFrameIO").Contains("if (!VideoExportEncoding.AllowsCodec(videoCodec, cap.Mime)) continue;") &&
+          Service("VideoUpscalePlanning").Contains("CreateVideoSizeCheck(fps, videoCodec)") &&
+          Service("VideoUpscalePlanning").Contains("VideoExportEncoding.AllowsCodec(videoCodec, VideoExportEncoding.Hevc) && SoftwareHevc.Available") &&
           Service("MediaFrameIO").Contains("_software.Write(array, tailPlan[t]") &&
           Service("MediaFrameIO").Contains("StartMuxer(format, rotationDegrees, audioSource, ct)") &&
           Service("MediaFrameIO").Contains("_software.Write(pixels, _timebase.PeekNextPtsUs()") &&
@@ -1769,6 +1772,33 @@ Check(RifePolicy.Plan(1920,1080,1,true).Budget - RifePolicy.Plan(1920,1080,1,fal
     && pipeline.Contains("RifeService.PlanForRun(srcW, srcH)") && pipeline.Contains("RifeService.PlanForRun(a.W, a.H)")
     && rife.Contains("RifePolicy.Plan(w, h, QualityWanted, CurrentSpec.HalfResFlow)"), "frozen budget");
 Check(Service("GallerySaver").Contains("Delete(uri2") && Service("GallerySaver").Contains("!ct.IsCancellationRequested"),"no cancellation fallback");
+{
+    var indexed = new VideoGalleryIndex("video/mp4", 123, 5000, 1080, 1920, false, "/Movies/test.mp4");
+    Check(indexed.Ready(123) && !indexed.Ready(122) && !default(VideoGalleryIndex).Ready(123) &&
+        !(indexed with { Mime = "application/octet-stream" }).Ready(123) &&
+        !(indexed with { DurationMs = 0 }).Ready(123) && !(indexed with { Width = 0 }).Ready(123) &&
+        !(indexed with { Height = 0 }).Ready(123) && !(indexed with { Pending = true }).Ready(123),
+        "Only complete MP4 video rows count as indexed");
+    int scans = 0;
+    Task<string> ScanMovie(string path)
+    {
+        Check(path == indexed.Path, "Only rescan our newly saved movie");
+        scans++;
+        return Task.FromResult("confirmed");
+    }
+    var immediate = await VideoGalleryIndex.ConfirmAsync("new", "", 123, _ => indexed, ScanMovie, default);
+    Check(immediate == ("new", true) && scans == 0, "No rescan on healthy MediaStore");
+    var slow = await VideoGalleryIndex.ConfirmAsync("new", "", 123,
+        u => indexed with { DurationMs = u == "confirmed" ? 5000 : 0 }, ScanMovie, default);
+    Check(slow == ("confirmed", true) && scans == 1, "Rescan an incomplete row and verify returned URI");
+    var legacy = await VideoGalleryIndex.ConfirmAsync("", indexed.Path, 123, _ => indexed, ScanMovie, default);
+    Check(legacy == ("confirmed", true) && scans == 2, "Wait for legacy scanner before reporting success");
+    var unindexed = await VideoGalleryIndex.ConfirmAsync("", indexed.Path, 123, _ => indexed, _ => Task.FromResult(""), default);
+    Check(!unindexed.Ready, "Legacy scan without URI is unconfirmed");
+    var pending = await VideoGalleryIndex.ConfirmAsync("new", "", 123, _ => indexed with { Pending = true }, ScanMovie, default);
+    Check(!pending.Ready && scans == 2, "Never rescan pending items");
+    Console.WriteLine("PASS video gallery visibility, late indexing, legacy scan, missing and pending rows");
+}
 Check(JobMetrics.DescribeWait("处理", false, "GPU", 3) == "处理" &&
       JobMetrics.DescribeWait("处理", false, null, 27) == "处理" &&
       JobMetrics.DescribeWait("处理", true, "GPU", 1) == "正在停止…" &&
@@ -2639,6 +2669,10 @@ internal static class VideoExportEncodingTests
             VideoExportEncoding.MapCqQuality(3, 10, int.MaxValue) == int.MaxValue &&
             VideoExportEncoding.MapCqQuality(2, 10, 10) == 10, "CQ ranges are bounded and monotonic");
         string Order(int codec, params int[] ids) => string.Concat(ids.OrderBy(id => VideoExportEncoding.CodecRank(codec, mimes[id])));
+        Require(VideoExportEncoding.AllowsCodec(1, mimes[1]) &&
+            !VideoExportEncoding.AllowsCodec(1, mimes[2]) && !VideoExportEncoding.AllowsCodec(1, mimes[3]) &&
+            new[] { 0, 2, 3 }.All(c => VideoExportEncoding.AllowsCodec(c, mimes[1]) &&
+                VideoExportEncoding.AllowsCodec(c, mimes[2])), "Explicit H.264 never switches to HEVC or AV1");
         Require(Order(0, 1, 2, 1, 2) == "1212" && Order(1, 1, 2, 1, 2) == "1122" &&
             Order(2, 1, 2, 1, 2) == "2211" && Order(3, 1, 2, 3, 1, 2, 3) == "332211",
             "Stable hardware/software order and explicit codec fallback");

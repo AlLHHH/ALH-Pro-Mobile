@@ -247,6 +247,9 @@ internal static class VideoExportEncoding
 		Avc => "H.264", Hevc => "H.265", Av1 => "AV1", "" => "自动", _ => mime
 	};
 	internal static string CodecName(int codec) => MimeDisplayName(CodecMime(codec));
+	// An explicit AVC request is also the compatibility escape hatch for
+	// editors that import MP4 but cannot decode HEVC. Auto retains all options.
+	internal static bool AllowsCodec(int codec, string mime) => codec != 1 || mime == Avc;
 	internal static string BitrateName(int kbps) => kbps <= 0 ? "自动" : $"{ClampBitrateKbps(kbps) / 1000d:0.###} Mbps";
 	internal static string KeyFrameSecName(int seconds) => $"{ClampKeyFrameSec(seconds)} 秒";
 	internal static string BitrateModeName(int mode) => mode switch

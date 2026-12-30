@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>图片放大、视频补帧、视频超分与运动模糊。所有功能免费，支持在 Android 手机上离线处理。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.3/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.3">1.2.3 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.4/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.4">1.2.4 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -12,6 +12,12 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/video-dark.png"><img width="24%" src="docs/screenshots/video.png" alt="视频超分与导出质量"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/preferences-dark.png"><img width="24%" src="docs/screenshots/preferences.png" alt="后台运行与主题设置"></picture>
 </p>
+
+## 1.2.4 更新公告
+
+- 修复补帧、超分和运动模糊手选 H.264 后仍可能改用 H.265 的问题。本机无法使用 H.264 时会提示调整。「自动」保留原有编码选择策略。
+- 保存视频后检查系统相册中的格式、文件大小、时长、尺寸和发布状态。索引信息不完整时会尝试重新扫描。
+- 如果相册尚未确认收录，或视频只保存到应用目录，处理结果会提示使用「分享」直接发送成片。
 
 ## 1.2.3 更新公告
 
@@ -65,7 +71,8 @@
 - 处理期间可更改主题、性能模式等设置。性能模式立即生效，推理设备从下次任务生效。清理缓存和重置设置要等任务结束。
 - 进入设置只显示已有的硬件检测结果。GPU 或 NPU 显示「未检测」时，应用会在需要使用它时再检测。点击「重置推理测速缓存」后，下次处理会按需重新测速。
 - 进度卡片会显示当前推理设备（NPU、GPU 或 CPU）和预计剩余时间。暂停时倒计时也会暂停。导出后可直接查看或分享成品。
-- 补帧和超分均可选择自动编码、H.264、H.265 或 AV1。可以选择画质档位，或自定义 0.5–250 Mbps 的目标码率。实际支持的格式和码控模式取决于系统编码器。选择 CQ 时由画质等级控制输出。
+- 补帧、超分和运动模糊均可选择自动编码、H.264、H.265 或 AV1。可以选择画质档位，或自定义 0.5–250 Mbps 的目标码率。实际支持的格式和码控模式取决于系统编码器。选择 CQ 时由画质等级控制输出。
+- **抖音或其他应用选不到视频怎么办？** 在处理结果中点「分享」，或在接收应用的照片和视频权限里把新成片加入允许访问的范围。若提示格式不支持，可在对应工具的「编码格式」里手选 H.264 再导出。此选项只输出 H.264，本机无法编码时会提示调整。自动模式仍允许回退到 H.265。接收应用能接受的分辨率和帧率取决于设备及应用版本。
 - 首次阅读使用协议时，可单独关闭自动检查。同意协议并开启后，应用会在启动时向 GitHub 查询正式版本，前台使用期间每两小时检查一次。后台到期会等回到前台再检查一次。处理期间发现新版本只更新设置页提示，不自动弹窗、下载或安装。图片和视频处理可以离线使用。
 - 首次进入新版时会显示本次更新详情。检测到新版本时，弹窗会展示公告摘要。点击「查看全文」可阅读完整公告，返回即可继续选择下载方式。设置页的「检查更新」会变成「有新版本」。
 - 进入「设置 → 关于 ALH Pro → 更新详情」可查看当前版本记录，也可手动刷新 GitHub 最新正式版公告。主接口受限时会尝试从同一仓库的发布订阅读取同一版本的公告。最近读到的公告会保存在本机供离线查看。
@@ -96,18 +103,18 @@
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.3 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.4 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
 
 赞助完全自愿。处理成功后偶尔会出现邀请，点「下次再说」可暂停提醒 1 天。成功打开爱发电、保存赞赏码或在前台连续查看赞赏码大图满 5 秒，可暂停提醒 7 天。计数和提醒时间仅保存在本机。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.2.3 大小为 302,553,878 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.2.4 大小为 302,566,166 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `818d4bc2001f907b578f7a9db26c952e35e4e8aec33cb9eb1ce42677e88ab2fb` |
+| APK 文件 | `0e44d9966cc857155e9561471f6d8bad9ebc44d873ad6d6f1b89325e399f3888` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

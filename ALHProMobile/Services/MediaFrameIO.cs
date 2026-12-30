@@ -968,6 +968,9 @@ public static class MediaFrameIO
 			using SKBitmap firstScaled = firstBitmap != null && (firstBitmap.Width != _w || firstBitmap.Height != _h) ? ScaleTo(firstBitmap, _w, _h) : null;
 			_requirePlayback = localPlayback;
 			var attempts = BuildEncodeAttempts(videoCodec);
+			bool allowHevc = VideoExportEncoding.AllowsCodec(videoCodec, VideoExportEncoding.Hevc);
+			if (!allowHevc && attempts.Count == 0)
+				throw new InvalidOperationException($"本机 H.264 编码器不支持 {_w}×{_h}，请调整尺寸或选择「自动」允许其他编码。");
 			if (localPlayback)
 			{
 				var matches = PlaybackCodecCheck(Math.Max(1, (int)Math.Round(_timebase.TimelineFps)));
@@ -1002,7 +1005,7 @@ public static class MediaFrameIO
 			for (int i = 0; i <= attempts.Count; i++)
 			{
 				ct.ThrowIfCancellationRequested();
-				if (!_muxerStarted && SoftwareHevc.Available && !localPlayback && i == softAt &&
+				if (!_muxerStarted && allowHevc && SoftwareHevc.Available && !localPlayback && i == softAt &&
 					VideoUpscalePolicy.FitsSoftwareHevc(_w, _h, nominal))
 				{
 					ReleaseEncoder();
@@ -1241,6 +1244,8 @@ public static class MediaFrameIO
 				try
 				{
 					using MediaFormat outputFormat = _encoder.OutputFormat;
+					if (!allowHevc && outputFormat.GetString("mime") != VideoExportEncoding.Avc)
+						throw new InvalidOperationException("编码器未返回 H.264 视频");
 					_codecHeaders = GetHeaders(outputFormat, mime);
 					StartMuxer(outputFormat, rotationDegrees, audioSource, ct);
 					AppDebug.Log($"[编码] 已启用 {VideoExportEncoding.MimeDisplayName(mime)} · {DescribeEncoderName(_encoder)}");
@@ -1254,14 +1259,15 @@ public static class MediaFrameIO
 					lastFailure = $"MP4 封装未接受 {VideoExportEncoding.MimeDisplayName(mime)}（{error.Message}）";
 					lastException = error;
 					AppDebug.Log($"[编码回退] {lastFailure}，继续尝试后备编码器");
-					rejectedMime = mime;
+					if (allowHevc) rejectedMime = mime;
 					ReleaseEncoder();
 					ResetPendingMuxer();
 				}
 			}
 			if (!_muxerStarted)
 			{
-				string message = $"无法启动视频编码器（{_w}×{_h}，目标 {_timebase.TimelineFps:0.###} fps）。"
+				string message = (allowHevc ? "无法启动视频编码器" : "无法启动 H.264 编码器，请调整尺寸或选择「自动」允许其他编码")
+					+ $"（{_w}×{_h}，目标 {_timebase.TimelineFps:0.###} fps）。"
 					+ $"已尝试 {attempts.Count} 个配置，最后一次为 {lastEncoderName}，{PlaneLayout.Describe(_colorFormat)}。"
 					+ lastFailure;
 				AppDebug.LogD($"[编码] {message} 支持的像素布局 [{lastColorFormats}]");
@@ -1684,6 +1690,7 @@ public static class MediaFrameIO
 			var encoders = GetVideoEncoderCapabilities(videoCodec == 3);
 			foreach (var cap in encoders)
 			{
+				if (!VideoExportEncoding.AllowsCodec(videoCodec, cap.Mime)) continue;
 				if (!AllowsGeometry(cap.Video, _w, _h))
 				{
 					AppDebug.LogD($"[编码预检] 跳过不支持 {_w}×{_h} 的 {cap.Name}");
@@ -1712,7 +1719,8 @@ public static class MediaFrameIO
 						attempts.Add((null, format, false, rate, mime, rate != nominal));
 			}
 			if (attempts.Count == 0 || videoCodec != 0) AddDefault(VideoExportEncoding.Avc);
-			if (videoCodec != 0) AddDefault(VideoExportEncoding.Hevc);
+			if (videoCodec != 0 && VideoExportEncoding.AllowsCodec(videoCodec, VideoExportEncoding.Hevc))
+				AddDefault(VideoExportEncoding.Hevc);
 			return attempts.OrderBy(a => VideoExportEncoding.CodecRank(videoCodec, a.Mime))
 				.ThenBy(a => a.Risky).ToList();
 		}
@@ -3424,10 +3432,10 @@ public static class MediaFrameIO
 	}
 
 	/// <summary>提前快照本机 AVC/HEVC byte-buffer 编码器能力(硬件优先);返回的检查器可反复调用,不再枚举编码器列表。</summary>
-	internal static Func<int,int,bool>? CreateVideoSizeCheck(int fps)
+	internal static Func<int,int,bool>? CreateVideoSizeCheck(int fps, int videoCodec = 0)
 	{
 		int checkedFps = Math.Max(1, fps);
-		List<VideoEncoderCapability> caps = GetVideoEncoderCapabilities();
+		var caps = GetVideoEncoderCapabilities().Where(c => VideoExportEncoding.AllowsCodec(videoCodec, c.Mime)).ToList();
 		bool anyVideo = false;
 		for (int i = 0; i < caps.Count; i++)
 		{

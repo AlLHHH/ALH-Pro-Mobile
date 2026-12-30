@@ -13,7 +13,7 @@ namespace ALHProMobile.Services;
 
 public static class GallerySaver
 {
-	public readonly record struct SaveResult(string Path, bool InGallery);
+	public readonly record struct SaveResult(string Path, bool InGallery, bool IndexPending = false);
 	public readonly record struct SavedMedia(string Uri, string Mime, bool InGallery);
 	private static IReadOnlyList<SavedMedia> _lastSaved = Array.Empty<SavedMedia>();
 
@@ -35,7 +35,7 @@ public static class GallerySaver
 	{
 		Interlocked.Exchange(ref _lastSaved, Array.Empty<SavedMedia>());
 		var saved = new List<SavedMedia>(results.Count);
-		int outside = 0;
+		int outside = 0, unconfirmed = 0;
 		string dir = "";
 		string ts = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
 		try
@@ -49,7 +49,8 @@ public static class GallerySaver
 				string name = $"ALHPro_{ts}_{j+1:00}" + Path.GetExtension(results[j]);
 				var result = await SaveAndroidAsync(results[j], name, video, ct).ConfigureAwait(false);
 				saved.Add(new SavedMedia(result.Path, MimeOf(name), result.InGallery));
-				if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
+				if (result.IndexPending) unconfirmed++;
+				else if (!result.InGallery) { outside++; dir = Path.GetDirectoryName(result.Path); }
 			}
 		}
 		finally
@@ -57,7 +58,57 @@ public static class GallerySaver
 			// A later cancellation cannot roll back previously published items.
 			Interlocked.Exchange(ref _lastSaved, saved);
 		}
-		return outside == 0 ? "已保存到手机相册" : $"其中 {outside} 个已保存至应用目录\n{dir}";
+		if (outside == 0 && unconfirmed == 0) return "已保存到手机相册";
+		var notes = new List<string>();
+		if (unconfirmed > 0) notes.Add($"{unconfirmed} 个视频已保存，相册尚未确认收录。");
+		if (outside > 0) notes.Add($"其中 {outside} 个仅保存到应用目录，其他应用的相册可能看不到。\n{dir}");
+		if (video) notes.Add("可点「分享」直接发送视频，无需从相册选择。");
+		return string.Join("\n", notes);
+	}
+
+	private sealed class ScanResult : Java.Lang.Object, Android.Media.MediaScannerConnection.IOnScanCompletedListener
+	{
+		internal readonly TaskCompletionSource<string> Result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		public void OnScanCompleted(string path, Android.Net.Uri uri) => Result.TrySetResult(uri?.ToString() ?? "");
+	}
+
+	private static async Task<SaveResult> ConfirmVideoAsync(Context context, string saved, long bytes, bool legacy, CancellationToken ct)
+	{
+		try
+		{
+			using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+			deadline.CancelAfter(3000);
+			using var signal = new Android.OS.CancellationSignal();
+			using var registration = deadline.Token.Register(signal.Cancel);
+			VideoGalleryIndex Read(string raw)
+			{
+				using var uri = Android.Net.Uri.Parse(raw);
+				string[] fields = legacy
+					? ["mime_type", "_size", "duration", "width", "height"]
+					: ["mime_type", "_size", "duration", "width", "height", "is_pending", "_data"];
+				using var cursor = context.ContentResolver.Query(uri, fields, null, null, null, signal);
+				if (cursor == null || !cursor.MoveToFirst()) return default;
+				return new VideoGalleryIndex(cursor.GetString(0), cursor.GetLong(1), cursor.GetLong(2),
+					cursor.GetInt(3), cursor.GetInt(4), !legacy && cursor.GetInt(5) != 0,
+					legacy ? "" : cursor.GetString(6) ?? "");
+			}
+			async Task<string> Scan(string path)
+			{
+				deadline.Token.ThrowIfCancellationRequested();
+				var listener = new ScanResult();
+				Android.Media.MediaScannerConnection.ScanFile(context, [path], ["video/mp4"], listener);
+				return await listener.Result.Task.WaitAsync(deadline.Token).ConfigureAwait(false);
+			}
+			var index = await VideoGalleryIndex.ConfirmAsync(legacy ? "" : saved, legacy ? saved : "",
+				bytes, Read, Scan, deadline.Token).ConfigureAwait(false);
+			AppDebug.LogD(index.Ready ? "[相册] 视频已收录，格式、大小、时长和尺寸有效" : "[相册] 视频索引未就绪");
+			if (index.Ready) return new SaveResult(index.Uri, true);
+		}
+		catch (Exception ex)
+		{
+			AppDebug.LogD("[相册] 未确认视频收录 " + ex.GetType().Name);
+		}
+		return new SaveResult(saved, false, IndexPending: true);
 	}
 
 	private static async Task CopyFileAsync(string src, string path, CancellationToken ct)
@@ -93,11 +144,13 @@ public static class GallerySaver
 				try
 				{
 					string result = uri2.ToString();
+					long bytes;
 					ct.ThrowIfCancellationRequested();
 					using (var input = System.IO.File.OpenRead(srcPath))
 					using (var output = resolver.OpenOutputStream(uri2) ?? throw new InvalidOperationException("无法打开输出流"))
 					{
-						if (input.Length == 0) throw new System.IO.IOException("输出文件为空");
+						bytes = input.Length;
+						if (bytes == 0) throw new System.IO.IOException("输出文件为空");
 						await BatchLifetime.CopyAsync(input, output, ct, JobMetrics.Saved, JobPause.Wait).ConfigureAwait(false);
 					}
 					// Close the stream before publishing. Never roll back a committed row.
@@ -107,6 +160,7 @@ public static class GallerySaver
 					if (resolver.Update(uri2, release, null, null) != 1)
 						throw new System.IO.IOException("相册未确认发布");
 					published = true;
+					if (video) return await ConfirmVideoAsync(context, result, bytes, false, ct).ConfigureAwait(false);
 					return new SaveResult(result, InGallery: true);
 				}
 				finally
@@ -144,6 +198,7 @@ public static class GallerySaver
 				try
 				{
 					await CopyFileAsync(srcPath, file.AbsolutePath, ct).ConfigureAwait(false);
+					if (video) return await ConfirmVideoAsync(context, file.AbsolutePath, file.Length(), true, ct).ConfigureAwait(false);
 					try
 					{
 						using var intent = new Intent("android.intent.action.MEDIA_SCANNER_SCAN_FILE");

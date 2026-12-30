@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.3';
+const fallbackVersion = '1.2.4';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();

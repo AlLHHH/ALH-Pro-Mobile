@@ -40,6 +40,7 @@
     <Compile Include="../../ALHProMobile/Services/FrameSignature.cs" Link="FrameSignature.cs" />
     <Compile Include="../../ALHProMobile/Services/EncoderContinuity.cs" Link="EncoderContinuity.cs" />
     <Compile Include="../../ALHProMobile/Services/BatchLifetime.cs" Link="BatchLifetime.cs" />
+    <Compile Include="../../ALHProMobile/Services/VideoGalleryIndex.cs" Link="VideoGalleryIndex.cs" />
     <Compile Include="../../ALHProMobile/Services/JobPause.cs" Link="JobPause.cs" />
     <Compile Include="../../ALHProMobile/Services/ProgressEta.cs" Link="ProgressEta.cs" />
     <Compile Include="../../ALHProMobile/Services/ProgressPlan.cs" Link="ProgressPlan.cs" />

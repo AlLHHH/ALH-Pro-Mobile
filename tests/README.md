@@ -20,6 +20,8 @@
 - 在支持 ES 3.1 着色器的桌面 OpenGL 4.3 驱动上安装 Python 的 moderngl 后运行 `python -B tests/motion_compute.py`。脚本直接读取应用中的着色器，与 C# 参考结果逐字节比对，覆盖非对齐色度平面、竖屏、1080p 和 4K。该测试不能衡量手机耗时。
 - 在兼容的隔离模拟器上运行下文的 `-Media` 前，可在 PowerShell 设置 `$env:ALH_TEST_MOTION_GPU='1'`。测试会手动选择 GPU，要求高质量三个方向都出现真实的 GPU 采样记录，且快速模式不调用该路径。正常回退会被这项专项测试判为未覆盖。测试后可用 `Remove-Item Env:ALH_TEST_MOTION_GPU` 恢复默认测试方式。
 
+相册兼容性测试会通过系统视频集合查询导出的 MP4，核对尺寸、时长、文件大小和发布状态，再从内容 URI 读回并比较文件哈希。运行 `-Media` 前设置 `$env:ALH_TEST_SHARE_AVC='1'` 可在三个工具里手选 H.264 并核对 AVC、4:2:0 和 AAC。测试后用 `Remove-Item Env:ALH_TEST_SHARE_AVC` 恢复自动编码测试。此检查不涉及第三方账号或上传。
+
 ```powershell
 pwsh -File tests/run.ps1 -Coverage
 pwsh -File tests/run.ps1 -Offline -Repeat 3 -Coverage
