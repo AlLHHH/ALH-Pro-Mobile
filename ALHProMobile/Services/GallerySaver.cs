@@ -15,10 +15,18 @@ public static class GallerySaver
 {
 	public readonly record struct SaveResult(string Path, bool InGallery, bool IndexPending = false);
 	public readonly record struct SavedMedia(string Uri, string Mime, bool InGallery);
+	internal readonly record struct PublishedItem(SavedMedia Media, bool IndexPending, string FallbackDir);
 	private static IReadOnlyList<SavedMedia> _lastSaved = Array.Empty<SavedMedia>();
 
 	internal static IReadOnlyList<SavedMedia> TakeLastSaved() =>
 		Interlocked.Exchange(ref _lastSaved, Array.Empty<SavedMedia>());
+
+	internal static async Task<PublishedItem> SaveOneAsync(string srcPath, string displayName, bool video, CancellationToken ct)
+	{
+		var result = await SaveAndroidAsync(srcPath, displayName, video, ct).ConfigureAwait(false);
+		string fallbackDir = (!result.InGallery && !result.IndexPending) ? (Path.GetDirectoryName(result.Path) ?? "") : "";
+		return new PublishedItem(new SavedMedia(result.Path, MimeOf(displayName), result.InGallery), result.IndexPending, fallbackDir);
+	}
 
 	public static async Task<SaveResult> SaveImageAsync(string path, string name)
 	{

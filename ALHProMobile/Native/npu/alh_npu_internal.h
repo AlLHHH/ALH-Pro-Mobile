@@ -22,6 +22,7 @@ int alh_npu_file_exists(const char* path);
 void alh_npu_join_path(char* out, size_t cap, const char* dir, const char* file);
 
 #if defined(__aarch64__)
+int alh_npu_mtk_blocked(void);
 int alh_litert_probe_mtk(const char* native_lib_dir, char* info_buf, int info_cap);
 int alh_litert_probe_google_tensor(const char* native_lib_dir, char* info_buf, int info_cap);
 void* alh_litert_session_create(

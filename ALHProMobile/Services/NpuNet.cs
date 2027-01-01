@@ -1,6 +1,5 @@
 #nullable enable
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -313,57 +312,6 @@ internal sealed class NpuNet : IDisposable
         if (handle != IntPtr.Zero)
         {
             try { NpuNative.alh_npu_session_destroy(handle); } catch { }
-        }
-    }
-}
-
-internal sealed class UpscaleNpuWatch : IDisposable
-{
-    private const string KeyPrefix = "upscale_npu_inflight_";
-    private static readonly Dictionary<string, int> Active = new();
-    private readonly string _key;
-    private bool _disposed;
-
-    public UpscaleNpuWatch(string modelKey)
-    {
-        _key = KeyPrefix + (modelKey ?? "");
-        lock (Active)
-        {
-            Active.TryGetValue(_key, out int count);
-            Active[_key] = count + 1;
-            if (count != 0) return;
-            try { Preferences.Default.Set(_key, DateTimeOffset.UtcNow.ToUnixTimeSeconds()); }
-            catch { }
-        }
-    }
-
-    public static bool Recover(string modelKey)
-    {
-        string key = KeyPrefix + (modelKey ?? "");
-        lock (Active)
-        {
-            if (Active.ContainsKey(key)) return false;
-            try
-            {
-                long since = Preferences.Default.Get(key, 0L);
-                if (since <= 0) return false;
-                Preferences.Default.Remove(key);
-                return NpuPolicy.Interrupted(since, DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            }
-            catch { return false; }
-        }
-    }
-
-    public void Dispose()
-    {
-        lock (Active)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            int count = Active[_key];
-            if (count > 1) { Active[_key] = count - 1; return; }
-            Active.Remove(_key);
-            try { Preferences.Default.Remove(_key); } catch { }
         }
     }
 }

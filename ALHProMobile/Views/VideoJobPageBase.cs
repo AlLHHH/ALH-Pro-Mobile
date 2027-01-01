@@ -4413,17 +4413,24 @@ public abstract class VideoJobPageBase : ContentPage
 			};
 			_timer.Start();
 			var source = _batchSource = new CancellationTokenSource();
-			_batchTask = MediaBatch.Start(JobKindName, true, source, async token =>
+			_batchTask = MediaBatch.Start(JobKindName, true, source, async (publisher, token) =>
 			{
-				var results = await VideoJobQueue.EnqueueBatchAsync(specs, jobs =>
-					MainThread.BeginInvokeOnMainThread(() =>
+				var results = await VideoJobQueue.EnqueueBatchAsync(
+					specs,
+					jobs => MainThread.BeginInvokeOnMainThread(() =>
 					{
 						if (_batchSource != source) return;
 						for (int i = 0; i < jobs.Length; i++) _jobItems[jobs[i].Id] = inputs[i];
 						ScheduleQueueRefresh();
-					}), token).ConfigureAwait(false);
-				return (results.Where(x => x.State == VideoJobState.Completed).Select(x => x.OutputPath).ToList(),
-					results.Count(x => x.State == VideoJobState.Failed), results.Count(x => x.State == VideoJobState.Canceled));
+					}),
+					token,
+					async (job, index, total, saveCt) =>
+					{
+						int pct = index + 1 >= total ? 99 : Math.Min(98, (index + 1) * 100 / total);
+						await publisher.PublishAsync(job.OutputPath, saveCt, index, total, pct).ConfigureAwait(false);
+						try { File.Delete(job.OutputPath); } catch { }
+					}).ConfigureAwait(false);
+				return (results.Count(x => x.State == VideoJobState.Failed), results.Count(x => x.State == VideoJobState.Canceled));
 			});
 			_ = _batchTask.ContinueWith(_ => ScheduleQueueRefresh(), TaskScheduler.Default);
 			ApplyQueueSnapshot();
@@ -4564,7 +4571,6 @@ public abstract class VideoJobPageBase : ContentPage
 				runningIndex = _items.IndexOf(item) + 1;
 				break;
 			case VideoJobState.Completed:
-				item.Result = job.OutputPath;
 				item.Status = "完成";
 				item.StatusColor = DesignV2.TextPrimary;
 				done++;

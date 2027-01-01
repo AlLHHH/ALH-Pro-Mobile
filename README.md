@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>图片放大、视频补帧、视频超分与运动模糊。所有功能免费，支持在 Android 手机上离线处理。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.4/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.4">1.2.4 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.5/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.5">1.2.5 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -14,6 +14,13 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/video-dark.png"><img width="24%" src="docs/screenshots/video.png" alt="视频超分与导出质量"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/preferences-dark.png"><img width="24%" src="docs/screenshots/preferences.png" alt="后台运行与主题设置"></picture>
 </p>
+
+## 1.2.5 更新公告
+
+- 批量处理时，每完成一项就保存到相册。中途停止任务，已经保存的图片和视频仍会保留。
+- 修复部分 MOV 视频导出后声音失真或出现杂音的问题，改进多声道音频转立体声的效果。
+- 针对部分天玑手机的驱动兼容问题，自动避开容易引起闪退的 NPU 路径。改进部分机型的内存判断，减少误报内存不足。
+- 改进批量选择素材时的读取授权。访问权限失效时，应用会提示重新选择。
 
 ## 1.2.4 更新公告
 
@@ -67,6 +74,7 @@
 - 运动模糊的「高质量 (ALH)」默认使用 CPU。在「设置 → 推理设备」手动选择 GPU，可试用 OpenGL ES 3.1 轨迹采样。ALH 光流估计仍使用 CPU，快速模式不变。GPU 模式会先对照 CPU 检查第一个有拖影的样本，运行日志会记录实际 GPU 采样次数或回退原因。建议用同一段短片比较总耗时，小画面可能因传输开销变慢。
 - 点击底栏标签切换工具，也可以按住选中胶囊左右拖动。在「设置 → 主题和样式」二级页面选择深浅主题，开关界面动画、液态玻璃、页面横滑、运行日志和隐藏问号提示。页面横滑默认关闭。「处理时削弱界面动效」默认关闭，任务结束后恢复原有动效设置。
 - 视频超分默认自动分块并保留原片音频。可选择 128、256、384 或 512 像素的分块上限，实际尺寸会根据模型、设备和可用内存缩小。关闭「保留音频」只输出视频轨道。
+- 补帧、超分和运动模糊导出 MP4 时，兼容的 AAC 音轨直接复制。MOV 的 PCM 原声根据位深和字节序读取后转成 AAC。单声道和双声道保留原声道数，多声道混合为双声道。96 kHz、88.2 kHz 和 64 kHz 的 MOV PCM 分别转换为 48 kHz、44.1 kHz 和 32 kHz。
 - 视频超分的「画面增强」提供自适应锐化，默认关闭，强度与图片放大分开保存。
 - 三种视频工具分别保存导出画质。旧设置中的「低」「中」会切换到「高」，已填的自定义码率继续保留。
 - 同一时间只运行一项处理任务。切换工具后，可以先导入素材、调整参数。点击顶部提示即可回到运行页查看进度、日志，或暂停和停止。当前任务结束后，其他工具的「开始处理」自动恢复。
@@ -105,18 +113,18 @@
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.4 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.5 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
 
 赞助完全自愿。处理成功后偶尔会出现邀请，点「下次再说」可暂停提醒 1 天。成功打开爱发电、保存赞赏码或在前台连续查看赞赏码大图满 5 秒，可暂停提醒 7 天。计数和提醒时间仅保存在本机。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.2.4 大小为 302,566,166 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.2.5 大小为 302,627,606 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `0e44d9966cc857155e9561471f6d8bad9ebc44d873ad6d6f1b89325e399f3888` |
+| APK 文件 | `776de354f82a870eb732a1a7bc3f189f657be0568b1204dcb15242c41cc09e8e` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

@@ -50,6 +50,7 @@ public final class FlutterHome extends FlutterActivity {
     private MethodChannel bridge;
     private KyantDock kyantDock;
     private boolean images, logSharing;
+    private Map<?, ?> pendingPicker;
     private boolean refreshActive, powerSaveReceiverRegistered, displayListenerRegistered;
     private BroadcastReceiver powerSaveReceiver;
     private DisplayManager displayManager;
@@ -397,10 +398,14 @@ public final class FlutterHome extends FlutterActivity {
                                 complete(true);
                             else requestPermissions(new String[]{perm},PERMISSION);
                         } else if ("pick".equals(call.method)) {
-                            images = Boolean.TRUE.equals(call.arguments);
+                            pendingPicker = call.arguments instanceof Map
+                                    ? (Map<?, ?>)call.arguments : Collections.emptyMap();
+                            images = Boolean.TRUE.equals(pendingPicker.get("images"))
+                                    || Boolean.TRUE.equals(call.arguments);
                             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                                 .addCategory(Intent.CATEGORY_OPENABLE).setType(images ? "image/*" : "video/*")
-                                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
                             startActivityForResult(pick,PICK);
                         } else {
                             Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain")
@@ -412,7 +417,10 @@ public final class FlutterHome extends FlutterActivity {
                         dispatch(call.method,(String)call.arguments,reply);
                 }
             } catch (Exception e) {
-                if (pending == reply) pending = null;
+                if (pending == reply) {
+                    pending = null;
+                    pendingPicker = null;
+                }
                 reply.error("android",e.toString(),null);
             }
         }});
@@ -421,6 +429,7 @@ public final class FlutterHome extends FlutterActivity {
     private void complete(Object value) {
         MethodChannel.Result r = pending;
         pending = null;
+        pendingPicker = null;
         if (r != null) r.success(value);
     }
 
@@ -953,6 +962,59 @@ public final class FlutterHome extends FlutterActivity {
         return items;
     }
 
+    private static void persistReadPermissions(ContentResolver resolver, List<Uri> uris, Map<?, ?> picker) {
+        if (resolver == null || uris == null || uris.isEmpty()) return;
+        // 为旧系统留出余量。超出持久化预算的素材仍可用本次选择的临时授权读取。
+        final int budget = 120;
+        Set<Uri> keep = new LinkedHashSet<>(uris);
+        keep.remove(null);
+        Set<Uri> pendingReads = new LinkedHashSet<>(keep);
+        // 其他页面和之前已选择的素材仅参与保护，不重复请求授权。
+        Object retained = picker.get("keep");
+        if (retained instanceof List) {
+            for (Object uri : (List<?>)retained)
+                if (uri instanceof String) keep.add(Uri.parse((String)uri));
+        }
+        Set<Uri> existing = new HashSet<>();
+        int remaining = 0;
+        try {
+            List<UriPermission> persisted = new ArrayList<>(resolver.getPersistedUriPermissions());
+            for (UriPermission perm : persisted) {
+                Uri target = perm.getUri();
+                if (target == null) continue;
+                existing.add(target);
+                if (perm.isReadPermission()) pendingReads.remove(target);
+            }
+            remaining = existing.size();
+            int newCount = 0;
+            for (Uri target : pendingReads) if (!existing.contains(target)) newCount++;
+            if (newCount > 0 && remaining + newCount > 96 && !Boolean.TRUE.equals(picker.get("busy"))) {
+                int targetMax = Math.min(64, Math.max(0, budget - newCount));
+                Collections.sort(persisted, new Comparator<UriPermission>() {
+                    @Override public int compare(UriPermission a, UriPermission b) {
+                        return Long.compare(a.getPersistedTime(), b.getPersistedTime());
+                    }
+                });
+                for (UriPermission perm : persisted) {
+                    if (remaining <= targetMax) break;
+                    Uri target = perm.getUri();
+                    if (target == null || keep.contains(target) || !perm.isReadPermission() || perm.isWritePermission()) continue;
+                    try {
+                        resolver.releasePersistableUriPermission(target, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        if (existing.remove(target)) remaining--;
+                    } catch (RuntimeException ignored) {}
+                }
+            }
+        } catch (RuntimeException ignored) {}
+        for (Uri u : pendingReads) {
+            if (remaining >= budget && !existing.contains(u)) continue;
+            try {
+                resolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (existing.add(u)) remaining++;
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
     @Override protected void onActivityResult(int code,int status,Intent data) {
         super.onActivityResult(code,status,data);
         if ((code!=PICK && code!=EXPORT) || pending==null) return;
@@ -963,6 +1025,8 @@ public final class FlutterHome extends FlutterActivity {
             dispatch("writeLog",JSONObject.quote(String.valueOf(data.getData())),reply);
             return;
         }
+        final Map<?, ?> picker = pendingPicker == null ? Collections.emptyMap() : pendingPicker;
+        pendingPicker = null;
         final String fallback = images ? "图片" : "视频";
         final ContentResolver resolver = getApplicationContext().getContentResolver();
         final MethodChannel owner = bridge;
@@ -980,6 +1044,8 @@ public final class FlutterHome extends FlutterActivity {
                 for (Uri u : uris) {
                     if (u != null && "content".equals(u.getScheme())) valid.add(u);
                 }
+                if ((data.getFlags() & Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION) != 0)
+                    persistReadPermissions(resolver, valid, picker);
                 if (isDestroyed()) return;
                 Future<List<Map<String,Object>>> lookup = null;
                 try {

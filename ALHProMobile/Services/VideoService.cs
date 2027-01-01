@@ -834,7 +834,7 @@ public static partial class VideoService
 			bool dualStage = false;
 			if (opt.Interpolate && opt.Upscale && !useAlh && parallel && target != null)
 			{
-				bool upscaleUsesNpu = await UpscaleService.PrewarmVideoRunnerUsesNpuAsync(target, upModel, ct, tileBuffer!).ConfigureAwait(continueOnCapturedContext: false);
+				bool upscaleUsesNpu = await UpscaleService.PrewarmVideoRunnerUsesNpuAsync(target, upModel, ct, tileBuffer!, opt.UpscaleTileSize).ConfigureAwait(continueOnCapturedContext: false);
 				bool rifeUsesGpu = upscaleUsesNpu && RifeService.PrewarmForDualStage(ct);
 				dualStage = HybridAcceleratorPolicy.AllowVideoDualStage(
 					opt.Upscale, opt.Interpolate, useAlh, upscaleUsesNpu, rifeUsesGpu,

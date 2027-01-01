@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
+import struct
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -28,6 +30,52 @@ def check_gallery_video(device, name, out, shape):
     if digest != hashlib.sha256(out.read_bytes()).hexdigest():
         raise RuntimeError("Published video URI did not return the exported MP4")
     print("PASS MediaStore video row and content URI", shape, row["duration"], "ms", flush=True)
+
+
+def check_aac_copy(command, source, out):
+    """Compare the compressed audio, allowing for optional negative-time priming."""
+    def packets(path):
+        probe = command("ffprobe", "-v", "error", "-select_streams", "a:0",
+                        "-show_packets", "-show_data_hash", "sha256",
+                        "-show_entries", "packet=pts_time,data_hash", "-of", "json", path)
+        return [p["data_hash"] for p in json.loads(probe)["packets"]
+                if float(p["pts_time"]) >= 0]
+
+    original = packets(source)
+    if not original or packets(out) != original:
+        raise RuntimeError("Compatible AAC was changed or dropped during export")
+    print("PASS bit-exact AAC copy,", len(original), "presentation packets", flush=True)
+
+
+def check_pcm_tones(command, tmp, out, audio):
+    """A valid AAC header alone can't detect swapped sample bytes or lost stereo."""
+    if int(audio["sample_rate"]) != 48000 or int(audio["channels"]) != 2:
+        raise RuntimeError("PCM sample rate or channels changed")
+    decoded = tmp / "decoded.s16le"
+    command("ffmpeg", "-y", "-v", "error", "-xerror", "-i", out, "-map", "0:a:0",
+            "-f", "s16le", decoded)
+    samples = list(struct.iter_unpack("<hh", decoded.read_bytes()))
+    if not 47900 <= len(samples) <= 49024:
+        raise RuntimeError("PCM to AAC decoded length mismatch")
+    # A half-second window keeps sine and cosine orthogonal at integer Hz
+    # and excludes AAC encoder priming and padding.
+    for channel, (hz, level) in enumerate(((437, .33), (893, .21))):
+        signal = [s[channel] / 32768 for s in samples[12000:36000]]
+        step = 2 * math.pi * hz / 48000
+        c = sum(x * math.cos(i * step) for i, x in enumerate(signal))
+        s = sum(x * math.sin(i * step) for i, x in enumerate(signal))
+        magnitude = 2 * math.hypot(c, s) / len(signal)
+        power = sum(x*x for x in signal) / len(signal)
+        tone = magnitude**2 / 2
+        if abs(magnitude - level) > .03 or power - tone > .001 * tone:
+            raise RuntimeError(f"Distorted PCM channel {channel}: {hz} Hz, amplitude={magnitude}, power={power}")
+        # A clean middle alone can hide two silent AAC packets and a cut tail.
+        for start in (800, 46900):
+            edge = [s[channel] / 32768 for s in samples[start:start+960]]
+            rms = math.sqrt(sum(x*x for x in edge) / len(edge))
+            if abs(rms - level / math.sqrt(2)) > .03:
+                raise RuntimeError(f"PCM channel {channel} missing or noisy at sample {start}: rms={rms}")
+    print("PASS MOV 24-bit PCM to AAC, stereo frequency, level, residual, onset and tail", flush=True)
 
 
 def run_media(device, command, tmp, remote):
@@ -74,10 +122,12 @@ def run_media(device, command, tmp, remote):
     )
     # Six distinct drawings, repeated twice each. Constant-QP intra frames
     # make the repeated decoded pictures identical without relying on B-frames.
-    cadence = tmp / (name + "pairs.mp4")
-    command("ffmpeg", "-v", "error", "-i", clip, "-map", "0:v", "-map", "0:a",
+    cadence = tmp / (name + "pairs.mov")
+    command("ffmpeg", "-v", "error", "-i", clip, "-f", "lavfi", "-i",
+            "aevalsrc=0.33*sin(2*PI*437*t)|0.21*sin(2*PI*893*t):s=48000:d=1",
+            "-map", "0:v", "-map", "1:a",
             "-vf", "select=not(mod(n\\,2)),fps=12", "-c:v", "libx264",
-            "-g", "1", "-qp", "16", "-c:a", "copy", cadence)
+            "-g", "1", "-qp", "16", "-c:a", "pcm_s24le", cadence)
     # A textured square moves eight pixels per frame over two shots.
     # The fixed bars must not move or bleed into the inverted second shot.
     motion = tmp / (name + "blur.mp4")
@@ -384,7 +434,7 @@ def run_media(device, command, tmp, remote):
         if expect_flow:
             device("shell", "logcat", "-c")
         created = start_batch(1)
-        out = tmp / ("result" + source.suffix)
+        out = tmp / ("result.png" if picture else "result.mp4")
         published = created.pop()
         device("pull", published, out)
         data = json.loads(
@@ -485,6 +535,10 @@ def run_media(device, command, tmp, remote):
                 or abs(float(audio[0]["duration"]) - 1) > 0.05
             ):
                 raise RuntimeError("Video/audio duration mismatch")
+            if source == cadence:
+                check_pcm_tones(command, tmp, out, audio[0])
+            else:
+                check_aac_copy(command, source, out)
             pts = json.loads(
                 command(
                     "ffprobe",

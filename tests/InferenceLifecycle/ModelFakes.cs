@@ -29,5 +29,8 @@ namespace Microsoft.Maui.Storage
         private readonly Dictionary<string, string> values = new();
         internal string Get(string key, string fallback) => values.GetValueOrDefault(key, fallback);
         internal void Set(string key, string value) => values[key] = value;
+        internal void Set(string key, long value) => values[key] = value.ToString();
+        internal long Get(string key, long fallback) => values.TryGetValue(key, out var v) ? long.Parse(v) : fallback;
+        internal void Remove(string key) => values.Remove(key);
     }
 }

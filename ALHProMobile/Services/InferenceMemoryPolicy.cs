@@ -9,9 +9,16 @@ internal static class InferenceMemoryPolicy
     internal const long MiB = 1L << 20;
     internal static long Usable(long available, long threshold, bool low, long total)
     {
-        if (low) return 0;
         long reserve = Math.Clamp(total / 32, 96 * MiB, 256 * MiB);
-        return Math.Max(0, available - Math.Max(0, threshold) - reserve);
+        long maxThreshold = total > 0 ? Math.Clamp(total / 8, 256 * MiB, 640 * MiB) : 512 * MiB;
+        long clampedThreshold = Math.Max(0, threshold);
+        bool inflatedThreshold = clampedThreshold > maxThreshold;
+        if (low && !inflatedThreshold) return 0;
+        long effectiveThreshold = inflatedThreshold ? maxThreshold : clampedThreshold;
+        long room = Math.Max(0, available - effectiveThreshold - reserve);
+        // 部分厂商 ROM 将低内存阈值设得远高于常规安全线（如 6GB 机设为 1.25GB），
+        // 触发伪 LowMemory 时按折半预算保守放行，既避免误杀常规任务又保留充足防 OOM 缓冲。
+        return low ? room / 2 : room;
     }
 
     internal static bool TrimRequested(int level) => level is >= 5 and < 20 or >= 40;

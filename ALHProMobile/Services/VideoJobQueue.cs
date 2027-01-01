@@ -167,8 +167,12 @@ public static class VideoJobQueue
 		foreach (var job in jobs) Raise(job);
 	}
 
-	private sealed record BatchItem(CancellationToken Token, int Index, int Count,
-		TaskCompletionSource<VideoJob> Done);
+	private sealed record BatchItem(
+		CancellationToken Token,
+		int Index,
+		int Count,
+		TaskCompletionSource<VideoJob> Done,
+		Func<VideoJob, int, int, CancellationToken, Task>? OnCompleted = null);
 	private static readonly Dictionary<string, BatchItem> _completion = new();
 
 	private static void CompleteLocked(VideoJob job)
@@ -178,7 +182,8 @@ public static class VideoJobQueue
 	}
 
 	internal static async Task<VideoJob[]> EnqueueBatchAsync(IReadOnlyList<VideoJobSpec> specs,
-		Action<VideoJob[]> prepared, CancellationToken ct)
+		Action<VideoJob[]> prepared, CancellationToken ct,
+		Func<VideoJob, int, int, CancellationToken, Task>? onCompleted = null)
 	{
 		if (specs.Count == 0) return Array.Empty<VideoJob>();
 		var jobs = specs.Select(spec => Prepare(spec, "", 1)).ToArray();
@@ -189,7 +194,7 @@ public static class VideoJobQueue
 		lock (_gate)
 		{
 			for (int i = 0; i < jobs.Length; i++)
-				_completion.Add(jobs[i].Id, new BatchItem(ct, i, jobs.Length, signals[i]));
+				_completion.Add(jobs[i].Id, new BatchItem(ct, i, jobs.Length, signals[i], onCompleted));
 		}
 		try
 		{
@@ -439,6 +444,7 @@ public static class VideoJobQueue
 			await _signal.WaitAsync().ConfigureAwait(continueOnCapturedContext: false);
 			VideoJob videoJob = null;
 			CancellationTokenSource currentCts = null;
+			BatchItem batch = null;
 			bool batchOwned;
 			lock (_gate)
 			{
@@ -457,7 +463,7 @@ public static class VideoJobQueue
 					continue;
 				}
 				_current = videoJob;
-				batchOwned = _completion.TryGetValue(videoJob.Id, out var batch);
+				batchOwned = _completion.TryGetValue(videoJob.Id, out batch);
 				currentCts = batchOwned
 					? CancellationTokenSource.CreateLinkedTokenSource(batch.Token)
 					: new CancellationTokenSource();
@@ -491,10 +497,33 @@ public static class VideoJobQueue
 				});
 				await VideoJobRunner.RunAsync(videoJob.Spec, videoJob.OutputPath, progressSink, currentCts.Token).ConfigureAwait(continueOnCapturedContext: false);
 				published = true;
+				VideoJob? readyForSave = null;
 				lock (_gate)
 				{
 					if (videoJob.State == VideoJobState.Canceling) throw new OperationCanceledException(currentCts.Token);
 					currentCts.Token.ThrowIfCancellationRequested();
+					if (batch?.OnCompleted != null)
+					{
+						// 保持当前状态为 Running/Paused，使逐条保存到相册期间仍可响应暂停与取消。
+						videoJob.Progress = 99;
+						videoJob.Message = "正在保存到相册…";
+						SaveLocked();
+						readyForSave = videoJob.Clone();
+					}
+				}
+				if (readyForSave != null)
+				{
+					Raise(readyForSave);
+					await batch!.OnCompleted!(readyForSave, batch.Index, batch.Count, currentCts.Token).ConfigureAwait(continueOnCapturedContext: false);
+				}
+				lock (_gate)
+				{
+					// 保存回调正常返回即已提交。收录确认期间的取消只能停止后续作业。
+					if (readyForSave == null)
+					{
+						if (videoJob.State == VideoJobState.Canceling) throw new OperationCanceledException(currentCts.Token);
+						currentCts.Token.ThrowIfCancellationRequested();
+					}
 					videoJob.State = VideoJobState.Completed;
 					videoJob.Progress = 100;
 					videoJob.Message = "完成";

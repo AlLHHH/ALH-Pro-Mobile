@@ -34,7 +34,38 @@ internal static class NpuPolicy
     internal const string CacheHeader = "ALHNPU2";
     internal const double SpeedupThreshold = 1.05;
     internal const double VideoSpeedupThreshold = 0.98;
+    internal const long CrashCooldownSeconds = 7L * 24 * 60 * 60;
     private const long MiB = 1024L * 1024L;
+
+    private static readonly string[] LegacyMediaTek = { "MT6891", "MT6893", "MT6889", "MT6885", "MT6873", "MT6877", "MT6853", "MT6833" };
+
+    internal static bool IsMediaTekHardware(string? soc, string? hardware, string? board = null)
+    {
+        string id = $"{soc} {hardware} {board}".ToUpperInvariant();
+        return id.Contains("MEDIATEK") || id.Contains("DIMENSITY") || id.Contains("MTK") ||
+               id.Contains("MT6") || id.Contains("MT8");
+    }
+
+    internal static bool IsMediaTekLiteRtEligible(int apiLevel, string? soc, string? hardware, string? board = null)
+    {
+        if (apiLevel > 0 && apiLevel < 33) return false;
+        string id = $"{soc} {hardware} {board}".ToUpperInvariant();
+        foreach (string legacy in LegacyMediaTek)
+        {
+            if (id.Contains(legacy, StringComparison.Ordinal)) return false;
+        }
+        return true;
+    }
+
+    internal static bool IsCrashBlocked(long blockedAtUnixSec, string? blockedVersion, long nowUnixSec, string? currentVersion)
+    {
+        if (blockedAtUnixSec <= 0 || nowUnixSec < blockedAtUnixSec || nowUnixSec - blockedAtUnixSec >= CrashCooldownSeconds)
+            return false;
+        if (!string.IsNullOrEmpty(blockedVersion) && !string.IsNullOrEmpty(currentVersion) &&
+            !string.Equals(blockedVersion, currentVersion, StringComparison.Ordinal))
+            return false;
+        return true;
+    }
 
     internal static string RuntimeLabel(NpuRuntimeKind kind) => kind switch
     {
@@ -106,16 +137,13 @@ internal static class NpuPolicy
         return id.Trim().Length == 0 ? NpuVendor.None : NpuVendor.Other;
     }
 
-    /// <summary>覆盖全部 8 款内置超分模型。</summary>
-    internal static bool IsSupportedModel(string? modelKey) => modelKey is
-        "general-x4v3" or
-        "animevideov3" or
-        "lsdir-r3" or
-        "cugan-up4x-denoise3x" or
-        "realesrgan-x4plus" or
-        "artcnn-c4f32-ds" or
-        "nomosuni-span" or
-        "nomosuni-compact";
+    // 调度与冷启动中断恢复必须使用同一份模型列表。
+    private static readonly string[] ModelKeys = {
+        "general-x4v3", "animevideov3", "lsdir-r3", "cugan-up4x-denoise3x",
+        "realesrgan-x4plus", "artcnn-c4f32-ds", "nomosuni-span", "nomosuni-compact"
+    };
+    internal static ReadOnlySpan<string> SupportedModelKeys => ModelKeys;
+    internal static bool IsSupportedModel(string? modelKey) => Array.IndexOf(ModelKeys, modelKey) >= 0;
 
     /// <summary>
     /// 从静态档 {128, 192, 256, 384} 中选择安全的 NPU 分块尺寸（保证同一作业只命中单个静态编译图）。
@@ -128,9 +156,12 @@ internal static class NpuPolicy
         bool residual,
         int prepad,
         int align,
-        long? availableBytes)
+        long? availableBytes,
+        int videoTileSize = 0)
     {
         int cap = desiredCap > 0 ? desiredCap : 256;
+        int requested = InferenceMemoryPolicy.VideoTileSize(videoTileSize);
+        if (requested > 0) cap = Math.Min(cap, requested);
         if (modelCap > 0) cap = Math.Min(cap, modelCap);
         if (isPlus) cap = Math.Min(cap, 192);
         else if (residual) cap = Math.Min(cap, 256);
@@ -200,7 +231,7 @@ internal static class NpuPolicy
     }
 
     internal static bool Interrupted(long sinceUnixSec, long nowUnixSec) =>
-        sinceUnixSec > 0 && nowUnixSec >= sinceUnixSec && nowUnixSec - sinceUnixSec < 24 * 60 * 60;
+        sinceUnixSec > 0 && nowUnixSec >= sinceUnixSec && nowUnixSec - sinceUnixSec < CrashCooldownSeconds;
 
     internal static string DescribeCacheKey(string key) =>
         Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(key ?? ""));

@@ -11,6 +11,7 @@
     <Compile Include="../../ALHProMobile/Services/MobileModels.cs" Link="MobileModels.cs" />
     <Compile Include="../../ALHProMobile/Services/AdrenoTilePolicy.cs" Link="AdrenoTilePolicy.cs" />
     <Compile Include="../../ALHProMobile/Services/AudioPolicy.cs" Link="AudioPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/MovPcmTrack.cs" Link="MovPcmTrack.cs" />
     <Compile Include="../../ALHProMobile/Services/LogPrivacy.cs" Link="LogPrivacy.cs" />
     <Compile Include="../../ALHProMobile/Services/TaskLogTail.cs" Link="TaskLogTail.cs" />
     <Compile Include="../../ALHProMobile/Services/InferenceThread.cs" Link="InferenceThread.cs" />
@@ -52,6 +53,7 @@
     <Compile Include="../../ALHProMobile/Services/VideoTileReuse.cs" Link="VideoTileReuse.cs" />
     <Compile Include="../../ALHProMobile/Services/GpuQualify.cs" Link="GpuQualify.cs" />
     <Compile Include="../../ALHProMobile/Services/NpuPolicy.cs" Link="NpuPolicy.cs" />
+    <Compile Include="../../ALHProMobile/Services/UpscaleNpuWatch.cs" Link="UpscaleNpuWatch.cs" />
     <Compile Include="../../ALHProMobile/Services/VideoProbe.cs" Link="VideoProbe.cs" />
     <Compile Include="../../ALHProMobile/Services/NcnnCpu.cs" Link="NcnnCpu.cs" />
     <Compile Include="../../ALHProMobile/Services/NativeProbe.cs" Link="NativeProbe.cs" />

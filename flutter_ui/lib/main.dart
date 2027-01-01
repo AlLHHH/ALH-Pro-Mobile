@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.4';
+const fallbackVersion = '1.2.5';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -1107,7 +1107,17 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
     if (_pickingPage != null || locked || processing(i)) return;
     setState(() => _pickingPage = i);
     try {
-      final list = await api.native('pick', i == 0);
+      // 追加素材时保护其他工具仍在使用的授权。后台任务可能早于本次界面重建。
+      final list = await api.native('pick', {
+        'images': i == 0,
+        'busy': running,
+        'keep': files
+            .expand((page) => page)
+            .map((item) => item['uri'])
+            .whereType<String>()
+            .toSet()
+            .toList(),
+      });
       if (list == null || !mounted) return;
       final seen = {for (final f in files[i]) f['uri']};
       final added = <MapData>[];

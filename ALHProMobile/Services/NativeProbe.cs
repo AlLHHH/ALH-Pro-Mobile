@@ -34,9 +34,9 @@ internal static class NativeProbe
 
 	public static bool HasNpuBridge => Check("alhnpu", ref _npuBridge, "alh_npu_probe_ex");
 
-	public static bool HasNpu => ActiveNpuKind != NpuRuntimeKind.None;
+	public static bool HasNpu => ProbeNpu().Kind != NpuRuntimeKind.None;
 
-	internal static bool HasNpuForJob(CancellationToken ct) => ProbeNpu(ct).Kind != NpuRuntimeKind.None;
+	internal static bool HasNpuForJob(CancellationToken ct, bool manualNpu = false) => ProbeNpu(ct, manualNpu).Kind != NpuRuntimeKind.None;
 
 	internal static bool NpuProbeOverdue
 	{
@@ -48,11 +48,11 @@ internal static class NativeProbe
 
 	public static bool HasQnnNpu => HasNpu;
 
-	internal static NpuRuntimeKind ActiveNpuKind => ProbeNpu().Kind;
+	internal static NpuRuntimeKind ActiveNpuKind => TryGetNpuSnapshot().Kind;
 
 	internal static string ActiveNpuLabel => NpuPolicy.RuntimeLabel(ActiveNpuKind);
 
-	public static string NpuStatusDetail => ProbeNpu().Detail;
+	public static string NpuStatusDetail => TryGetNpuSnapshot().Detail;
 
 	// A driver can terminate the process even on a worker. Resetting the
 	// preferences only invalidates completed work and never loads a driver.
@@ -67,13 +67,17 @@ internal static class NativeProbe
 	/// <summary>自动批处理按需探测，复用仍在运行的任务。</summary>
 	public static void WarmupNpuProbeAsync()
 	{
-		lock (ProbeGate)
-		{
-			if (_probe != null) return;
-			_probeDeadline = Environment.TickCount64 + 1500;
-			_probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,
-				TaskCreationOptions.LongRunning, TaskScheduler.Default);
-		}
+		lock (ProbeGate) GetOrStartProbeLocked(manualNpu: false);
+	}
+
+	private static Task<(NpuRuntimeKind Kind, string Detail)>? GetOrStartProbeLocked(bool manualNpu)
+	{
+		// 先恢复旧记录，手动重试也不覆盖上一轮未恢复的标记。
+		if (UpscaleNpuWatch.IsCrashBlocked() && !manualNpu) return null;
+		if (_probe != null) return _probe;
+		_probeDeadline = Environment.TickCount64 + 1500;
+		return _probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,
+			TaskCreationOptions.LongRunning, TaskScheduler.Default);
 	}
 
 	/// <summary>非阻塞读取当前 NPU 探测快照，供冷启动 init 与轮询 status 使用。</summary>
@@ -95,20 +99,16 @@ internal static class NativeProbe
 
 	// One in-flight native probe, even if the driver stalls. All callers share
 	// the deadline and can observe late completion without unloading the driver.
-	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu(CancellationToken ct = default)
+	private static (NpuRuntimeKind Kind, string Detail) ProbeNpu(CancellationToken ct = default, bool manualNpu = false)
 	{
 		ct.ThrowIfCancellationRequested();
 		Task<(NpuRuntimeKind Kind, string Detail)> task;
 		int wait;
 		lock (ProbeGate)
 		{
-			if (_probe == null)
-			{
-				_probeDeadline = Environment.TickCount64 + 1500;
-				_probe = Task.Factory.StartNew(ProbeNpuCore, CancellationToken.None,
-					TaskCreationOptions.LongRunning, TaskScheduler.Default);
-			}
-			task = _probe;
+			var current = GetOrStartProbeLocked(manualNpu);
+			if (current == null) return (NpuRuntimeKind.None, "上次 NPU 中断，自动模式暂用 GPU/CPU");
+			task = current;
 			wait = (int)Math.Max(0L, _probeDeadline - Environment.TickCount64);
 		}
 		if (!task.IsCompleted && (wait == 0 || !task.Wait(wait, ct)))
@@ -120,6 +120,16 @@ internal static class NativeProbe
 	{
 		try
 		{
+			if (NcnnCpu.IsEmulatorVulkanBlocked)
+				return (NpuRuntimeKind.None, "模拟器不支持 NPU，使用 CPU");
+			// 先用系统公开的芯片信息过滤，避免旧天玑进入任何驱动探测或 NNAPI 回退。
+			int api = (int)Android.OS.Build.VERSION.SdkInt;
+			string soc = api >= 31 ? $"{Android.OS.Build.SocManufacturer} {Android.OS.Build.SocModel}" : "";
+			string hw = Android.OS.Build.Hardware, board = Android.OS.Build.Board;
+			if (NpuPolicy.IsMediaTekHardware(soc, hw, board) && !NpuPolicy.IsMediaTekLiteRtEligible(api, soc, hw, board))
+				return (NpuRuntimeKind.None, "旧天玑或 Android 12 及以下联发科平台已禁用 NPU，改用 GPU/CPU");
+			// 标记归实际工作线程所有，等待方取消或超时不会提前解除。
+			using var watch = new UpscaleNpuWatch(UpscaleNpuWatch.ProbeKey);
 			if (!HasNpuBridge)
 				return (NpuRuntimeKind.None, $"当前 ABI({Abi})未携带 libalhnpu.so 桥接库");
 			string dir = NativeLibraryDir;

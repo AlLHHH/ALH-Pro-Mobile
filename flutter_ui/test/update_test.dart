@@ -244,6 +244,24 @@ void main() {
     expect(d.showChanges, isFalse);
     expect(find.byType(UpdateDialog), findsNothing);
   });
+  testWidgets('1.2.5 shows the installed batch and audio changes', (t) async {
+    final notes = installedNotes('1.2.5');
+    expect(previewText(notes), startsWith('批量保存与视频声音'));
+    expect(notes, contains('保存到相册'));
+    expect(notes, contains('MOV'));
+    expect(notes, contains('NPU'));
+    expect(stable('v1.2.5').newerThan('1.2.4'), isTrue);
+    expect(stable('v1.2.5').newerThan('1.2.5'), isFalse);
+    final d = UpdateDevice()
+      ..version = '1.2.5'
+      ..showChanges = true
+      ..release = stable('v1.2.4');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.5'), findsOneWidget);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
+
   testWidgets('1.2.4 explains video export and sharing on upgrade', (t) async {
     final notes = installedNotes('1.2.4');
     expect(previewText(notes), startsWith('视频导出与分享'));

@@ -16,9 +16,13 @@ namespace Android.OS
 {
     internal static class Build
     {
-        public static string Fingerprint => "phone";
+        public static string Fingerprint { get; set; } = "phone";
         public static string Model => "test";
         public static string Hardware => "test";
+        public static string SocManufacturer { get; set; }
+        public static string SocModel { get; set; }
+        public static string Board { get; set; }
+        public static class VERSION { public static int SdkInt = 35; }
         public static string Product => "test";
         public static string Device => "test";
         public static string Brand => "test";
@@ -174,6 +178,12 @@ namespace ALHProMobile.Services
         internal static void Run(Action<bool, string> check)
         {
             CheckVulkan(check);
+            var prefs = Microsoft.Maui.Storage.Preferences.Default;
+            const string prefix = "upscale_npu_inflight_";
+            const string driver = prefix + UpscaleNpuWatch.ProbeKey;
+            const string reset = "upscale_npu_reset_id";
+            var emulator = typeof(NcnnCpu).GetField("_emulatorVulkan", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var savedEmulator = emulator.GetValue(null);
             // Simulate an installed bridge, without loading any host library.
             var bridge = typeof(NativeProbe).GetField("_npuBridge", BindingFlags.NonPublic | BindingFlags.Static);
             var original = bridge.GetValue(null);
@@ -190,11 +200,30 @@ namespace ALHProMobile.Services
             try
             {
                 NativeProbe.ResetNpuProbe();
+                _ = NativeProbe.NpuStatusDetail;
+                _ = NativeProbe.ActiveNpuLabel;
                 var initial = NativeProbe.TryGetNpuSnapshot();
                 check(!initial.Ready && !initial.Pending && NpuNative.Calls == 0,
                     "Opening settings must not query the driver");
+                long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                prefs.Set(prefix + "general-x4v3", now - 30);
+                prefs.Set(prefix + "animevideov3", now - 60);
+                NativeProbe.WarmupNpuProbeAsync();
+                check(!NativeProbe.TryGetNpuSnapshot().Pending && !NativeProbe.TryGetNpuSnapshot().Ready &&
+                    !NativeProbe.HasNpuForJob(CancellationToken.None) && NpuNative.Calls == 0 &&
+                    prefs.Get("upscale_npu_crash_block_at", 0L) == now - 30 &&
+                    prefs.Get(prefix + "animevideov3", 0L) == 0,
+                    "Warmup must recover all models before creating a driver task and keep the newest interruption");
+                UpscaleNpuWatch.ClearCrashBlock();
                 NativeProbe.WarmupNpuProbeAsync();
                 check(entered.Wait(TimeSpan.FromSeconds(5)), "No automatic batch probe");
+                string originalScope = prefs.Get(driver + "_scope", "");
+                check(prefs.Get(driver, 0L) > 0 && originalScope.Length > 0 && !UpscaleNpuWatch.IsCrashBlocked(),
+                    "The actual driver call needs its own live marker");
+                UpscaleNpuWatch.ClearCrashBlock();
+                string currentScope = prefs.Get(driver + "_scope", "");
+                check(currentScope != originalScope && currentScope.EndsWith("/" + prefs.Get(reset, "")),
+                    "Reset during a running probe must keep its protection");
                 Parallel.For(0, 48, i =>
                 {
                     NativeProbe.ResetNpuProbe();
@@ -209,11 +238,15 @@ namespace ALHProMobile.Services
                 catch (OperationCanceledException) { }
                 check(!NativeProbe.HasNpu && NativeProbe.NpuProbeOverdue && NativeProbe.TryGetNpuSnapshot().Pending,
                     "Slow probe must fall back without discarding the late result");
+                check(prefs.Get(driver, 0L) > 0 && !UpscaleNpuWatch.IsCrashBlocked(),
+                    "Cancellation and timeout must not dispose a running probe marker");
                 release.Set();
                 check(SpinWait.SpinUntil(() => NativeProbe.TryGetNpuSnapshot().Ready, 5000),
                     "Late probe result was not published");
                 check(NativeProbe.ActiveNpuKind == NpuRuntimeKind.AndroidNnapiAccelerator && NpuNative.Calls == 1,
                     "Late hardware result was not reused");
+                check(prefs.Get(driver, 0L) == 0 && prefs.Get(driver + "_scope", "") == "",
+                    "Completed probe left a stale marker");
                 NativeProbe.ResetNpuProbe();
                 var cleared = NativeProbe.TryGetNpuSnapshot();
                 check(!cleared.Ready && !cleared.Pending && NpuNative.Calls == 1,
@@ -225,12 +258,72 @@ namespace ALHProMobile.Services
                 var failed = NativeProbe.TryGetNpuSnapshot();
                 check(!failed.Pending && failed.Kind == NpuRuntimeKind.None && NpuNative.Calls == 2,
                     "Failed probe reported as available or retried");
+                check(prefs.Get(driver, 0L) == 0, "Managed exception leaked the driver marker");
+                NpuNative.Probe = () => NpuRuntimeKind.AndroidNnapiAccelerator;
+                NativeProbe.ResetNpuProbe();
+                prefs.Set(driver + "_scope", currentScope);
+                prefs.Set(driver, now);
+                check(!NativeProbe.HasNpuForJob(CancellationToken.None) && NpuNative.Calls == 2 &&
+                    UpscaleNpuWatch.IsCrashBlocked(), "An interrupted driver probe must block the next automatic job");
+                check(NativeProbe.HasNpuForJob(CancellationToken.None, manualNpu: true) && NpuNative.Calls == 3 &&
+                    !NativeProbe.HasNpuForJob(CancellationToken.None), "Manual retry must not undo automatic cooldown");
+                NativeProbe.ResetNpuProbe();
+                UpscaleNpuWatch.ClearCrashBlock();
+                prefs.Set(prefix + "nomosuni-compact_scope", currentScope);
+                prefs.Set(prefix + "nomosuni-compact", now);
+                check(!UpscaleNpuWatch.CheckBlocked("general-x4v3", out _), "Reset must invalidate another model's old scope");
+                using (new UpscaleNpuWatch("animevideov3"))
+                {
+                    prefs.Set(prefix + "general-x4v3_scope", prefs.Get(prefix + "animevideov3_scope", ""));
+                    prefs.Set(prefix + "general-x4v3", now);
+                    check(UpscaleNpuWatch.CheckBlocked("lsdir-r3", out bool recovered) && recovered &&
+                        prefs.Get(prefix + "animevideov3", 0L) > 0 && prefs.Get(prefix + "general-x4v3", 0L) == 0,
+                        "Switching models must recover another model's interruption without consuming a live marker");
+                }
+                UpscaleNpuWatch.ClearCrashBlock();
+                Android.OS.Build.Fingerprint = "generic/sdk_gphone64_x86_64";
+                emulator.SetValue(null, -1);
+                NativeProbe.WarmupNpuProbeAsync();
+                check(SpinWait.SpinUntil(() => NativeProbe.TryGetNpuSnapshot().Ready, 5000) &&
+                    NativeProbe.TryGetNpuSnapshot().Kind == NpuRuntimeKind.None && NpuNative.Calls == 3,
+                    "Emulator batch should publish unavailable without loading vendor drivers");
+                Android.OS.Build.Fingerprint = "phone";
+                emulator.SetValue(null, -1);
+                check(NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 4L << 30, 128) == 128 &&
+                    NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 4L << 30, 256) == 256 &&
+                    NpuPolicy.SelectTileSide(768, 0, false, true, 19, 2, 4L << 30, 128) == 128 &&
+                    NpuPolicy.SelectTileSide(768, 0, false, false, 0, 1, 4L << 30, 1) == 384,
+                    "Honor explicit video tile ceilings while retaining automatic selection for legacy values");
+                Console.WriteLine("PASS NPU cross-model recovery, driver watch lifetime, emulator snapshot and video tile ceilings");
+                foreach (var (api, soc, board, blocked) in new[]
+                {
+                    (31, "MT6891", "", true), (35, "test", "mt6893", true),
+                    (32, "Dimensity 9200", "", true), (30, "", "mt6983", true),
+                    (33, "MT6983", "", false), (31, "Exynos", "", false)
+                })
+                {
+                    NativeProbe.ResetNpuProbe();
+                    Android.OS.Build.VERSION.SdkInt = api;
+                    Android.OS.Build.SocModel = soc;
+                    Android.OS.Build.Board = board;
+                    int before = NpuNative.Calls;
+                    check(NativeProbe.HasNpu == !blocked && NpuNative.Calls == before + (blocked ? 0 : 1),
+                        $"NPU preflight API {api} {soc} {board} must gate driver calls before NNAPI fallback");
+                }
+                Console.WriteLine("PASS legacy MediaTek gate before driver invocation, current MediaTek and other vendors unaffected");
                 Console.WriteLine("PASS real NativeProbe idle, concurrent reset, timeout, late result and driver exception");
             }
             finally
             {
                 release.Set();
                 NativeProbe.ResetNpuProbe();
+                Android.OS.Build.Fingerprint = "phone";
+                emulator.SetValue(null, savedEmulator);
+                prefs.Remove(reset);
+                prefs.Remove("upscale_npu_crash_block_at");
+                prefs.Remove("upscale_npu_crash_block_ver");
+                Android.OS.Build.VERSION.SdkInt = 35;
+                Android.OS.Build.SocModel = Android.OS.Build.Board = null;
                 NpuNative.Probe = null;
                 bridge.SetValue(null, original);
             }

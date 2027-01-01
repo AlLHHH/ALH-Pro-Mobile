@@ -29,6 +29,23 @@ class Device extends FakeEngine {
   }
 }
 
+class _PickerDevice extends Device {
+  final pickerRequests = <MapData>[];
+
+  @override
+  Future<dynamic> native(String action, [Object? data]) async {
+    if (action != 'pick') return super.native(action, data);
+    pickerRequests.add(data as MapData);
+    return [
+      {
+        'uri': 'content://test/${pickerRequests.length}',
+        'name': '测试',
+        'size': 1024,
+      },
+    ];
+  }
+}
+
 void main() {
   test(
     'all video tools migrate legacy export levels and keep stable IDs',
@@ -61,12 +78,16 @@ void main() {
     },
   );
 
-  Future<Device> start(WidgetTester t, {double height = 820}) async {
+  Future<Device> start(
+    WidgetTester t, {
+    double height = 820,
+    Device? device,
+  }) async {
     t.view.physicalSize = Size(378, height);
     t.view.devicePixelRatio = 1;
     addTearDown(t.view.resetPhysicalSize);
     addTearDown(t.view.resetDevicePixelRatio);
-    final api = Device();
+    final api = device ?? Device();
     await t.pumpWidget(Studio(engine: api));
     await t.pumpAndSettle();
     return api;
@@ -77,6 +98,27 @@ void main() {
     await t.pumpAndSettle();
     expect(t.takeException(), isNull);
   }
+
+  testWidgets('追加素材保护其他页的选择，清空后只保留仍在用的授权', (t) async {
+    final api = _PickerDevice();
+    await start(t, device: api);
+    await tap(t, '选择图片');
+    expect(api.pickerRequests.single['images'], isTrue);
+    expect(api.pickerRequests.single['keep'], isEmpty);
+    await tap(t, '视频补帧');
+    await tap(t, '选择视频');
+    expect(api.pickerRequests.last['images'], isFalse);
+    expect(api.pickerRequests.last['keep'], ['content://test/1']);
+    await t.tap(find.byTooltip('继续添加').last);
+    await t.pumpAndSettle();
+    expect(api.pickerRequests.last['keep'], [
+      'content://test/1',
+      'content://test/2',
+    ]);
+    await tap(t, '清空');
+    await tap(t, '选择视频');
+    expect(api.pickerRequests.last['keep'], ['content://test/1']);
+  });
 
   for (final page in [1, 2, motionBlurPage]) {
     testWidgets('视频页 $page 只显示高、极高和自定义，切换不串档', (t) async {

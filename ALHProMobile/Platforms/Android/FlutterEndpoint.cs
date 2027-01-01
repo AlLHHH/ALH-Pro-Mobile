@@ -169,8 +169,15 @@ public sealed class FlutterEndpoint : ContentProvider
             case "writeLog":
                 var uri = AndroidUri.Parse(p.GetString());
                 if (uri?.Scheme != "content") throw new IOException("无效的保存位置");
-                using (var stream = Context.ContentResolver.OpenOutputStream(uri,"wt"))
+                try
+                {
+                    using var stream = Context.ContentResolver.OpenOutputStream(uri,"wt");
                     AppDebug.ExportLog(stream ?? throw new IOException("无法打开保存位置"));
+                }
+                catch (Java.Lang.SecurityException)
+                {
+                    throw new IOException("日志保存位置访问权限已失效，请重新选择");
+                }
                 return true;
             case "cache": return AppDebug.SizeText(Cleanup.UsedBytes());
             case "cancel":
@@ -422,7 +429,7 @@ public sealed class FlutterEndpoint : ContentProvider
         {
             AppDebug.LogSessionHeader(title);
             AppDebug.Log($"[批次] {title}，共 {p.GetProperty("files").GetArrayLength()} 项");
-            var result = await MediaBatch.Start(title,kind!=0,source,async ct =>
+            var result = await MediaBatch.Start(title,kind!=0,source,async (publisher,ct) =>
             {
                 // The command queue must remain available to cancel and report progress
                 // while Android loads native libraries. Blur and ALH don't need ncnn.
@@ -431,7 +438,8 @@ public sealed class FlutterEndpoint : ContentProvider
                     NativeProbe.RequireNcnn();
                 ct.ThrowIfCancellationRequested();
                 if (kind == 0 && p.GetProperty("files").GetArrayLength() > 1 &&
-                    AppSettings.InferenceBackend == InferenceBackendMode.Auto)
+                    AppSettings.InferenceBackend == InferenceBackendMode.Auto &&
+                    !UpscaleNpuWatch.IsCrashBlocked())
                 {
                     NcnnCpu.WarmupVulkan();
                     NativeProbe.WarmupNpuProbeAsync();
@@ -476,10 +484,11 @@ public sealed class FlutterEndpoint : ContentProvider
                     string path = Path.Combine(FileSystem.CacheDirectory, "src_"+Guid.NewGuid().ToString("N")+(kind==0?".img":".mp4"));
                     scratch.Add(path);
                     JobPause.Wait(ct);
-                    using(var stream = Android.App.Application.Context.ContentResolver.OpenInputStream(uri)
-                        ?? throw new IOException("无法打开所选素材，请重新选择"))
-                    using(var dest = File.Create(path))
+                    try
                     {
+                        using var stream = Android.App.Application.Context.ContentResolver.OpenInputStream(uri)
+                            ?? throw new IOException("无法打开所选素材，请重新选择");
+                        using var dest = File.Create(path);
                         long bytes = 0, lastReport = System.Environment.TickCount64;
                         await BatchLifetime.CopyAsync(stream, dest, ct, count =>
                         {
@@ -490,6 +499,11 @@ public sealed class FlutterEndpoint : ContentProvider
                             JobHost.Report(0, $"正在读取素材 {paths.Count + 1}  {AppDebug.SizeText(bytes)}");
                         }, JobPause.Wait).ConfigureAwait(false);
                         if (bytes == 0) throw new IOException("所选素材为空，请重新选择");
+                    }
+                    catch (Java.Lang.SecurityException)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        throw new IOException("所选素材访问权限已失效，请重新选择");
                     }
                     paths.Add(path);
                     AppDebug.LogD($"[导入] 第 {paths.Count} 项，{AppDebug.SizeText(new FileInfo(path).Length)}，耗时 {System.Environment.TickCount64 - readStart} ms");
@@ -503,7 +517,6 @@ public sealed class FlutterEndpoint : ContentProvider
                     string photoFormat = jpeg ? $"JPG 质量 {jpegQuality}" : "PNG";
                     int photoModel = Math.Clamp(p.GetProperty("photoModel").GetInt32(), 0, UpscaleService.MaxPhotoModelIndex);
                     var repairMode = BlurPreScalePolicy.FromPreference(p.GetProperty("repair").GetInt32());
-                    var files = new List<string>();
                     JobMetrics.BeginBatch(paths.Count, System.Environment.TickCount64, JobPause.TotalPausedMs);
                     try
                     {
@@ -572,24 +585,7 @@ public sealed class FlutterEndpoint : ContentProvider
                                 outputPaths[i] = Path.Combine(FileSystem.CacheDirectory, "upx_" + Guid.NewGuid().ToString("N") + (jpeg ? ".jpg" : ".png"));
                                 scratch.Add(outputPaths[i]);
                             }
-                            string?[] orderedResults = new string?[paths.Count];
-                            int[] pctByItem = new int[paths.Count];
-                            int completedCount = 0;
-                            long totalPct = 0;
-                            object progressGate = new();
-                            int fatalSingle = 0;
-                            Exception? firstErr = null;
-                            void ReportAggregate(int idx, int pct, string msg)
-                            {
-                                lock (progressGate)
-                                {
-                                    int next = Math.Clamp(pct, pctByItem[idx], 100);
-                                    if (next == pctByItem[idx] && next != 0) return;
-                                    totalPct += next - pctByItem[idx];
-                                    pctByItem[idx] = next;
-                                    JobHost.Report((int)Math.Min(98, totalPct / paths.Count), $"{completedCount}/{paths.Count}  {msg}");
-                                }
-                            }
+                            var progress = new MediaBatch.PhotoProgress(paths.Count);
                             var plan = new PhotoBatchPlan(pixels, npuRunner.ProbeMsPerMPix, gpuRunner.ProbeMsPerMPix);
                             var recovery = new SecondaryRecovery();
                             int gpuCount = 0;
@@ -613,7 +609,8 @@ public sealed class FlutterEndpoint : ContentProvider
                                 JobPause.Wait(ct);
                                 var workerRunner = isSecondary ? gpuRunner : npuRunner;
                                 if (isSecondary) gpuCount++;
-                                var sink = new ProgressSink((pct, msg) => ReportAggregate(idx, pct, msg));
+                                using var temporary = new MediaBatch.TemporaryOutput(outputPaths[idx]);
+                                var sink = new ProgressSink((pct, msg) => progress.Compute(idx, pct, msg));
                                 try
                                 {
                                     if (!isSecondary) JobMetrics.Frame(idx + 1);
@@ -621,29 +618,23 @@ public sealed class FlutterEndpoint : ContentProvider
                                     var size = await UpscaleService.UpscaleAsync(paths[idx], outputPaths[idx], spec.UpscaleScale,
                                         spec.Denoise, spec.Clarity, spec.Sharpen, spec.Unsharp, spec.Dehaze, spec.Detail, spec.Deblur,
                                         jpeg, sink, ct, modelIndex: photoModel, maxComposeBytes: photoBudget, blurRepairMode: repairMode, runnerOverride: workerRunner, jpegQuality: jpegQuality);
-                                    orderedResults[idx] = outputPaths[idx];
-                                    ReportAggregate(idx, 100, "图片处理完成");
                                     AppDebug.Log($"[图片] 第 {idx + 1} 项({(isSecondary ? "GPU" : "NPU")})，{size.w}×{size.h}，{photoFormat}，{AppDebug.SizeText(new FileInfo(outputPaths[idx]).Length)}，耗时 {ActiveTime() - imageStart} ms");
+                                    progress.Saving(idx);
+                                    await publisher.PublishAsync(outputPaths[idx], ct, idx, paths.Count, progressPct: null).ConfigureAwait(false);
+                                    progress.Finish(idx, saved: true);
                                     return isSecondary ? workerRunner.UseGpu : workerRunner.UseNpu;
                                 }
                                 catch (Exception ex) when (ex is not System.OperationCanceledException)
                                 {
                                     AppDebug.LogException("图片放大", ex);
-                                    if (Interlocked.CompareExchange(ref firstErr, ex, null) == null) Interlocked.Exchange(ref fatalSingle, 1);
+                                    ct.ThrowIfCancellationRequested();
+                                    publisher.RecordFailure(ex.Message);
+                                    progress.Finish(idx, saved: false);
                                     return false;
-                                }
-                                finally
-                                {
-                                    lock (progressGate) JobMetrics.StepBatch(++completedCount);
                                 }
                             }
                             await plan.RunAsync(ProcessPhoto, CanUseGpu, ActiveTime, ct);
                             AppDebug.LogD($"[异构并行] 主通道分配 {paths.Count - gpuCount} 张，辅助 GPU 分配 {gpuCount} 张");
-                            for (int i = 0; i < orderedResults.Length; i++)
-                            {
-                                if (orderedResults[i] is { Length: > 0 } savedPath) files.Add(savedPath);
-                            }
-                            if (files.Count == 0 && fatalSingle != 0 && firstErr != null) throw firstErr;
                         }
                         else
                         {
@@ -652,9 +643,13 @@ public sealed class FlutterEndpoint : ContentProvider
                                 ct.ThrowIfCancellationRequested();
                                 JobPause.Wait(ct);
                                 int index=i;
-                                var sink = new ProgressSink((pct,msg)=>JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}"));
+                                var sink = new ProgressSink((pct,msg) =>
+                                {
+                                    if (pct < 100) JobHost.Report(Math.Min(98,(index*100+pct)/paths.Count),$"{index+1}/{paths.Count}  {msg}");
+                                });
                                 string output=Path.Combine(FileSystem.CacheDirectory,"upx_"+Guid.NewGuid().ToString("N")+(jpeg?".jpg":".png"));
                                 scratch.Add(output);
+                                using var temporary = new MediaBatch.TemporaryOutput(output);
                                 try
                                 {
                                     JobMetrics.Frame(i + 1);
@@ -663,13 +658,15 @@ public sealed class FlutterEndpoint : ContentProvider
                                         spec.Sharpen,spec.Unsharp,spec.Dehaze,spec.Detail,spec.Deblur,jpeg,sink,ct,
                                         modelIndex:photoModel, maxComposeBytes:photoBudget,
                                         blurRepairMode:repairMode, jpegQuality:jpegQuality);
-                                    files.Add(output);
                                     AppDebug.Log($"[图片] 第 {i + 1} 项，{size.w}×{size.h}，{photoFormat}，{AppDebug.SizeText(new FileInfo(output).Length)}，耗时 {System.Environment.TickCount64 - imageStart} ms");
+                                    int pct = i + 1 >= paths.Count ? 99 : Math.Min(98, (i + 1) * 100 / paths.Count);
+                                    await publisher.PublishAsync(output, ct, i, paths.Count, pct).ConfigureAwait(false);
                                 }
                                 catch(Exception ex) when(ex is not System.OperationCanceledException)
                                 {
                                     AppDebug.LogException("图片放大",ex);
-                                    if(paths.Count==1) throw;
+                                    ct.ThrowIfCancellationRequested();
+                                    publisher.RecordFailure(ex.Message);
                                 }
                                 finally
                                 {
@@ -682,7 +679,7 @@ public sealed class FlutterEndpoint : ContentProvider
                     {
                         JobMetrics.EndBatch();
                     }
-                    return (files,paths.Count-files.Count,0);
+                    return (paths.Count - publisher.SavedCount, 0);
                 }
                 var jobs = new List<VideoJobSpec>();
                 var alternatives = new Dictionary<int,VideoUpscalePlan>();
@@ -735,12 +732,20 @@ public sealed class FlutterEndpoint : ContentProvider
                         AppDebug.Log($"[尺寸确认] 第 {index+1} 项选择本机兼容 {plan.W}×{plan.H}，保留原时间轴");
                     }
                 }
-                var results=await VideoJobQueue.EnqueueBatchAsync(jobs, queued=>scratch.AddRange(queued.Select(j=>j.OutputPath)),ct);
-                var outputs=results.Where(x=>x.State==VideoJobState.Completed).Select(x=>x.OutputPath).ToList();
-                if(outputs.Count==0 && !ct.IsCancellationRequested && results.FirstOrDefault(x=>x.State==VideoJobState.Failed) is VideoJob failed)
-                    throw new InvalidOperationException(failed.Error);
-                return (outputs,results.Count(x=>x.State==VideoJobState.Failed),results.Count(x=>x.State==VideoJobState.Canceled));
-            });
+                var results = await VideoJobQueue.EnqueueBatchAsync(
+                    jobs,
+                    queued => scratch.AddRange(queued.Select(j => j.OutputPath)),
+                    ct,
+                    async (job, index, total, saveCt) =>
+                    {
+                        int pct = index + 1 >= total ? 99 : Math.Min(98, (index + 1) * 100 / total);
+                        using var temporary = new MediaBatch.TemporaryOutput(job.OutputPath);
+                        await publisher.PublishAsync(job.OutputPath, saveCt, index, total, pct).ConfigureAwait(false);
+                    });
+                foreach (var failed in results.Where(x => x.State == VideoJobState.Failed))
+                    publisher.RecordFailure(failed.Error);
+                return (publisher.FailedCount, results.Count(x => x.State == VideoJobState.Canceled));
+            }, requested: p.GetProperty("files").GetArrayLength());
             message = result.Message;
             savedOutputs = result.Outputs ?? Array.Empty<GallerySaver.SavedMedia>();
             // Count once after publication, even when the UI is in the background.

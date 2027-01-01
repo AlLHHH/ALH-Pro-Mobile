@@ -1366,7 +1366,8 @@ public class UpscalePage : ContentPage
 
 	private bool _starting;
 
-	private bool _exporting => _cts != null && JobHost.Msg.StartsWith("正在保存", StringComparison.Ordinal);
+	private bool _exporting => _cts != null && (JobHost.Msg.StartsWith("正在保存", StringComparison.Ordinal) ||
+		JobHost.Msg.Contains("正在保存到相册", StringComparison.Ordinal));
 
 	private bool _cancelPending;
 
@@ -2001,9 +2002,8 @@ public class UpscalePage : ContentPage
 				}); } catch (Exception e) { AppDebug.LogD("图片刷新失败 " + e.Message); }
 			}
 
-			var result = await MediaBatch.Start("图片放大", false, source, async token =>
+			var result = await MediaBatch.Start("图片放大", false, source, async (publisher, token) =>
 			{
-				var files = new List<string>();
 				JobMetrics.Stage("图片放大");
 				foreach (ImageItem item in inputs)
 				{
@@ -2025,7 +2025,8 @@ public class UpscalePage : ContentPage
 					{
 						var size = await UpscaleService.UpscaleAsync(item.Path, output, scale, denoise, clarity, sharpen, unsharp, dehaze, detail, deblur, jpeg, prog, token, modelIndex: ModelPills.SelectedIndex, blurRepairMode: blurMode).ConfigureAwait(false);
 						token.ThrowIfCancellationRequested();
-						files.Add(output);
+						int savePct = index + 1 >= total ? 99 : Math.Min(98, (index + 1) * 100 / total);
+						await publisher.PublishAsync(output, token, index, total, savePct).ConfigureAwait(false);
 						done++;
 						Post(() => { item.Result = output; item.Status = $"完成 {size.Item1}×{size.Item2}"; item.StatusColor = DesignV2.TextPrimary; });
 					}
@@ -2042,7 +2043,7 @@ public class UpscalePage : ContentPage
 					Post(() => ApplyRunProgress(runId, batchPercent, status));
 					AppDebug.LogD($"图片批量进度 {done + failed}/{total} · {batchPercent}%");
 				}
-				return (files, failed, 0);
+				return (failed, 0);
 			});
 			FinishStatus();
 			Status.Text = result.Message;

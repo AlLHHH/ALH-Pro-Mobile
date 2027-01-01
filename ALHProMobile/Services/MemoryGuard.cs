@@ -66,7 +66,11 @@ internal static class MemoryGuard
 
     internal static void Require(long estimate, string stage, bool refresh = true)
     {
-        if (AvailableBytes(refresh) < estimate || (!Environment.Is64BitProcess && estimate > (640L << 20)))
+        long? avail = AvailableBytes(refresh);
+        if (avail < estimate || (!Environment.Is64BitProcess && estimate > (640L << 20)))
+        {
+            AppDebug.LogD($"[内存预算] {stage} 需 {estimate >> 20}MB，当前可用预算 {(avail ?? 0) >> 20}MB");
             throw new MemoryBudgetException($"{stage}预计需要 {estimate >> 20} MB，当前内存不足，请降低分辨率或关闭其他应用");
+        }
     }
 }

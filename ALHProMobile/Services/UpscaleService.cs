@@ -108,6 +108,8 @@ public static class UpscaleService
 
 		public int NpuTileSide { get; set; }
 
+		internal string NpuCacheKey { get; init; } = "";
+
 		public double ProbeMsPerMPix { get; set; }
 		internal double AuxReferenceMs { get; set; }
 		internal string TimingKey = "";
@@ -787,10 +789,10 @@ public static class UpscaleService
 		return await GetRunnerAsync(clampedScale, modelIndex, ct).ConfigureAwait(continueOnCapturedContext: false);
 	}
 
-	internal static async Task<bool> PrewarmVideoRunnerUsesNpuAsync(VideoUpscalePlan target, int modelIndex, CancellationToken ct, VideoTileBuffer buffer)
+	internal static async Task<bool> PrewarmVideoRunnerUsesNpuAsync(VideoUpscalePlan target, int modelIndex, CancellationToken ct, VideoTileBuffer buffer, int videoTileSize)
 	{
 		double runnerScale = target.UseX2 ? 2.0 : target.UseX3 ? 3.0 : 4.0;
-		var runner = await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(continueOnCapturedContext: false);
+		var runner = await GetRunnerAsync(runnerScale, modelIndex, ct, video: true, videoTileSize: videoTileSize).ConfigureAwait(continueOnCapturedContext: false);
 		buffer.SelectedRunner = SelectForInput(runner, buffer, target.SourceW, target.SourceH, JobThrottle.ActiveGear,
 			(int)runnerScale);
 		return buffer.SelectedRunner.UseNpu;
@@ -833,7 +835,7 @@ public static class UpscaleService
 		}
 	}
 
-	private static async Task<UpscaleRunner> GetRunnerAsync(double scale, int modelIndex = -1, CancellationToken ct = default(CancellationToken), bool preferNative4x = false, bool video = false, bool gpuOnly = false)
+	private static async Task<UpscaleRunner> GetRunnerAsync(double scale, int modelIndex = -1, CancellationToken ct = default(CancellationToken), bool preferNative4x = false, bool video = false, bool gpuOnly = false, int videoTileSize = 0)
 	{
 		NativeProbe.RequireNcnn();
 		await _runnerGate.WaitAsync(ct).ConfigureAwait(continueOnCapturedContext: false);
@@ -850,6 +852,7 @@ public static class UpscaleService
 			bool useX2 = reduceForVideoX2 || (!preferNative4x && Math.Abs(scale - 2.0) < 1E-06 && model.X2Param.Length > 0);
 			bool useX3 = !useX2 && (reduceForVideoX3 || (!preferNative4x && Math.Abs(scale - 3.0) < 1E-06 && model.X3Param.Length > 0));
 			string runnerKey = $"{model.Key}|{(video ? "video" : "photo")}|{AppSettings.InferenceBackend}|{(video ? JobThrottle.ActiveGear : AppSettings.PerfGear)}";
+			if (video) runnerKey += $"|tile={InferenceMemoryPolicy.VideoTileSize(videoTileSize)}";
 			string timingBase = "";
 			BackendCacheEntry? qualified = null;
 			double npuCpuCost = 0;
@@ -957,11 +960,14 @@ public static class UpscaleService
 				bool watchDriver = adreno || (!emulatorBlocked && gpu && DeviceCapabilities.Mali != MaliClass.Other);
 				string npuVariant = useX2 ? "#x2" : useX3 ? "#x3" : "#native";
 				string npuGateKey = NpuGateKey(model, npuVariant);
-				if (tryNpu && !emulatorBlocked && !manualNpu && UpscaleNpuWatch.Recover(model.Key))
+				if (tryNpu && !emulatorBlocked && !manualNpu && UpscaleNpuWatch.CheckBlocked(model.Key, out bool newlyRecovered))
 				{
 					tryNpu = false;
 					_npuGateDead[npuGateKey] = "上次 NPU 编译/推理中断";
-					AppDebug.Log("上次超分在等待 NPU 时中断，本次自动模式跳过 NPU，改用 GPU/CPU。");
+					if (newlyRecovered)
+						AppDebug.Log("上次超分在等待 NPU 时中断，本版本自动模式已停用 NPU（可在设置中重置推理测速缓存后重试），改用 GPU/CPU。");
+					else
+						AppDebug.LogD("本版本 NPU 曾发生异常中断，自动模式跳过 NPU，改用 GPU/CPU");
 				}
 				if (tryNpu && _npuGateDead.TryGetValue(npuGateKey, out string npuDeadWhy))
 				{
@@ -1061,12 +1067,12 @@ public static class UpscaleService
 					}
 					// NPU（高通 QNN HTP / 联发科天玑 LiteRT / Google Tensor LiteRT / NNAPI 硬件加速器）探测与缓存（独立于 ALHUPX6，覆盖全部 8 款内置超分模型）
 					bool probeNpu = tryNpu && !emulatorBlocked && NpuPolicy.IsSupportedModel(model.Key);
-					bool hasNpu = probeNpu && NativeProbe.HasNpuForJob(ct);
+					bool hasNpu = probeNpu && NativeProbe.HasNpuForJob(ct, manualNpu);
 					deferNpu = probeNpu && !hasNpu;
 					if (hasNpu)
 					{
 						long? npuFree = probeFree;
-						int npuSide = NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual, variantPrepad, variantAlign, npuFree);
+						int npuSide = NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual, variantPrepad, variantAlign, npuFree, videoTileSize);
 						int perfMode = NpuPolicy.EncodePerfMode(video, video ? JobThrottle.ActiveGear : AppSettings.PerfGear);
 						string npuCacheKey = BuildNpuCacheKey(model, npuVariant, npuSide, paramFingerprint, binFingerprint, manualNpu) + $"|perf={perfMode}";
 						if (timingBase.Length > 0) timingBase += "|" + npuCacheKey;
@@ -1079,7 +1085,7 @@ public static class UpscaleService
 								npuCpuCost = BackendProbePolicy.MsPerMPix(npuCached.CpuMs, npuSide);
 								double npuMp = BackendProbePolicy.MsPerMPix(npuCached.NpuMs, npuSide);
 								AppDebug.Log($"超分 NPU 缓存命中: {model.Label} · {NativeProbe.ActiveNpuLabel} {npuSide}×{npuSide}");
-								var cachedRunner = NewNpuRunner(model, ncnnParam, text, npuSide, npuCached.Note, nativeScale, variantPrepad, variantAlign, variantResidual, double.IsFinite(npuMp) ? npuMp : 0.0);
+								var cachedRunner = NewNpuRunner(model, ncnnParam, text, npuSide, npuCacheKey, npuCached.Note, nativeScale, variantPrepad, variantAlign, variantResidual, double.IsFinite(npuMp) ? npuMp : 0.0);
 								if (cachedGpuMsPerMPix <= 0)
 									cachedRunner.AuxReferenceMs = 2 * npuCached.CpuMs * num * num / ((double)npuSide * npuSide);
 								return Save(cachedRunner);
@@ -1131,7 +1137,8 @@ public static class UpscaleService
 					else if (manualNpu)
 					{
 						fallbackFromManualNpu = true;
-						AppDebug.Log($"⚠ 超分:推理后端手动选择了 NPU，但当前不可用({NativeProbe.NpuStatusDetail})，临时回退自动评估 GPU/CPU（不修改推理设备设置）");
+						string npuReason = emulatorBlocked ? "模拟器不支持 NPU" : probeNpu ? NativeProbe.NpuStatusDetail : "当前模型或会话已跳过 NPU";
+						AppDebug.Log($"⚠ 超分:推理后端手动选择了 NPU，但当前不可用({npuReason})，临时回退自动评估 GPU/CPU（不修改推理设备设置）");
 					}
 					bool useAutoKey = fallbackFromManualNpu || gpuOnly;
 					string effectiveModeLabel = useAutoKey ? "自动(回退)" : AppSettings.InferenceBackendName(backendMode);
@@ -1429,7 +1436,7 @@ public static class UpscaleService
 		};
 	}
 
-	private static UpscaleRunner NewNpuRunner(UpscaleModel model, string ncnnParam, string ncnnBin, int npuSide, string note, int nativeScale, int prepad, int align, bool residualAdd, double probeMsPerMPix = 0.0)
+	private static UpscaleRunner NewNpuRunner(UpscaleModel model, string ncnnParam, string ncnnBin, int npuSide, string cacheKey, string note, int nativeScale, int prepad, int align, bool residualAdd, double probeMsPerMPix = 0.0)
 	{
 		return new UpscaleRunner
 		{
@@ -1442,6 +1449,7 @@ public static class UpscaleService
 			NcnnParam = ncnnParam,
 			NcnnBin = ncnnBin,
 			UseNpu = true,
+			NpuCacheKey = cacheKey,
 			NpuTileSide = npuSide,
 			UseGpu = false,
 			GpuFp16 = true,
@@ -1517,7 +1525,15 @@ public static class UpscaleService
 		return null;
 	}
 
+	private static readonly object NpuCacheLock = new();
+
 	private static void SaveNpuCacheEntry(string key, bool useNpu, double cpuMs, double npuMs, string note)
+	{
+		// 分块失败时不持有 _runnerGate，串行更新同一个测速文件。
+		lock (NpuCacheLock) SaveNpuCacheEntryLocked(key, useNpu, cpuMs, npuMs, note);
+	}
+
+	private static void SaveNpuCacheEntryLocked(string key, bool useNpu, double cpuMs, double npuMs, string note)
 	{
 		try
 		{
@@ -1626,7 +1642,6 @@ public static class UpscaleService
 		{
 			ct.ThrowIfCancellationRequested();
 			JobHost.Report(0, "正在准备 NPU 引擎…");
-			using var watch = new UpscaleNpuWatch(model.Key);
 			float[] input = GpuQualify.MakeInput(npuSide, npuSide);
 			cpuNet = NcnnNet.Create(paramPath, binPath, DeviceCapabilities.NcnnThreads, wantVulkan: false);
 			cpuOut = ProbeForward(cpuNet, input, npuSide);
@@ -1639,6 +1654,7 @@ public static class UpscaleService
 			cpuRefValid = true;
 			ct.ThrowIfCancellationRequested();
 			int perfGear = outPerfGear;
+			using var watch = new UpscaleNpuWatch(model.Key);
 			npuNet = NpuNet.Create(paramPath, binPath, npuSide, npuSide, video, model.Key + variant, perfGear, nativeScale);
 			long firstT0 = Stopwatch.GetTimestamp();
 			float[] npuOut = npuNet.Run(input, npuSide, npuSide, 3, out int ow, out int oh, out int oc);
@@ -1705,10 +1721,10 @@ public static class UpscaleService
 				// NPU 仅小幅快于 CPU 且尚无 GPU 缓存：交回 cpuNet 顺手测速 GPU 公平对比，避免误选慢于 GPU 的 NPU。
 				deferDecision = true;
 				reusableCpuNet = cpuNet; cpuNet = null; reusableCpuOut = cpuOut;
-				return NewNpuRunner(model, paramPath, binPath, npuSide, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
+				return NewNpuRunner(model, paramPath, binPath, npuSide, cacheKey, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
 			}
 			SaveNpuCacheEntry(cacheKey, true, cpuMs, npuMs, note);
-			return NewNpuRunner(model, paramPath, binPath, npuSide, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
+			return NewNpuRunner(model, paramPath, binPath, npuSide, cacheKey, note, nativeScale, prepad, align, residualAdd, double.IsFinite(npuMp) ? npuMp : 0.0);
 		}
 		catch (Exception ex) when (ex is not System.OperationCanceledException)
 		{
@@ -2089,6 +2105,7 @@ public static class UpscaleService
 			_cpuThreadCache.Clear();
 			_cpuThreadCacheLoaded = false;
 		}
+		UpscaleNpuWatch.ClearCrashBlock();
 		ResetSession();
 		AppDebug.Log($"已重置超分推理测速缓存（删除 {removed} 个文件）");
 		return removed;
@@ -2346,7 +2363,7 @@ public static class UpscaleService
 			double runnerScale = target.UseX2 ? 2.0 : target.UseX3 ? 3.0 : 4.0;
 			tileBuffer ??= new VideoTileBuffer();
 			var runner = tileBuffer.SelectedRunner ??= SelectForInput(
-				await GetRunnerAsync(runnerScale, modelIndex, ct, video: true).ConfigureAwait(false),
+				await GetRunnerAsync(runnerScale, modelIndex, ct, video: true, videoTileSize: opt.UpscaleTileSize).ConfigureAwait(false),
 				tileBuffer, frame.Width, frame.Height, JobThrottle.ActiveGear, (int)runnerScale);
 			double factor = Math.Clamp(ClampScale(scale), 1.0, runner.NativeScale);
 			// Video sharpening runs once on the encoder's luma plane.
@@ -3231,6 +3248,8 @@ public static class UpscaleService
 				outputIsNhwc = false;
 				string runnerVariant = runner.NativeScale == 2 ? "#x2" : runner.NativeScale == 3 ? "#x3" : "#native";
 				_npuGateDead[NpuGateKey(runner.Model, runnerVariant)] = "NPU 实际分块推理失败";
+				if (runner.NpuCacheKey.Length > 0 && ex is not MemoryBudgetException)
+					SaveNpuCacheEntry(runner.NpuCacheKey, false, 0, 0, "NPU 实际分块推理失败");
 				buffer.Trial = null;
 				buffer.Reuse.Clear();
 				if (Volatile.Read(ref _inFlight) <= 1)

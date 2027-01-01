@@ -7,6 +7,8 @@
 
 #include "litert_c_abi.h"
 
+#include <android/api-level.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -15,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 typedef LiteRtStatus (*LrtCreateEnvFn)(int, const LiteRtEnvOption*, LiteRtEnvironment*);
@@ -379,7 +382,42 @@ static uint32_t query_mtk_neuropilot_magic(void) {
     return magic;
 }
 
+// 仅 arm64 有可用的 NPU 后端。旧天玑不能经 NNAPI 再次进入同一厂商驱动。
+int alh_npu_mtk_blocked(void) {
+    char soc[PROP_VALUE_MAX] = "";
+    char hw[PROP_VALUE_MAX] = "";
+    char board[PROP_VALUE_MAX] = "";
+    char vendor[PROP_VALUE_MAX] = "";
+    __system_property_get("ro.soc.model", soc);
+    __system_property_get("ro.hardware", hw);
+    __system_property_get("ro.board.platform", board);
+    __system_property_get("ro.soc.manufacturer", vendor);
+    char combined[PROP_VALUE_MAX * 4 + 4];
+    snprintf(combined, sizeof(combined), "%s %s %s %s", soc, hw, board, vendor);
+    for (char* p = combined; *p; ++p) {
+        *p = (char)toupper((unsigned char)*p);
+    }
+    static const char* const kLegacySocs[] = {
+        "MT6891", "MT6893", "MT6889", "MT6885",
+        "MT6873", "MT6877", "MT6853", "MT6833",
+    };
+    for (size_t i = 0; i < sizeof(kLegacySocs) / sizeof(kLegacySocs[0]); ++i) {
+        if (strstr(combined, kLegacySocs[i]) != NULL) return 1;
+    }
+    int api = android_get_device_api_level();
+    return api > 0 && api < 33 &&
+        (strstr(combined, "MEDIATEK") || strstr(combined, "DIMENSITY") ||
+         strstr(combined, "MT6") || strstr(combined, "MT8") || strstr(combined, "MTK"));
+}
+
 int alh_litert_probe_mtk(const char* native_lib_dir, char* info_buf, int info_cap) {
+    int api_level = android_get_device_api_level();
+    if (api_level > 0 && api_level < 33) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "天玑 LiteRT-NPU 需 Android 13 及以上系统（当前 API %d）", api_level);
+        alh_npu_set_msg(info_buf, info_cap, msg);
+        return 0;
+    }
     char p_lrt[512], p_comp[512], p_disp[512];
     alh_npu_join_path(p_lrt, sizeof(p_lrt), native_lib_dir, "libLiteRt.so");
     alh_npu_join_path(p_comp, sizeof(p_comp), native_lib_dir, "libLiteRtCompilerPlugin_MediaTek.so");

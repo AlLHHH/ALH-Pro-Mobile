@@ -14,6 +14,7 @@ SupportReminderTests.Run(Check);
 NativeProbeTests.Run(Check);
 await NativeProbeTests.CheckVideoAsync(Check);
 MediaCompatibilityTests.Run(Check);
+MovPcmTests.Run(Check);
 VideoLumaTests.Run(Check);
 
 {
@@ -1968,16 +1969,27 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           "alh_pixfast.c uses exact 4-byte pixel loads in NEON bilinear resize");
     string mediaIoSrc = Service("MediaFrameIO");
     string audioExportSrc = Service("AudioExport");
-    Check(mediaIoSrc.Contains("ex.SelectTrack(srcTrack);\n\t\t\ttry { ex.SeekTo(0, MediaExtractorSeekTo.PreviousSync); }") ||
-          mediaIoSrc.Replace("\r\n", "\n").Contains("ex.SelectTrack(srcTrack);\n\t\t\ttry { ex.SeekTo(0, MediaExtractorSeekTo.PreviousSync); }"),
-          "WriteAudioSamples seeks audio track to 0 after SelectTrack");
+    Check(mediaIoSrc.Contains("error is not (AudioSetupException or") &&
+          mediaIoSrc.Contains("throw new AudioSetupException(error)") &&
+          mediaIoSrc.Contains("MovPcmTrack.Find(audioSource, trackId, ct, out isIso)") &&
+          mediaIoSrc.Contains("AudioExport.AddTrack(_muxer, selected, _movPcm, isIso,") &&
+          audioExportSrc.Contains("AudioPolicy.CanDecodeRawPcmFallback(") &&
+          audioExportSrc.Contains("AudioPolicy.SafeCodecLabel(codec)"),
+          "Audio track errors bypass AV1 retry and the ISO flag reaches PCM validation");
+    int audioSelection = mediaIoSrc.IndexOf("ex.SelectTrack(srcTrack);", StringComparison.Ordinal);
+    int audioSeek = mediaIoSrc.IndexOf("ex.SeekTo(0, MediaExtractorSeekTo.PreviousSync)", Math.Max(0, audioSelection), StringComparison.Ordinal);
+    Check(audioSelection >= 0 && audioSeek > audioSelection &&
+          mediaIoSrc[audioSelection..audioSeek].Contains("ex.SampleTime >= 0") &&
+          mediaIoSrc.Contains("AudioPolicy.CanWritePreroll(num6, audioRate, keepPreroll)"),
+          "AAC passthrough preserves priming when possible and seeks to zero otherwise");
     Check(audioExportSrc.Replace("\r\n", "\n").Contains("source.SelectTrack(sourceTrack);\n            try { source.SeekTo(0, MediaExtractorSeekTo.PreviousSync); }"),
           "AudioExport.Convert seeks audio track to 0 after SelectTrack");
     Check(mediaIoSrc.Contains("音频直通按视频首帧偏移") &&
+          mediaIoSrc.Contains("AudioPolicy.CopyPacketTime(ex.SampleTime, originUs,") &&
           Service("VideoService").Contains("planOverride: target") &&
           Service("UpscaleService").Contains("runner.ResidualAdd ? GpuQualify.InspectResidual(reference) : GpuQualify.Inspect(reference)"),
-          "Audio origin fallback, decoded source override and residual thread-probe guard wired");
-    Console.WriteLine("PASS MT6993 crop alignment, audio track seek/fallback, NEON 4-byte load, residual thread probe and Adreno 850");
+          "Single audio timeline origin, decoded source override and residual thread-probe guard wired");
+    Console.WriteLine("PASS MT6993 crop alignment, audio track seek and origin, NEON 4-byte load, residual thread probe and Adreno 850");
 }
 {
     JobMetrics.Reset("ETA");
@@ -2135,7 +2147,9 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
           NpuPolicy.RetryFailedProbe(false, 0, DateTime.UtcNow.ToString("o"), DateTime.UtcNow, true) &&
           !NpuPolicy.RetryFailedProbe(false, 12.3, "2020-01-01T00:00:00Z", DateTime.UtcNow, false),
           "NPU failed probe retry policy");
-    Check(NpuPolicy.Interrupted(100, 120) && !NpuPolicy.Interrupted(100, 90) && !NpuPolicy.Interrupted(100, 90000),
+    Check(NpuPolicy.Interrupted(100, 120) && !NpuPolicy.Interrupted(100, 90) && NpuPolicy.Interrupted(100, 90000) &&
+          NpuPolicy.Interrupted(100, 99 + NpuPolicy.CrashCooldownSeconds) &&
+          !NpuPolicy.Interrupted(100, 100 + NpuPolicy.CrashCooldownSeconds),
           "NPU interrupt watch TTL");
 
     JobMetrics.Reset("NPU");
@@ -2574,7 +2588,8 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
               upsc.Contains("NhwcPixelLayout.NhwcToNchw(") &&
               upsc.Contains("AllowAsyncTileComposite(") &&
               upsc.Contains("TryGetAuxGpuRunnerAsync(") &&
-              upsc.Contains("PrewarmVideoRunnerUsesNpuAsync(") &&
+              Service("VideoService").Contains("PrewarmVideoRunnerUsesNpuAsync(target, upModel, ct, tileBuffer!, opt.UpscaleTileSize)") &&
+              upsc.Contains("video: true, videoTileSize: videoTileSize") &&
               upsc.Contains("runner.ResidualAdd ? GpuQualify.InspectResidual(reference) : GpuQualify.Inspect(reference)") &&
               upsc.Contains("residual.Length < checked(outW * outH * outC)") &&
               upsc.Contains("NpuPolicy.SelectTileSide(DeviceCapabilities.TileInput, model.TileInputCap, model.IsPlus, variantResidual,") &&
@@ -2609,6 +2624,549 @@ Console.WriteLine("PASS actual batch owner with lost UI, cancellation during gal
               "Dimensity LiteRT vendor plugin isolation, non-blocking startup probe and Log.Info visibility");
         Console.WriteLine("PASS Optimizations 1/2/3/4: NHWC, dual-buffer, Dimensity Mali/all-big-core, hybrid dual-engine, BackendProbePolicy & v4 native libs");
     }
+}
+// Issue #7: Publish each completed output to the gallery immediately so later cancellation
+// or background kill never discards already completed items.
+{
+    JobHost.Fail = false;
+    GallerySaver.Fail = false;
+    try
+    {
+        // 1. Sequential 4 videos: each item is published before the next item starts.
+        {
+            var timeline = new List<string>();
+            var names = new List<string>();
+            JobHost.ClearReports();
+            AppDebug.ClearLogs();
+            GallerySaver.SaveOneHook = (src, displayName, video, ct) =>
+            {
+                Check(video, "video flag");
+                timeline.Add("save:" + src);
+                names.Add(displayName);
+                return Task.FromResult(new GallerySaver.PublishedItem(
+                    new GallerySaver.SavedMedia($"content://media/external/video/media/{names.Count}", "video/mp4", true),
+                    false, ""));
+            };
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    timeline.Add($"done:{i}");
+                    int pct = i + 1 >= 4 ? 99 : Math.Min(98, (i + 1) * 100 / 4);
+                    await publisher.PublishAsync($"v{i}.mp4", ct, i, 4, pct);
+                }
+                return (0, 0);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(JobHost.Live == 0 && !AppDebug.Active, "sequential scope cleanup");
+            Check(timeline.SequenceEqual(new[]
+            {
+                "done:0", "save:v0.mp4",
+                "done:1", "save:v1.mp4",
+                "done:2", "save:v2.mp4",
+                "done:3", "save:v3.mp4"
+            }), "each video saved immediately before next starts");
+            Check(names.Count == 4 &&
+                  names[0].EndsWith("_01.mp4") && names[1].EndsWith("_02.mp4") &&
+                  names[2].EndsWith("_03.mp4") && names[3].EndsWith("_04.mp4"),
+                  "sequential display names");
+            var pcts = JobHost.Reports.Select(r => r.Pct).ToArray();
+            Check(pcts.Contains(25) && pcts.Contains(50) && pcts.Contains(75) && pcts.Contains(99) && pcts.Last() == 100,
+                  "progress includes 25/50/75/99/100");
+            for (int i = 1; i < pcts.Length; i++) Check(pcts[i] >= pcts[i - 1], "progress monotonic");
+            Check(res.Done == 4 && res.Failed == 0 && res.Stopped == 0 && res.Outputs?.Count == 4 &&
+                  res.Message.Contains("已保存到手机相册"), "all 4 published");
+            Check(new SupportReminder().Complete(res, 4, 0) == 1, "support reminder counts full batch");
+            Check(AppDebug.Logs.Count >= 5 && AppDebug.Logs.All(LogPrivacy.IsSafe), "all streaming logs pass LogPrivacy");
+            Check(LogPrivacy.IsSafe(res.Message.Split('\n')[0]), "summary first line passes LogPrivacy");
+        }
+
+        // 2. First 3 saved, 4th canceled mid-run (#7 core scenario).
+        {
+            AppDebug.ClearLogs();
+            GallerySaver.SaveOneHook = (src, displayName, video, ct) =>
+                Task.FromResult(new GallerySaver.PublishedItem(
+                    new GallerySaver.SavedMedia($"content://media/external/video/media/{displayName}", "video/mp4", true),
+                    false, ""));
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                for (int i = 0; i < 3; i++)
+                    await publisher.PublishAsync($"v{i}.mp4", ct, i, 4, (i + 1) * 25);
+                stop.Cancel();
+                ct.ThrowIfCancellationRequested();
+                return (0, 0);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(JobHost.Live == 0 && !AppDebug.Active, "cancel scope cleanup");
+            Check(res.Done == 3 && res.Stopped == 1 && res.Failed == 0 && res.Outputs?.Count == 3,
+                  "3 saved outputs survive 4th cancel");
+            Check(res.Message.Contains("已保存 3 个") && res.Message.Contains("已保存到手机相册"),
+                  "cancel message reports saved count and gallery note");
+            Check(new SupportReminder().Complete(res, 4, 0) == 0, "support reminder skips canceled batch");
+        }
+
+        // 3. First 3 saved, 4th throws exception.
+        {
+            GallerySaver.SaveOneHook = (src, displayName, video, ct) =>
+                Task.FromResult(new GallerySaver.PublishedItem(
+                    new GallerySaver.SavedMedia($"content://media/external/video/media/{displayName}", "video/mp4", true),
+                    false, ""));
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                for (int i = 0; i < 3; i++)
+                    await publisher.PublishAsync($"v{i}.mp4", ct, i, 4, (i + 1) * 25);
+                throw new IOException("disk boom");
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(JobHost.Live == 0 && !AppDebug.Active, "failure scope cleanup");
+            Check(res.Done == 3 && res.Failed == 1 && res.Stopped == 0 && res.Outputs?.Count == 3,
+                  "3 saved outputs survive 4th exception");
+            Check(res.Message.Contains("已保存 3 个"), "failure message reports saved count");
+        }
+
+        // 4. First saved, cancel while 2nd is blocked inside SaveOneAsync.
+        {
+            int calls = 0;
+            var secondEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var secondRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            GallerySaver.SaveOneHook = async (src, displayName, video, ct) =>
+            {
+                int n = Interlocked.Increment(ref calls);
+                if (n == 2)
+                {
+                    secondEntered.SetResult();
+                    await secondRelease.Task.WaitAsync(ct);
+                }
+                return new GallerySaver.PublishedItem(
+                    new GallerySaver.SavedMedia($"content://media/external/video/media/{n}", "video/mp4", true),
+                    false, "");
+            };
+            using var stop = new CancellationTokenSource();
+            var run = MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("v0.mp4", ct, 0, 2, 50);
+                await publisher.PublishAsync("v1.mp4", ct, 1, 2, 99);
+                return (0, 0);
+            });
+            await secondEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            JobHost.Stop();
+            var res = await run.WaitAsync(TimeSpan.FromSeconds(3));
+            Check(JobHost.Live == 0 && !AppDebug.Active, "save-cancel scope cleanup");
+            Check(res.Done == 1 && res.Stopped == 1 && res.Outputs?.Count == 1 &&
+                  res.Outputs[0].Uri.EndsWith("/1"), "only 1st committed item returned when 2nd canceled mid-save");
+        }
+
+        // 5. Concurrent photo publishes out of order (NPU+GPU): serialized, unique names, ordered outputs.
+        {
+            int activeSaves = 0, maxConcurrent = 0;
+            var names = new List<string>();
+            var gate = new object();
+            var firstEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var firstRelease = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            GallerySaver.SaveOneHook = async (src, displayName, video, ct) =>
+            {
+                int cur = Interlocked.Increment(ref activeSaves);
+                int prev;
+                while (cur > (prev = Volatile.Read(ref maxConcurrent)))
+                    Interlocked.CompareExchange(ref maxConcurrent, cur, prev);
+                try
+                {
+                    if (src == "p3.png")
+                    {
+                        firstEntered.SetResult();
+                        await firstRelease.Task.WaitAsync(ct);
+                    }
+                    lock (gate) names.Add(displayName);
+                    return new GallerySaver.PublishedItem(
+                        new GallerySaver.SavedMedia($"content://media/images/{src}", "image/png", true),
+                        false, "");
+                }
+                finally { Interlocked.Decrement(ref activeSaves); }
+            };
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("图片放大", false, stop, async (publisher, ct) =>
+            {
+                var t3 = publisher.PublishAsync("p3.png", ct, 3, 4, null);
+                await firstEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                var t0 = publisher.PublishAsync("p0.png", ct, 0, 4, null);
+                await Task.Delay(30, ct);
+                firstRelease.SetResult();
+                await Task.WhenAll(t3, t0);
+                return (2, 0);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(maxConcurrent == 1, "concurrent photo saves strictly serialized");
+            Check(names.Count == 2 && names.Distinct().Count() == 2 &&
+                  names.Any(n => n.EndsWith("_04.png")) && names.Any(n => n.EndsWith("_01.png")),
+                  "unique slot-based photo filenames");
+            Check(res.Outputs?.Count == 2 &&
+                  res.Outputs[0].Uri.EndsWith("/p0.png") && res.Outputs[1].Uri.EndsWith("/p3.png"),
+                  "outputs ordered by original item index");
+        }
+
+        // 6. Unconfirmed index and private-directory fallback notes.
+        {
+            AppDebug.ClearLogs();
+            GallerySaver.SaveOneHook = (src, displayName, video, ct) =>
+                Task.FromResult(src == "pending.mp4"
+                    ? new GallerySaver.PublishedItem(new GallerySaver.SavedMedia("content://media/v/1", "video/mp4", false), true, "")
+                    : new GallerySaver.PublishedItem(new GallerySaver.SavedMedia("/storage/emulated/0/Android/data/app/fallback.mp4", "video/mp4", false), false, "/storage/emulated/0/Android/data/app"));
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("pending.mp4", ct, 0, 2, 50);
+                await publisher.PublishAsync("fallback.mp4", ct, 1, 2, 99);
+                return (0, 0);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(res.Message.Contains("1 个视频已保存，相册尚未确认收录。") &&
+                  res.Message.Contains("其中 1 个仅保存到应用目录") &&
+                  res.Message.Contains("可点「分享」直接发送视频"),
+                  "fallback and index-pending notes preserved");
+            Check(LogPrivacy.IsSafe(res.Message.Split('\n')[0]), "fallback summary first line safe");
+            Check(AppDebug.Logs.All(LogPrivacy.IsSafe), "fallback logs pass LogPrivacy");
+        }
+
+        // Cancel in the confirmation window, after the gallery transaction has already committed.
+        {
+            using var stop = new CancellationTokenSource();
+            GallerySaver.SaveOneHook = (src, name, video, ct) =>
+            {
+                stop.Cancel();
+                return Task.FromResult(new GallerySaver.PublishedItem(
+                    new GallerySaver.SavedMedia("content://media/v/1", "video/mp4", false), true, ""));
+            };
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("v0.mp4", ct, 0, 2, 50);
+                return (0, 1);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(res.Done == 1 && res.Outputs?.Count == 1 && res.Message.Contains("相册尚未确认收录"),
+                  "Committed video remains in the batch after confirmation is canceled");
+        }
+        foreach (bool realFailure in new[] { false, true })
+        {
+            AppDebug.ClearLogs();
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, (publisher, ct) =>
+            {
+                stop.Cancel();
+                if (realFailure) throw new IOException("provider failed");
+                throw new OperationCanceledException(ct);
+            }).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(res.Stopped == 1 && res.Failed == 0 &&
+                  AppDebug.Logs.Any(s => s.Contains("批次(取消中)")) == realFailure,
+                  "Only real failures racing with cancellation should generate an exception log");
+        }
+        // A late stop after the last committed row is not one extra stopped item.
+        GallerySaver.SaveOneHook = null;
+        foreach (bool unwind in new[] { false, true })
+        {
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("last.mp4", ct, 0, 1, 99);
+                stop.Cancel();
+                if (unwind) ct.ThrowIfCancellationRequested();
+                return (0, 0);
+            }, requested: 1).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(res.Done == 1 && res.Stopped == 0 && res.Failed == 0 && res.Outputs?.Count == 1 &&
+                  !res.Message.Contains("已停止") && !StopJobReceiver.LastResult.Contains("已停止"),
+                  "A committed final item wins over late cancellation");
+        }
+        foreach (bool unwind in new[] { false, true })
+        {
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("图片放大", false, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("first.png", ct, 0, 4, 25);
+                if (unwind) publisher.RecordFailure("图片处理失败");
+                stop.Cancel();
+                if (unwind) ct.ThrowIfCancellationRequested();
+                return (1, 2);
+            }, requested: 4).WaitAsync(TimeSpan.FromSeconds(3));
+            Check(res.Done == 1 && res.Failed == 1 && res.Stopped == 2 && res.Outputs?.Count == 1 &&
+                  res.Message.Contains("已保存 1 个") && StopJobReceiver.LastResult.Contains("停止 2 个"),
+                  "Normal queue returns and photo cancellation retain failures and all stopped items");
+        }
+        {
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("图片放大", false, stop, (publisher, ct) =>
+            {
+                publisher.RecordFailure("图片尺寸不可用");
+                publisher.RecordFailure("写入失败");
+                return Task.FromResult((publisher.FailedCount, 0));
+            }, requested: 2);
+            Check(res.Done == 0 && res.Failed == 2 && res.Stopped == 0 &&
+                  res.Message.Contains("图片尺寸不可用") && !StopJobReceiver.LastResult.Contains("图片尺寸不可用"),
+                  "All failures counted with the first reason available only in the foreground");
+        }
+        {
+            using var stop = new CancellationTokenSource();
+            var res = await MediaBatch.Start("图片放大", false, stop, async (publisher, ct) =>
+            {
+                await publisher.PublishAsync("last.png", ct, 0, 1, 99);
+                throw new IOException("收尾检查异常");
+            }, requested: 1);
+            Check(res.Done == 1 && res.Failed == 0 && res.Stopped == 0 && res.Outputs?.Count == 1 &&
+                  res.Message.Contains("收尾检查异常") && !StopJobReceiver.LastResult.Contains("收尾检查异常"),
+                  "An exception after all commits cannot invent a failed item");
+        }
+        foreach (bool legacy in new[] { false, true })
+        {
+            using var stop = new CancellationTokenSource();
+            AppDebug.ClearLogs();
+            const string providerError = "无法读取 content://provider/private/photo.jpg";
+            var res = legacy
+                ? await MediaBatch.Start("图片放大", false, stop, ct => throw new IOException(providerError))
+                : await MediaBatch.Start("图片放大", false, stop, (publisher, ct) => throw new IOException(providerError));
+            Check(res.Message.Contains("无法读取") && res.Failed == 1 &&
+                  StopJobReceiver.LastResult.Contains("失败") && !StopJobReceiver.LastResult.Contains("无法读取") &&
+                  LogPrivacy.IsSafe(StopJobReceiver.LastResult) && AppDebug.Logs.All(LogPrivacy.IsSafe),
+                  "Provider exceptions reach neither completion notifications nor summary logs");
+        }
+        {
+            JobHost.ClearReports();
+            var progress = new MediaBatch.PhotoProgress(2);
+            progress.Compute(0, 99, "保存…");
+            progress.Compute(0, 100, "完成");
+            progress.Saving(0);
+            progress.Compute(1, 100, "完成");
+            progress.Saving(1);
+            Check(JobHost.Reports.All(r => r.Pct < 100 && !r.Text.Contains("完成")) &&
+                  JobHost.Reports.Last().Text.Contains("正在保存到相册"),
+                  "Local 100% cannot suppress a pending gallery stage");
+            progress.Finish(0, saved: true);
+            Check(JobHost.Reports.Last().Text == "1/2  正在保存到相册",
+                  "The other worker is still publishing after one commit");
+            progress.Finish(1, saved: false);
+            Check(JobHost.Reports.Last().Text == "2/2  处理失败" &&
+                  JobHost.Reports.Select(r => r.Pct).SequenceEqual(JobHost.Reports.Select(r => r.Pct).Order()),
+                  "Failed publication is not reported as saved and progress never regresses");
+            JobHost.ClearReports();
+            var parallel = new MediaBatch.PhotoProgress(8);
+            await Task.WhenAll(Enumerable.Range(0, 8).Select(i => Task.Run(() =>
+            {
+                parallel.Compute(i, 100, "完成");
+                parallel.Saving(i);
+                parallel.Finish(i, saved: true);
+            })));
+            Check(JobHost.Reports.Count == 16 && JobHost.Reports.Last() == (99, "8/8  已保存") &&
+                  JobHost.Reports.Select(r => r.Pct).SequenceEqual(JobHost.Reports.Select(r => r.Pct).Order()),
+                  "Parallel item counts advance exactly once, leaving 100% for the batch");
+        }
+        {
+            string scratchDir = Directory.CreateTempSubdirectory("alh-publish-").FullName;
+            try
+            {
+                using var stop = new CancellationTokenSource();
+                string input = Path.Combine(scratchDir, "original.mp4");
+                string output = Path.Combine(scratchDir, "vidout_test.mp4");
+                string saved = Path.Combine(scratchDir, "published.mp4");
+                File.WriteAllText(input, "sample");
+                GallerySaver.SaveOneHook = (src, name, video, ct) =>
+                {
+                    if (name.EndsWith("_01.mp4")) throw new IOException("write failed");
+                    if (name.EndsWith("_03.mp4")) { stop.Cancel(); ct.ThrowIfCancellationRequested(); }
+                    File.Copy(src, saved);
+                    return Task.FromResult(new GallerySaver.PublishedItem(
+                        new GallerySaver.SavedMedia(saved, "video/mp4", false), false, scratchDir));
+                };
+                var res = await MediaBatch.Start("视频补帧", true, stop, async (publisher, ct) =>
+                {
+                    for (int i = 0; i < 3; i++)
+                    {
+                        // Copy without overwrite verifies cleanup before the next item.
+                        File.Copy(input, output);
+                        using var temporary = new MediaBatch.TemporaryOutput(output);
+                        try { await publisher.PublishAsync(output, ct, i, 3); }
+                        catch (IOException ex) { publisher.RecordFailure(ex.Message); }
+                    }
+                    return (publisher.FailedCount, 0);
+                }, requested: 3).WaitAsync(TimeSpan.FromSeconds(3));
+                Check(res.Done == 1 && res.Failed == 1 && res.Stopped == 1 && !File.Exists(output) &&
+                      File.ReadAllText(input) == "sample" && File.ReadAllText(saved) == "sample" &&
+                      !StopJobReceiver.LastResult.Contains(scratchDir),
+                      "Success, failure and cancellation release only generated scratch before the next item");
+            }
+            finally
+            {
+                GallerySaver.SaveOneHook = null;
+                Directory.Delete(scratchDir, true);
+            }
+        }
+        // Source contract checks for all callers and queue ordering.
+        {
+            string queueSrc = Service("VideoJobQueue");
+            int onCompletedIdx = queueSrc.IndexOf("await batch!.OnCompleted!(", StringComparison.Ordinal);
+            int completedStateIdx = queueSrc.IndexOf("videoJob.State = VideoJobState.Completed;", StringComparison.Ordinal);
+            Check(onCompletedIdx > 0 && completedStateIdx > onCompletedIdx,
+                  "VideoJobQueue invokes OnCompleted before marking Completed");
+            string finishing = queueSrc[onCompletedIdx..completedStateIdx];
+            int noPublication = finishing.IndexOf("if (readyForSave == null)", StringComparison.Ordinal);
+            Check(noPublication > 0 && finishing.IndexOf("VideoJobState.Canceling", StringComparison.Ordinal) > noPublication &&
+                  finishing.IndexOf("ThrowIfCancellationRequested()", StringComparison.Ordinal) > noPublication &&
+                  queueSrc[..onCompletedIdx].Contains("if (videoJob.State == VideoJobState.Canceling) throw"),
+                  "Queue respects cancellation before publication and preserves committed state after it");
+            Check(endpoint.Contains("publisher.PublishAsync(") &&
+                  endpoint.Contains("using var temporary = new MediaBatch.TemporaryOutput(outputPaths[idx])") &&
+                  endpoint.Contains("using var temporary = new MediaBatch.TemporaryOutput(output)") &&
+                  endpoint.Contains("using var temporary = new MediaBatch.TemporaryOutput(job.OutputPath)") &&
+                  endpoint.Contains("new MediaBatch.PhotoProgress(paths.Count)") &&
+                  endpoint.Contains("requested: p.GetProperty(\"files\").GetArrayLength()"),
+                  "FlutterEndpoint owns every temporary output through the end of its item");
+            Check(video.Contains("publisher.PublishAsync(") && photo.Contains("publisher.PublishAsync(") &&
+                  video.IndexOf("File.Delete(job.OutputPath)", StringComparison.Ordinal) > video.IndexOf("publisher.PublishAsync(", StringComparison.Ordinal) &&
+                  photo.Contains("JobHost.Msg.Contains(\"正在保存到相册\""),
+                  "MAUI removes temporary video after publishing and recognizes indexed save messages");
+        }
+
+        Console.WriteLine("PASS issue #7 immediate per-item gallery publishing, cancellation, serialization, privacy and source contracts");
+    }
+    finally
+    {
+        GallerySaver.SaveOneHook = null;
+        JobHost.Fail = false;
+        GallerySaver.Fail = false;
+        JobHost.ClearReports();
+        AppDebug.ClearLogs();
+    }
+}
+// 1.2.4 MT6891 field log fixes:
+// - Inflated ROM low-memory threshold must not zero out usable memory on 6GB phones.
+// - Legacy MediaTek / Android < 13 NPU gate and version-scoped persistent crash block.
+// - Persistable OPEN_DOCUMENT read grants and friendly SecurityException error message.
+{
+    const long m = InferenceMemoryPolicy.MiB;
+    long total6g = 5508L * m;
+    long reserve6g = Math.Clamp(total6g / 32, 96L * m, 256L * m);
+    long maxThr6g = Math.Clamp(total6g / 8, 256L * m, 640L * m);
+    Check(maxThr6g == 640L * m, "6GB inflated threshold cap");
+
+    long usable1480 = InferenceMemoryPolicy.Usable(1480L * m, 1253L * m, false, total6g);
+    Check(usable1480 == 1480L * m - 640L * m - reserve6g && usable1480 > 667L * m,
+          "MT6891 1480MB avail keeps healthy usable budget");
+    var plan2x = PhotoSizePolicy.Plan(1920, 1080, 2, PhotoSizePolicy.Budget(usable1480, true));
+    Check(plan2x.W == 3840 && plan2x.H == 2160 && !plan2x.Limited,
+          "1920x1080 2x fits without downscaling under healthy usable budget");
+
+    long usable1170Low = InferenceMemoryPolicy.Usable(1170L * m, 1253L * m, true, total6g);
+    Check(usable1170Low == (1170L * m - 640L * m - reserve6g) / 2 &&
+          usable1170Low >= 79L * m && usable1170Low < 473L * m,
+          "Inflated-threshold low-memory flag halves headroom safely");
+    Check(InferenceMemoryPolicy.Usable(750L * m, 1253L * m, true, total6g) == 0,
+          "Genuine low memory still returns 0");
+    Check(InferenceMemoryPolicy.Usable(4096L * m, 256L * m, true, 8192L * m) == 0,
+          "Normal threshold low memory still returns 0");
+    Check(InferenceMemoryPolicy.Usable(1024L * m, 256L * m, false, 0) == 672L * m,
+          "total=0 boundary remains safe");
+
+    Check(!NpuPolicy.IsMediaTekLiteRtEligible(31, "Mediatek MT6991", "mtk") &&
+          !NpuPolicy.IsMediaTekLiteRtEligible(32, "Mediatek MT6991", "mtk"),
+          "Android < 13 blocks MediaTek LiteRT-NPU");
+    foreach (var legacy in new[] { "MT6891", "MT6893", "MT6889", "MT6885", "MT6873", "MT6877", "MT6853", "MT6833" })
+    {
+        Check(!NpuPolicy.IsMediaTekLiteRtEligible(33, "Mediatek " + legacy, "mtk"),
+              "Legacy Dimensity SoC blocked even on API 33+: " + legacy);
+    }
+    foreach (var modern in new[] { "MT6983", "MT6989", "MT6991", "MT6993" })
+    {
+        Check(NpuPolicy.IsMediaTekLiteRtEligible(33, "Mediatek " + modern, "mtk") &&
+              NpuPolicy.IsMediaTekLiteRtEligible(35, "Mediatek " + modern, "mtk"),
+              "Modern Dimensity flagship allowed on API 33+: " + modern);
+    }
+
+    long t0 = 1_700_000_000L;
+    Check(NpuPolicy.IsCrashBlocked(t0, "1.2.4+78", t0 + 60, "1.2.4+78") &&
+          !NpuPolicy.IsCrashBlocked(t0, "1.2.4+78", t0 + 60, "1.2.5+79") &&
+          !NpuPolicy.IsCrashBlocked(t0, "1.2.4+78", t0 + NpuPolicy.CrashCooldownSeconds, "1.2.4+78") &&
+          !NpuPolicy.IsCrashBlocked(t0, "1.2.4+78", t0 - 1, "1.2.4+78") &&
+          !NpuPolicy.IsCrashBlocked(0, "1.2.4+78", t0, "1.2.4+78"),
+          "Version-scoped persistent NPU crash block TTL and reset rules");
+
+    string litert = File.ReadAllText(Path.Combine("ALHProMobile", "Native", "npu", "alh_npu_litert.c"));
+    string ort = File.ReadAllText(Path.Combine("ALHProMobile", "Native", "npu", "alh_npu_ort.c"));
+    int probeGate = ort.IndexOf("if (alh_npu_mtk_blocked())", StringComparison.Ordinal);
+    Check(probeGate > 0 && probeGate < ort.IndexOf("if (probe_qnn_htp(", StringComparison.Ordinal) &&
+          probeGate < ort.IndexOf("if (probe_nnapi_accelerator(", StringComparison.Ordinal) &&
+          ort.LastIndexOf("alh_npu_mtk_blocked()", StringComparison.Ordinal) > ort.LastIndexOf("void* alh_npu_session_create_ex(", StringComparison.Ordinal),
+          "Native MediaTek gate protects both probing and direct session creation");
+    string upscSvc = Service("UpscaleService");
+    string javaHome = File.ReadAllText(Path.Combine("flutter_ui", "android", "FlutterHome.java"));
+    Check(litert.Contains("android_get_device_api_level()") && litert.Contains("MT6891"),
+          "alh_npu_litert.c enforces API >= 33 and legacy Dimensity blocklist");
+    var prefs = Microsoft.Maui.Storage.Preferences.Default;
+    const string marker = "upscale_npu_inflight_";
+    long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    prefs.Set(marker + "legacy", now - 2 * 86400);
+    Check(UpscaleNpuWatch.CheckBlocked("legacy", out var recovered) && recovered &&
+          prefs.Get("upscale_npu_crash_block_at", 0L) == now - 2 * 86400 &&
+          UpscaleNpuWatch.CheckBlocked("other", out recovered) && !recovered, "Late restart does not lose or renew NPU cooldown");
+    prefs.Set(marker + "a", now);
+    prefs.Set(marker + "b", now);
+    UpscaleNpuWatch.ClearCrashBlock();
+    Check(!UpscaleNpuWatch.CheckBlocked("a", out _) && !UpscaleNpuWatch.CheckBlocked("b", out _),
+          "Reset invalidates outstanding markers for all models");
+    string scope;
+    using (var active = new UpscaleNpuWatch("new"))
+    {
+        using (new UpscaleNpuWatch("new")) { }
+        scope = prefs.Get(marker + "new_scope", "");
+        Check(scope.Length > 0 && prefs.Get(marker + "new", 0L) > 0 && !UpscaleNpuWatch.CheckBlocked("new", out _),
+              "Nested live NPU users do not trigger recovery");
+    }
+    Check(prefs.Get(marker + "new", 0L) == 0 && prefs.Get(marker + "new_scope", "") == "", "Clean disposal clears NPU markers");
+    void SimulateCrash(string name)
+    {
+        prefs.Set(marker + name, now);
+        prefs.Set(marker + name + "_scope", scope);
+    }
+    SimulateCrash("again");
+    Check(UpscaleNpuWatch.CheckBlocked("again", out recovered) && recovered && UpscaleNpuWatch.IsCrashBlocked(),
+          "A fresh interruption in the reset second is protected");
+    SimulateCrash("oldVersion");
+    var info = Microsoft.Maui.ApplicationModel.AppInfo.Current;
+    string build = info.BuildString;
+    try
+    {
+        info.BuildString = "next";
+        Check(!UpscaleNpuWatch.IsCrashBlocked() && !UpscaleNpuWatch.CheckBlocked("oldVersion", out _),
+              "Upgrading invalidates both recovered and outstanding NPU markers");
+    }
+    finally { info.BuildString = build; }
+    SimulateCrash("oldReset");
+    UpscaleNpuWatch.ClearCrashBlock();
+    Check(!UpscaleNpuWatch.CheckBlocked("oldReset", out _), "Reset invalidates scoped markers");
+    Console.WriteLine("PASS NPU interruption recovery, seven-day expiry, immediate reset, nested runs and upgrade");
+    Check(upscSvc.Contains("UpscaleNpuWatch.CheckBlocked(") &&
+          upscSvc.Contains("UpscaleNpuWatch.ClearCrashBlock()"),
+          "UpscaleService consults and resets persistent NPU crash block");
+    Check(javaHome.Contains("FLAG_GRANT_PERSISTABLE_URI_PERMISSION") &&
+          javaHome.Contains("takePersistableUriPermission") &&
+          javaHome.Contains("releasePersistableUriPermission"),
+          "FlutterHome persists and prunes OPEN_DOCUMENT read grants");
+    int copy = endpoint.IndexOf("await BatchLifetime.CopyAsync(stream, dest", StringComparison.Ordinal);
+    int log = endpoint.IndexOf("AppDebug.ExportLog(stream", StringComparison.Ordinal);
+    Check(copy > 0 && log > 0 &&
+          endpoint[copy..endpoint.IndexOf("paths.Add(path)", copy, StringComparison.Ordinal)].Contains("catch (Java.Lang.SecurityException)") &&
+          endpoint[log..endpoint.IndexOf("return true;", log, StringComparison.Ordinal)].Contains("日志保存位置访问权限已失效") &&
+          endpoint.Contains("所选素材访问权限已失效，请重新选择") &&
+          endpoint.Contains("!UpscaleNpuWatch.IsCrashBlocked()"),
+          "FlutterEndpoint maps SecurityException cleanly and respects crash block on warmup");
+    Check(javaHome.Contains("pendingReads.remove(target)") && javaHome.Contains("budget - newCount") &&
+          javaHome.Contains("remaining >= budget") && javaHome.Contains("keep.contains(target)") &&
+          javaHome.Contains("picker.get(\"keep\")") && javaHome.Contains("!Boolean.TRUE.equals(picker.get(\"busy\"))") &&
+          javaHome.Contains("persistReadPermissions(resolver, valid, picker)"),
+          "URI pruning protects active batches, other tabs and distinct new selections within budget");
+    foreach (var line in new[]
+    {
+        "[内存预算] 图片解码 需 79MB，当前可用预算 55MB",
+        "上次超分在等待 NPU 时中断，本版本自动模式已停用 NPU（可在设置中重置推理测速缓存后重试），改用 GPU/CPU。",
+        "本版本 NPU 曾发生异常中断，自动模式跳过 NPU，改用 GPU/CPU",
+        "所选素材访问权限已失效，请重新选择"
+    })
+    {
+        Check(LogPrivacy.IsSafe(line), "New diagnostic line passes LogPrivacy: " + line);
+    }
+    Console.WriteLine("PASS 1.2.4 MT6891 fixes: inflated memory threshold, NPU API/SoC gate, persistent crash block, URI grants");
 }
 await AdaptivePerformanceTests.Run();
 sealed class Lease(int number,Action release,Action duplicate): IDisposable

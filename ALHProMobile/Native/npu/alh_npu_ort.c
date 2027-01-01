@@ -417,6 +417,11 @@ ALH_NPU_EXPORT int alh_npu_probe_ex(const char* native_lib_dir, int* out_kind, c
         alh_npu_set_msg(info_buf, info_cap, "nativeLibraryDir 为空");
         return 0;
     }
+    // 在加载任何厂商插件前拦截，避免 LiteRT 探测失败后继续尝试 NNAPI。
+    if (alh_npu_mtk_blocked()) {
+        alh_npu_set_msg(info_buf, info_cap, "旧天玑或 Android 12 及以下联发科平台已禁用 NPU");
+        return 0;
+    }
     char err_qnn[128] = "";
     char err_mtk[160] = "";
     char err_tensor[128] = "";
@@ -760,6 +765,11 @@ ALH_NPU_EXPORT void* alh_npu_session_create_ex(
     int perf_mode,
     char* err_buf,
     int err_cap) {
+    if ((backend_kind == ALH_NPU_MEDIATEK_LITERT || backend_kind == ALH_NPU_NNAPI_ACCELERATOR) &&
+        alh_npu_mtk_blocked()) {
+        alh_npu_set_msg(err_buf, err_cap, "当前联发科平台已禁用 NPU");
+        return NULL;
+    }
     switch (backend_kind) {
         case ALH_NPU_QNN_HTP:
             return create_qnn_session(native_lib_dir, model_path, cache_path, perf_mode, err_buf, err_cap);
