@@ -212,11 +212,26 @@ internal static partial class RegressionMatrix
             if (channels >= 6) samples[channels * 2 + 3] = short.MaxValue;
             Array.Fill(samples, short.MaxValue, channels * 3, channels);
             byte[] data = MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
-            AudioPolicy.Downmix(data, 4, channels, 2);
+            // 只有声道布局明确标记了低频通道，才期待第 4 路静音。
+            AudioPolicy.Downmix(data, 4, channels, 2, channels switch
+            {
+                6 => [1, 2, 3, 4, 5, 6],
+                8 => [1, 2, 3, 4, 5, 6, 33, 34],
+                _ => null
+            });
             var mixed = MemoryMarshal.Cast<byte, short>(data);
             Require(mixed[0] > 0 && mixed[1] == 0 && mixed[2] == 0 && mixed[3] < 0 &&
                     mixed[4] == 0 && mixed[5] == 0 && mixed[6] >= 32766 && mixed[7] >= 32766,
                     $"channel or level regression for {channels} inputs");
+            if (channels >= 6)
+            {
+                var unlabeled = MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
+                AudioPolicy.Downmix(unlabeled, 4, channels, 2);
+                var fallback = MemoryMarshal.Cast<byte, short>(unlabeled);
+                Require(fallback[4] > 0 && fallback[4] == fallback[5] &&
+                        fallback[6] >= 32766 && fallback[7] >= 32766,
+                        $"unlabeled channel or level regression for {channels} inputs");
+            }
             data = MemoryMarshal.AsBytes(samples.AsSpan()).ToArray();
             AudioPolicy.Downmix(data, 4, channels, 1);
             mixed = MemoryMarshal.Cast<byte, short>(data);

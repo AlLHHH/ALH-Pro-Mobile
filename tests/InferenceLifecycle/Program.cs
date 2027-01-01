@@ -209,7 +209,7 @@ try { AudioPolicy.AacConfig(12345, 2); throw new Exception("unrepresentable rate
 catch (IOException) { }
 byte[] surround = new byte[24];
 Buffer.BlockCopy(new short[] {0,0,30000,0,0,0, 0,0,0,30000,0,0}, 0, surround, 0, 24);
-AudioPolicy.Downmix(surround, 2, 6, 2);
+AudioPolicy.Downmix(surround, 2, 6, 2, [1, 2, 3, 4, 5, 6]);
 Check(BitConverter.ToInt16(surround, 0) > 8000 &&
     BitConverter.ToInt16(surround, 0) == BitConverter.ToInt16(surround, 2) &&
     BitConverter.ToInt32(surround, 4) == 0, "Center voice preserved, LFE excluded");

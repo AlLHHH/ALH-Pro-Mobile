@@ -62,11 +62,7 @@ public static class MediaFrameIO
 
 		private List<long>? _pts;
 
-		private int _retrieverTotal;
-
 		private int _srcIndex;
-
-		private bool _byIndex;
 
 		private int _produced;
 
@@ -301,6 +297,7 @@ public static class MediaFrameIO
 			{
 			}
 			ReleaseRetriever(_retriever);
+			_pts = null;
 			_linearScratch = null;
 			_codec = null;
 			_ex = null;
@@ -574,18 +571,29 @@ public static class MediaFrameIO
 
 		private void GrabRetriever(string frameDir, int maxFrames, IProgress<(int pct, string msg)>? progress, int pctBase, int pctRange, CancellationToken ct, List<BatchFrame> list)
 		{
-			int retrieverTotal = _retrieverTotal;
-			bool flag = OperatingSystem.IsAndroidVersionAtLeast(28);
+			// The first batch supplies the job token, including when the codec
+			// fails before returning its first frame.
+			bool byIndex = OperatingSystem.IsAndroidVersionAtLeast(28);
+			if (_pts == null)
+			{
+				ct.ThrowIfCancellationRequested();
+				int declared = 0;
+				if (byIndex) int.TryParse(_retriever.ExtractMetadata(MetadataKey.VideoFrameCount), out declared);
+				_pts = ReadSortedPts(_videoPath, ct: ct, declaredFrames: declared);
+				TotalFrames = _pts.Count;
+				AppDebug.LogD($"逐帧抓取模式: {TotalFrames} 个 PTS (fps≈{_fpsHint:0.#}, " + (byIndex ? "逐帧精确 GetFrameAtIndex" : "GetFrameAtTime(Closest)") + ")");
+			}
+			int retrieverTotal = _pts.Count;
 			while (list.Count < maxFrames && _srcIndex < retrieverTotal)
 			{
 				ct.ThrowIfCancellationRequested();
 				JobPause.Wait(ct);
 				int num = _srcIndex++;
-				long num2 = ((_pts != null && _pts.Count > num) ? _pts[num] : ((long)Math.Round((double)num * 1000000.0 / _fpsHint)));
+				long num2 = _pts[num];
 				Bitmap bitmap = null;
 				try
 				{
-					if (flag && _byIndex)
+					if (byIndex)
 					{
 						try
 						{
@@ -605,11 +613,7 @@ public static class MediaFrameIO
 				{
 					AppDebug.Log($"⚠ 第 {num} 帧取图失败: {ex.Message}");
 				}
-				if (bitmap == null)
-				{
-					if (MemoryMode) throw new InvalidOperationException($"第 {num} 帧抓取失败");
-					continue;
-				}
+				if (bitmap == null) throw new InvalidOperationException($"第 {num} 帧抓取失败");
 				using (bitmap)
 				{
 					if (MemoryMode)
@@ -666,8 +670,6 @@ public static class MediaFrameIO
 
 		private void InitializeRetriever()
 		{
-			double num = (double)ProbeDurationMs(_videoPath) / 1000.0;
-			_pts = ReadSortedPts(_videoPath);
 			_retriever = new MediaMetadataRetriever();
 			_retriever.SetDataSource(_videoPath);
 			if (int.TryParse(_retriever.ExtractMetadata(MetadataKey.VideoRotation), out var rotation))
@@ -677,20 +679,7 @@ public static class MediaFrameIO
 				ProbeSize(_videoPath, out var trackDuration);
 				TrackDurationUs = trackDuration;
 			}
-			bool flag = (_byIndex = OperatingSystem.IsAndroidVersionAtLeast(28));
-			int result = 0;
-			if (flag)
-			{
-				string text = _retriever.ExtractMetadata(MetadataKey.VideoFrameCount);
-				if (text != null)
-				{
-					int.TryParse(text, out result);
-				}
-			}
-			_retrieverTotal = ((result > 0) ? result : ((_pts.Count > 1) ? _pts.Count : Math.Max(1, (int)Math.Round(num * _fpsHint))));
-			TotalFrames = _retrieverTotal;
 			SequentialMode = false;
-			AppDebug.LogD($"逐帧抓取模式: {num:0.#}s, 样本 {_pts.Count} 个 PTS, 帧数 {_retrieverTotal} (fps≈{_fpsHint:0.#}, " + (_byIndex ? "逐帧精确 GetFrameAtIndex" : "GetFrameAtTime(Closest)") + ")");
 		}
 
 		private void LogCodecStats()
@@ -2547,58 +2536,35 @@ public static class MediaFrameIO
 		public void Dispose() => ReleaseExtractor(Value);
 	}
 
-	public static List<long> ReadSortedPts(string videoPath, int maxSamples = 100000)
+	public static List<long> ReadSortedPts(string videoPath, int maxSamples = FrameTimebase.MaxRetrieverSamples,
+		CancellationToken ct = default, int declaredFrames = 0)
 	{
-		List<long> list = new List<long>();
-		try
+		return FrameTimebase.CollectRetrieverPts(Samples(), declaredFrames, ct, maxSamples);
+
+		IEnumerable<long> Samples()
 		{
 			using var owner = new ExtractorOwner();
 			var mediaExtractor = owner.Value;
 			mediaExtractor.SetDataSource(videoPath);
-			int num = -1;
+			int video = -1;
 			for (int i = 0; i < mediaExtractor.TrackCount; i++)
 			{
-				try
-				{
-					using var track = mediaExtractor.GetTrackFormat(i);
-					string @string = track.GetString("mime");
-					if (@string != null && @string.StartsWith("video/"))
-					{
-						num = i;
-						break;
-					}
-				}
-				catch
-				{
-				}
+				ct.ThrowIfCancellationRequested();
+				using var track = mediaExtractor.GetTrackFormat(i);
+				if (track.GetString("mime")?.StartsWith("video/") != true) continue;
+				video = i;
+				break;
 			}
-			if (num < 0)
+			if (video < 0) throw new IOException("逐帧抓取找不到视频轨。");
+			mediaExtractor.SelectTrack(video);
+			do
 			{
-				return list;
-			}
-			mediaExtractor.SelectTrack(num);
-			for (int j = 0; j < maxSamples && mediaExtractor.SampleTrackIndex >= 0; j++)
-			{
-				long sampleTime = mediaExtractor.SampleTime;
-				if (sampleTime >= 0)
-				{
-					list.Add(sampleTime);
-				}
-				if (!mediaExtractor.Advance()) break;
-			}
+				JobPause.Wait(ct);
+				if (mediaExtractor.SampleTrackIndex != video) throw new IOException("无法读取视频帧时间戳。");
+				yield return mediaExtractor.SampleTime;
+			} while (mediaExtractor.Advance());
+			if (mediaExtractor.SampleTrackIndex >= 0) throw new IOException("视频时间戳读取提前中断。");
 		}
-		catch
-		{
-		}
-		list.Sort();
-		for (int num2 = list.Count - 1; num2 > 0; num2--)
-		{
-			if (list[num2] == list[num2 - 1])
-			{
-				list.RemoveAt(num2);
-			}
-		}
-		return list;
 	}
 
 	public static List<double> SampleFrameDeltasUs(string videoPath, int windows = 8, int perWindow = 40)

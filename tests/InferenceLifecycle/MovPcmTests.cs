@@ -62,8 +62,51 @@ internal static class MovPcmTests
         return Join(Box("mdat", data), Box("moov", other < 0 ? secondary : [], Track(12, table), other > 0 ? secondary : []));
     }
 
+    static void RetrieverTimeline(Action<bool, string> check)
+    {
+        var pts = FrameTimebase.CollectRetrieverPts(
+            Enumerable.Range(0, 120000).Select(i => i * 1000000L / 30), 0, default);
+        check(pts.Count == 120000 && pts[100000] == 3333333333L && pts[^1] == 3999966666L &&
+              FrameTimebase.TrackTail(4000000000L, pts[0], pts[^1], 0) < .034,
+              "Retriever without frame count must retain timestamps after frame 100000");
+        check(FrameTimebase.CollectRetrieverPts([0, 80, 40], 3, default, 3).SequenceEqual([0L, 40L, 80L]),
+              "Exact index limit is valid at EOF, including reordered frames");
+        static IEnumerable<long> Broken()
+        {
+            yield return 0;
+            yield return 40;
+            throw new IOException("read failed");
+        }
+        void Reject(IEnumerable<long> input, int declared = 0)
+        {
+            try { FrameTimebase.CollectRetrieverPts(input, declared, default, 3); }
+            catch (IOException) { return; }
+            throw new Exception("Incomplete retriever index accepted");
+        }
+        Reject([0, 40, 80, 120]);
+        Reject([0, 40], 3);
+        Reject([]);
+        Reject(Broken());
+        using var stop = new CancellationTokenSource();
+        IEnumerable<long> Interrupted()
+        {
+            yield return 0;
+            stop.Cancel();
+            yield return 40;
+            throw new Exception("Timestamp scan continued after cancellation");
+        }
+        try
+        {
+            FrameTimebase.CollectRetrieverPts(Interrupted(), 0, stop.Token);
+            throw new Exception("Cancelled scan returned a partial index");
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        Console.WriteLine("PASS retriever long timeline, bounded index, early EOF, read errors and cancellation");
+    }
+
     public static void Run(Action<bool,string> check)
     {
+        RetrieverTimeline(check);
         foreach (var codec in new[] { "c2.android.aac.encoder", "OMX.google.aac.encoder", "c2.mtk.aac.encoder" })
         {
             string line = $"AAC {AudioPolicy.SafeCodecLabel(codec)} · 输入 48000 帧，延迟 2048 帧，收尾 2176 帧";
@@ -91,24 +134,37 @@ internal static class MovPcmTests
               AudioPolicy.CopyPacketTime(64000, 50000, -7333, out _) == 14000 &&
               AudioPolicy.CopyPacketTime(64000, 50000, 14000, out bool fixedPts) == 14001 && fixedPts,
               "AAC keeps one origin, accepts bounded preroll and never promotes it to zero");
-        foreach (int channels in new[] {5, 7})
+        foreach (int channels in new[] {5, 6, 7, 8})
         {
-            (short left, short right) Mix(int position)
+            (short left, short right) Mix(int position, int[]? labels = null)
             {
                 byte[] data = new byte[channels * 2];
                 for (int i = 0; i < channels; ++i)
                     if (position == i || position < 0)
                         BinaryPrimitives.WriteInt16LittleEndian(data.AsSpan(2 * i), short.MaxValue);
-                AudioPolicy.Downmix(data, 1, channels, 2);
+                AudioPolicy.Downmix(data, 1, channels, 2, labels);
                 return (BinaryPrimitives.ReadInt16LittleEndian(data), BinaryPrimitives.ReadInt16LittleEndian(data.AsSpan(2)));
             }
             int ls = channels == 5 ? 3 : 4;
             check(Mix(ls) is (> 0, 0) && Mix(ls + 1) is (0, > 0) && Mix(-1) is (>= 32766, >= 32766),
                   $"Surround placement and full-scale stereo gain for {channels} channels");
-            if (channels == 7) check(Mix(3) == (0, 0) && Mix(6).left > 0 && Mix(6).left == Mix(6).right,
-                  "6.1 LFE excluded and rear centre split equally");
+            if (channels >= 6)
+            {
+                var fourth = Mix(3);
+                check(fourth.left > 0 && fourth.left == fourth.right && fourth.left < Mix(2).left,
+                      $"Unknown {channels}-channel layout retains a quieter fourth channel on both sides");
+                int[] layout = channels switch
+                {
+                    6 => [1, 2, 3, 4, 5, 6],
+                    7 => [1, 2, 3, 4, 5, 6, 9],
+                    _ => [1, 2, 3, 4, 5, 6, 33, 34]
+                };
+                check(Mix(3, layout) == (0, 0), $"Declared LFE excluded for {channels} channels");
+            }
+            if (channels == 7) check(Mix(6).left > 0 && Mix(6).left == Mix(6).right,
+                  "6.1 rear centre split equally");
         }
-        Console.WriteLine("PASS AAC diagnostics, raw PCM layout safeguards and 5/7 channel routing");
+        Console.WriteLine("PASS AAC diagnostics, raw PCM layout safeguards and 5–8 channel routing");
         // 96 kHz, odd-length chunks, low tone left, ultrasonic tone right.
         // A naïve 2:1 drop would turn 36 kHz into a loud 12 kHz whistle.
         var filtered = new List<short>();

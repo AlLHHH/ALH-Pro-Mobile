@@ -244,6 +244,23 @@ void main() {
     expect(d.showChanges, isFalse);
     expect(find.byType(UpdateDialog), findsNothing);
   });
+  testWidgets('1.2.6 explains Kirin fallback and pause limits', (t) async {
+    final notes = installedNotes('1.2.6');
+    expect(previewText(notes), startsWith('麒麟设备兼容性'));
+    expect(notes, contains('所有 Android 版本都会跳过 NPU 检测'));
+    expect(notes, contains('未完成的任务需重新处理'));
+    expect(stable('v1.2.6').newerThan('1.2.5'), isTrue);
+    expect(stable('v1.2.6').newerThan('1.2.6'), isFalse);
+    final d = UpdateDevice()
+      ..version = '1.2.6'
+      ..showChanges = true
+      ..release = stable('v1.2.5');
+    await launch(t, d);
+    expect(find.text('更新详情  1.2.6'), findsOneWidget);
+    await tap(t, '知道了');
+    expect(d.showChanges, isFalse);
+  });
+
   testWidgets('1.2.5 shows the installed batch and audio changes', (t) async {
     final notes = installedNotes('1.2.5');
     expect(previewText(notes), startsWith('批量保存与视频声音'));

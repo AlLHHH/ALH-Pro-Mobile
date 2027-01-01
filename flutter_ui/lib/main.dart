@@ -20,7 +20,7 @@ import 'support_dialog.dart';
 import 'settings_help.dart';
 import 'render_stats.dart';
 
-const fallbackVersion = '1.2.5';
+const fallbackVersion = '1.2.6';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -260,10 +260,9 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
       flush();
     } else {
       if (running) poll();
-      if (tab == settingsPage) {
-        readBackground();
-        readCache();
-      }
+      // 从任务卡片打开系统电池设置后，会直接返回处理页。
+      if (running || tab == settingsPage) readBackground();
+      if (tab == settingsPage) readCache();
       if (!_updateSettled && x['muteUpdates'] != true && !agreement) {
         _updateDue = true;
         _updateRetryCount = 0;
@@ -1767,7 +1766,7 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             children: [
               Expanded(
                 child: Text(
-                  '未开启后台保活，切后台可能被系统冻结暂停',
+                  '后台用电受限，切到后台后任务可能暂停或中断',
                   style: TextStyle(
                     fontSize: 12,
                     color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -1804,6 +1803,10 @@ class _StudioState extends State<Studio> with WidgetsBindingObserver {
             ),
           ],
         ),
+        if (job['paused'] == true) ...[
+          const SizedBox(height: 8),
+          const Hint('暂停期间请勿关闭应用。进程结束后，未完成的任务需重新处理，已保存的成品会保留。'),
+        ],
       ],
     );
   }

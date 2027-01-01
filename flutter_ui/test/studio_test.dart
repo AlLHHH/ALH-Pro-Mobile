@@ -52,7 +52,7 @@ class _HintEngine extends FakeEngine {
     this.paused = false,
   });
   final int page;
-  final bool? battery;
+  bool? battery;
   final String device;
   final String eta;
   final bool paused;
@@ -588,7 +588,7 @@ void main() {
     final videoApi = _HintEngine(page: 2, battery: false);
     await t.pumpWidget(Studio(engine: videoApi));
     await t.pumpAndSettle();
-    final banner = find.text('未开启后台保活，切后台可能被系统冻结暂停');
+    final banner = find.text('后台用电受限，切到后台后任务可能暂停或中断');
     await t.scrollUntilVisible(
       banner,
       200,
@@ -596,6 +596,13 @@ void main() {
     );
     expect(banner, findsOneWidget);
     expect(find.text('去开启'), findsOneWidget);
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    videoApi.battery = true;
+    t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await t.pumpAndSettle();
+    expect(banner, findsNothing);
+    expect(find.text('去开启'), findsNothing);
+    expect(find.text('暂停'), findsOneWidget);
     await t.pumpWidget(const SizedBox());
 
     final photoApi = _HintEngine(page: 0, battery: false);

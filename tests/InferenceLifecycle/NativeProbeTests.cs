@@ -18,7 +18,7 @@ namespace Android.OS
     {
         public static string Fingerprint { get; set; } = "phone";
         public static string Model => "test";
-        public static string Hardware => "test";
+        public static string Hardware { get; set; } = "test";
         public static string SocManufacturer { get; set; }
         public static string SocModel { get; set; }
         public static string Board { get; set; }
@@ -175,9 +175,34 @@ namespace ALHProMobile.Services
             }
         }
 
+        // The host suite does not link the Android runner. Check both successful
+        // NPU exits and the fallback gate before disk cache reuse or GPU validation.
+        private static void CheckManualNpuFallback(Action<bool, string> check)
+        {
+            string source = File.ReadAllText(Path.Combine("ALHProMobile", "Services", "UpscaleService.cs"));
+            int offset = 0;
+            foreach (string step in new[]
+            {
+                "void PrepareVulkan()", "if (!manualGpu && UpscaleGpuWatch.Recover(model.Key))",
+                "_gateDead[GateKey(model)]", "if (_gateDead.TryGetValue(GateKey(model)",
+                "gateForcedCpu = true;", "return;", "SafeVulkanDeviceCount(ct)",
+                "if (!manualNpu) PrepareVulkan();", "if (!gateForcedCpu && !manualNpu)",
+                "preCached = LoadBackendCache(autoCacheKey)", "return Save(cachedRunner);",
+                "return Save(npuCandidate);", "fallbackFromManualNpu = true;",
+                "if (fallbackFromManualNpu) PrepareVulkan();", "if (!gateForcedCpu)",
+                "BackendCacheEntry cached =", "if (!hasVulkan)", "wantVulkan: true"
+            })
+            {
+                int next = source.IndexOf(step, offset, StringComparison.Ordinal);
+                check(next >= 0, $"Manual NPU fallback must honor GPU recovery in order: {step}");
+                offset = next + step.Length;
+            }
+        }
+
         internal static void Run(Action<bool, string> check)
         {
             CheckVulkan(check);
+            CheckManualNpuFallback(check);
             var prefs = Microsoft.Maui.Storage.Preferences.Default;
             const string prefix = "upscale_npu_inflight_";
             const string driver = prefix + UpscaleNpuWatch.ProbeKey;
@@ -311,6 +336,60 @@ namespace ALHProMobile.Services
                         $"NPU preflight API {api} {soc} {board} must gate driver calls before NNAPI fallback");
                 }
                 Console.WriteLine("PASS legacy MediaTek gate before driver invocation, current MediaTek and other vendors unaffected");
+                // 1.2.5 日志只报告 Hisilicon Kirin，没有具体型号。即使桥接库存在，
+                // 批量预热、重置后手动选择及普通作业都不能触达厂商探测。
+                NativeProbe.ResetNpuProbe();
+                Android.OS.Build.VERSION.SdkInt = 31;
+                Android.OS.Build.SocManufacturer = "Hisilicon";
+                Android.OS.Build.SocModel = "Kirin";
+                Android.OS.Build.Board = "";
+                int kirinCalls = NpuNative.Calls;
+                bridge.SetValue(null, -1);
+                NativeProbe.WarmupNpuProbeAsync();
+                check(SpinWait.SpinUntil(() => NativeProbe.TryGetNpuSnapshot().Ready, 5000) &&
+                    !NativeProbe.HasNpuForJob(CancellationToken.None) &&
+                    NativeProbe.ActiveNpuKind == NpuRuntimeKind.None &&
+                    !NativeProbe.TryGetNpuSnapshot().Pending &&
+                    NativeProbe.NpuStatusDetail.Contains("麒麟") && LogPrivacy.IsSafe(NativeProbe.NpuStatusDetail) &&
+                    (int)bridge.GetValue(null) == -1 && prefs.Get(driver, 0L) == 0,
+                    "Kirin 12 must skip even the bridge load during batch warmup and provide an exportable reason");
+                bridge.SetValue(null, 0);
+                NativeProbe.ResetNpuProbe();
+                check(!NativeProbe.HasNpuForJob(CancellationToken.None, manualNpu: true) &&
+                    NpuNative.Calls == kirinCalls && !UpscaleNpuWatch.IsCrashBlocked(),
+                    "Manual NPU on Kirin 12 must not bypass the gate or set an interruption marker");
+                Android.OS.Build.SocManufacturer = null;
+                foreach (var (api, soc, hw, board, blocked) in new[]
+                {
+                    (31, "Kirin", "", "", true), (31, "", "HiSi", "", true),
+                    (32, "unknown", "", "kirin9000", true), (31, "HiSilicon", "", "", true),
+                    (33, "Kirin 9000", "hisi", "", true), (30, "", "kirin980", "", true),
+                    (24, "", "hi3660", "", true), (28, "", "", "HI3670-board", true),
+                    (34, "麒麟 9000S", "", "", true), (35, "海思", "", "", true),
+                    (36, "HiSilicon Kirin 9020", "", "", true),
+                    (31, "Qualcomm SM8350", "qcom", "", false), (31, "unknown", "", "", false),
+                    (30, "", "hi36", "", false), (35, "HUAWEI", "qcom", "", false),
+                    (34, "MediaTek MT6989", "mt6989", "", false)
+                })
+                {
+                    NativeProbe.ResetNpuProbe();
+                    Android.OS.Build.VERSION.SdkInt = api;
+                    Android.OS.Build.SocModel = soc;
+                    Android.OS.Build.Hardware = hw;
+                    Android.OS.Build.Board = board;
+                    int before = NpuNative.Calls;
+                    check(NativeProbe.HasNpuForJob(CancellationToken.None) == !blocked &&
+                        NpuNative.Calls == before + (blocked ? 0 : 1),
+                        $"Kirin gate API {api} {soc} {hw} {board} must preserve other platforms");
+                    if (blocked)
+                    {
+                        NativeProbe.ResetNpuProbe();
+                        check(!NativeProbe.HasNpuForJob(CancellationToken.None, manualNpu: true) &&
+                            NpuNative.Calls == before && NativeProbe.NpuStatusDetail.Contains("麒麟兼容模式"),
+                            $"Kirin manual NPU must skip driver calls across Android versions, API {api}");
+                    }
+                }
+                Console.WriteLine("PASS Kirin across Android versions before bridge load, batch, reset, manual and unaffected devices");
                 Console.WriteLine("PASS real NativeProbe idle, concurrent reset, timeout, late result and driver exception");
             }
             finally
@@ -323,7 +402,8 @@ namespace ALHProMobile.Services
                 prefs.Remove("upscale_npu_crash_block_at");
                 prefs.Remove("upscale_npu_crash_block_ver");
                 Android.OS.Build.VERSION.SdkInt = 35;
-                Android.OS.Build.SocModel = Android.OS.Build.Board = null;
+                Android.OS.Build.SocManufacturer = Android.OS.Build.SocModel = Android.OS.Build.Board = null;
+                Android.OS.Build.Hardware = "test";
                 NpuNative.Probe = null;
                 bridge.SetValue(null, original);
             }

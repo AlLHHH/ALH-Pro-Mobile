@@ -122,10 +122,16 @@ internal static class NativeProbe
 		{
 			if (NcnnCpu.IsEmulatorVulkanBlocked)
 				return (NpuRuntimeKind.None, "模拟器不支持 NPU，使用 CPU");
-			// 先用系统公开的芯片信息过滤，避免旧天玑进入任何驱动探测或 NNAPI 回退。
+			// 先用系统公开的芯片信息过滤，避免麒麟及旧天玑进入驱动探测或 NNAPI 回退。
 			int api = (int)Android.OS.Build.VERSION.SdkInt;
 			string soc = api >= 31 ? $"{Android.OS.Build.SocManufacturer} {Android.OS.Build.SocModel}" : "";
 			string hw = Android.OS.Build.Hardware, board = Android.OS.Build.Board;
+			if (NpuPolicy.IsKirinProbeBlocked(soc, hw, board))
+			{
+				const string reason = "麒麟兼容模式，跳过 NPU 探测，使用 GPU/CPU";
+				AppDebug.Log(reason);
+				return (NpuRuntimeKind.None, reason);
+			}
 			if (NpuPolicy.IsMediaTekHardware(soc, hw, board) && !NpuPolicy.IsMediaTekLiteRtEligible(api, soc, hw, board))
 				return (NpuRuntimeKind.None, "旧天玑或 Android 12 及以下联发科平台已禁用 NPU，改用 GPU/CPU");
 			// 标记归实际工作线程所有，等待方取消或超时不会提前解除。

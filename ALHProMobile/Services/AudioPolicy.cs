@@ -149,10 +149,12 @@ internal static class AudioPolicy
             double l = pcm[at], r = pcm[at + 1], wl = 1, wr = 1;
             for (int c = 2; c < channels; c++)
             {
-                if (channels >= 6 && c == 3) continue; // LFE
-                double sample = pcm[at + c] * .707;
-                if ((c == 2 && channels != 4) || (rearCenter && c == channels - 1))
-                { l += sample; r += sample; wl += .707; wr += .707; }
+                // 未声明布局的第 4 路也可能是对白，只对疑似低频通道降权。
+                bool possibleLfe = channels >= 6 && c == 3;
+                double weight = possibleLfe ? .3535 : .707;
+                double sample = pcm[at + c] * weight;
+                if (possibleLfe || (c == 2 && channels != 4) || (rearCenter && c == channels - 1))
+                { l += sample; r += sample; wl += weight; wr += weight; }
                 else if (((c - pairStart) & 1) == 0) { l += sample; wl += .707; }
                 else { r += sample; wr += .707; }
             }

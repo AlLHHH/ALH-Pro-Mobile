@@ -39,6 +39,11 @@ internal static class NpuPolicy
 
     private static readonly string[] LegacyMediaTek = { "MT6891", "MT6893", "MT6889", "MT6885", "MT6873", "MT6877", "MT6853", "MT6833" };
 
+    // 麒麟设备曾在枚举 NPU 后发生原生崩溃。各系统版本统一按芯片识别，
+    // 旧系统没有 SoC 字段时使用硬件和主板标识，不按手机品牌屏蔽。
+    internal static bool IsKirinProbeBlocked(string? soc, string? hardware, string? board) =>
+        IdentifyVendor(soc ?? "", $"{hardware} {board}") == NpuVendor.HuaweiKirin;
+
     internal static bool IsMediaTekHardware(string? soc, string? hardware, string? board = null)
     {
         string id = $"{soc} {hardware} {board}".ToUpperInvariant();
@@ -106,13 +111,21 @@ internal static class NpuPolicy
             return NpuVendor.XiaomiXring;
         }
         if (id.Contains("KIRIN", StringComparison.Ordinal) ||
-            id.Contains("HISI", StringComparison.Ordinal))
+            id.Contains("HISI", StringComparison.Ordinal) ||
+            id.Contains("麒麟", StringComparison.Ordinal) ||
+            id.Contains("海思", StringComparison.Ordinal))
         {
             return NpuVendor.HuaweiKirin;
         }
         string[] parts = id.Split(new[] { ' ', '/', '-', '_', ',', '.' }, StringSplitOptions.RemoveEmptyEntries);
         foreach (string part in parts)
         {
+            // 部分老平台仅报告 Hi36xx（如 Hi3660）。
+            if (part.Length == 6 && part.StartsWith("HI36", StringComparison.Ordinal) &&
+                char.IsAsciiDigit(part[4]) && char.IsAsciiDigit(part[5]))
+            {
+                return NpuVendor.HuaweiKirin;
+            }
             if (part.Length >= 6 && part.StartsWith("SM", StringComparison.Ordinal) &&
                 int.TryParse(part.AsSpan(2, 4), NumberStyles.None, CultureInfo.InvariantCulture, out int chip) &&
                 chip is >= 4000 and < 10000)

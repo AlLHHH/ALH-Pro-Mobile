@@ -159,6 +159,7 @@ static const char* kQnnEpRegName = "QNNExecutionProvider";
 
 static pthread_mutex_t g_ort_mu = PTHREAD_MUTEX_INITIALIZER;
 static void* g_ort_dl = NULL;
+static void* g_nnapi_dl = NULL;
 static const OrtApi* g_ort = NULL;
 static OrtEnv* g_env = NULL;
 static int g_qnn_ep_registered = 0;
@@ -355,7 +356,12 @@ static int probe_nnapi_accelerator(const char* native_lib_dir, char* info_buf, i
         alh_npu_set_msg(info_buf, info_cap, "缺少 libonnxruntime.so");
         return 0;
     }
-    void* nn = dlopen("libneuralnetworks.so", RTLD_LAZY | RTLD_LOCAL);
+    // 枚举设备可能注册常驻的驱动回调。即使没有加速器，返回时也不卸载
+    // NNAPI，避免后台回调跳入已卸载的库。重置测速时复用同一份引用。
+    pthread_mutex_lock(&g_ort_mu);
+    if (!g_nnapi_dl) g_nnapi_dl = dlopen("libneuralnetworks.so", RTLD_LAZY | RTLD_LOCAL);
+    void* nn = g_nnapi_dl;
+    pthread_mutex_unlock(&g_ort_mu);
     if (!nn) {
         alh_npu_set_msg(info_buf, info_cap, "系统缺少 libneuralnetworks.so");
         return 0;
@@ -365,7 +371,6 @@ static int probe_nnapi_accelerator(const char* native_lib_dir, char* info_buf, i
     NnapiDeviceGetTypeFn get_type = (NnapiDeviceGetTypeFn)dlsym(nn, "ANeuralNetworksDevice_getType");
     NnapiDeviceGetNameFn get_name = (NnapiDeviceGetNameFn)dlsym(nn, "ANeuralNetworksDevice_getName");
     if (!get_count || !get_dev || !get_type || !get_name) {
-        dlclose(nn);
         alh_npu_set_msg(info_buf, info_cap, "NNAPI 设备枚举符号不可用（Android API < 29）");
         return 0;
     }
@@ -391,7 +396,6 @@ static int probe_nnapi_accelerator(const char* native_lib_dir, char* info_buf, i
             }
         }
     }
-    dlclose(nn);
     if (!found) {
         alh_npu_set_msg(info_buf, info_cap, "未发现硬件 NNAPI NPU 加速器设备");
         return 0;

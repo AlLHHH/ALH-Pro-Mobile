@@ -2,7 +2,7 @@
   <img src="ALHProMobile/Resources/Images/logo.png" width="80" alt="ALH Pro 图标">
   <h1>ALH Pro 手机版</h1>
   <p>图片放大、视频补帧、视频超分与运动模糊。所有功能免费，支持在 Android 手机上离线处理。</p>
-  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.5/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.5">1.2.5 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
+  <p><strong><a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/download/v1.2.6/ALH-Pro-Mobile.apk">下载 Android 安装包</a></strong>　·　<a href="https://github.com/AlLHHH/ALH-Pro-Mobile/releases/tag/v1.2.6">1.2.6 发布说明</a>　·　<a href="https://alhpro.cn">官方网站</a>　·　<a href="https://github.com/AlLHHH/ALH-Pro">电脑版</a></p>
   <p>Android 7.0 及以上　│　一个 APK 支持 ARM64、ARMv7 和 x86_64</p>
 </div>
 
@@ -14,6 +14,13 @@
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/video-dark.png"><img width="24%" src="docs/screenshots/video.png" alt="视频超分与导出质量"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/preferences-dark.png"><img width="24%" src="docs/screenshots/preferences.png" alt="后台运行与主题设置"></picture>
 </p>
+
+## 1.2.6 更新公告
+
+- 识别到麒麟芯片后，所有 Android 版本都会跳过 NPU 检测，改用 GPU 或 CPU，降低图片放大和视频超分的闪退风险。手选 NPU 时同样生效。
+- 手选 NPU 不可用时，回退会避开近期推理失败的 GPU。运行日志增加了 CPU 和 GPU 的校验步骤。
+- 修复部分长视频使用逐帧抓取时片尾可能停在同一画面的问题。多声道音频缺少布局信息时，转成立体声会保留第 4 声道的声音。
+- 从系统电池设置回到处理页时刷新后台用电提示。暂停时说明进程结束对未完成任务的影响。
 
 ## 1.2.5 更新公告
 
@@ -108,23 +115,26 @@
 - **导出视频会保留声音吗？** 默认保留一条音轨，优先选择原片的默认音轨。兼容的 AAC 直接复制，设备可解码的 MP3、Opus、Vorbis 等音轨转为 AAC。多声道转码时混合为立体声。若已识别的音轨无法保留，任务会报错。音频解码支持因设备而异。
 - **补帧后文件为什么可能变小？** 成片大小还受时长、编码方式和码率影响。「高」和「极高」会参考原视频码率和补帧倍率。若画面偏软，先对比补帧质量与导出质量，再看文件大小。
 - **切到后台还能继续吗？** 在「设置」顶部查看电池优化、后台锁定和通知权限提示。处理进度可在通知栏查看。全速模式仍受 Android 的温度和电源管理约束。
+- **暂停后能关闭应用吗？** 请保持应用运行。进程结束后，未完成的任务需要重新处理。批量任务每完成一项就保存一项，已保存的成品会保留。重新导入前可先检查相册，避免重复处理。
 
 设置中可以查看近期日志。分享或导出时会自动过滤可识别的文件名、路径、链接和账号等敏感信息，直接打开系统选择器。原先保存到其他位置的副本不会被改写。
 
 ## 安装与反馈
 
-包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.5 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+包名为 `com.alhhh.alhpro`。已安装官方 1.0.0 及以上版本的用户可下载 1.2.6 覆盖安装。安装前请先结束正在处理的任务。若系统提示签名冲突，请先确认原安装包来源并备份需要保留的内容。
+
+如果提示「缺少开发者证书」或「安装包无效」，请在系统浏览器中打开发布页，下载附件 `ALH-Pro-Mobile.apk`，完成后用系统文件管理器打开。若仍无法安装，请在 Issue 中注明手机型号、系统版本、下载渠道、文件大小，以及是首次安装还是覆盖安装。请遮挡截图中的个人信息。
 
 赞助完全自愿。处理成功后偶尔会出现邀请，点「下次再说」可暂停提醒 1 天。成功打开爱发电、保存赞赏码或在前台连续查看赞赏码大图满 5 秒，可暂停提醒 7 天。计数和提醒时间仅保存在本机。
 
 <details>
 <summary>核对安装包校验</summary>
 
-文件名为 `ALH-Pro-Mobile.apk`，1.2.5 大小为 302,627,606 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
+文件名为 `ALH-Pro-Mobile.apk`，1.2.6 大小为 302,631,702 字节。自 1.0.1 起启用专用发布证书。Android 9 及以上使用 APK v3 签名轮换，Android 7 和 8 的 APK v2 签名沿用 1.0.0 证书以支持覆盖安装。
 
 | 核对项 | SHA-256 |
 | --- | --- |
-| APK 文件 | `776de354f82a870eb732a1a7bc3f189f657be0568b1204dcb15242c41cc09e8e` |
+| APK 文件 | `38418bdc6a3841a39c7bfc71c8d1c31a9c1a5344e8df3224d5cd8d54f4d2f4b1` |
 | 发布证书（Android 9 及以上） | `4d6d5ec410b7cd3a4dc26d830c4e8bcfe7520b960f1de18714faa58c9c9ce292` |
 | 兼容证书（Android 7 和 8） | `6986031cd7da14299b62ca0eef51f49de392333b904c25bea807a9904351a67f` |
 

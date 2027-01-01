@@ -975,16 +975,26 @@ public static class UpscaleService
 					if (manualNpu) fallbackFromManualNpu = true;
 					AppDebug.LogD($"超分 NPU 本会话已停用({model.Key}{npuVariant}: {npuDeadWhy})，改走 GPU/CPU");
 				}
-				if (gpu && !manualNpu && !manualGpu && UpscaleGpuWatch.Recover(model.Key))
+				int deviceCount = 0;
+				bool hasVulkan = false;
+				void PrepareVulkan()
 				{
-					_gateDead[GateKey(model)] = "上次 GPU 推理失败或中断，本次自动模式跳过 GPU";
-					_gpuGateDead = true;
-				}
-				if (gpu && _gateDead.TryGetValue(GateKey(model), out string value))
-				{
-					AppDebug.Log("超分 GPU 已停用，切换 CPU(" + value.Split('\n')[0] + ")");
-					gpu = false;
-					gateForcedCpu = true;
+					if (!gpu) return;
+					if (!manualGpu && UpscaleGpuWatch.Recover(model.Key))
+					{
+						_gateDead[GateKey(model)] = "上次 GPU 推理失败或中断，本次自动模式跳过 GPU";
+						_gpuGateDead = true;
+					}
+					if (_gateDead.TryGetValue(GateKey(model), out string value))
+					{
+						AppDebug.Log("超分 GPU 已停用，切换 CPU(" + value.Split('\n')[0] + ")");
+						gpu = false;
+						gateForcedCpu = true;
+						return;
+					}
+					deviceCount = emulatorBlocked ? 0 : SafeVulkanDeviceCount(ct);
+					hasVulkan = deviceCount > 0;
+					deferGpu = deviceCount < 0;
 				}
 				NcnnNet? reusedCpuNet = null;
 				int reusedCpuSide = 0;
@@ -1024,9 +1034,8 @@ public static class UpscaleService
 					int num = AlignPaddedSide(
 						GpuProbeSide(model.IsPlus, model.ResidualAdd, video, scale, DeviceCapabilities.Tier.RamMB, System.Environment.Is64BitProcess, model.TileInputCap, DeviceCapabilities.Adreno, probeFree),
 						variantPrepad, variantAlign);
-					int deviceCount = gpu && !emulatorBlocked ? SafeVulkanDeviceCount(ct) : 0;
-					bool hasVulkan = deviceCount > 0;
-					deferGpu = deviceCount < 0;
+					// 手选 NPU 成功时不消费 GPU 中断记录，也不需要预读 GPU 测速缓存。
+					if (!manualNpu) PrepareVulkan();
 					if (gpuOnly && !hasVulkan) throw new InvalidOperationException("辅助 Vulkan 不可用");
 					string probeSuffix = $"|video={video}|side={num}";
 					string autoCacheKey = "";
@@ -1036,7 +1045,7 @@ public static class UpscaleService
 					string paramFingerprint = needFingerprint ? ComputeFileFingerprint(ncnnParam) : "";
 					string binFingerprint = needFingerprint ? ComputeFileFingerprint(text) : "";
 					ct.ThrowIfCancellationRequested();
-					if (!gateForcedCpu)
+					if (!gateForcedCpu && !manualNpu)
 					{
 						try
 						{
@@ -1140,6 +1149,7 @@ public static class UpscaleService
 						string npuReason = emulatorBlocked ? "模拟器不支持 NPU" : probeNpu ? NativeProbe.NpuStatusDetail : "当前模型或会话已跳过 NPU";
 						AppDebug.Log($"⚠ 超分:推理后端手动选择了 NPU，但当前不可用({npuReason})，临时回退自动评估 GPU/CPU（不修改推理设备设置）");
 					}
+					if (fallbackFromManualNpu) PrepareVulkan();
 					bool useAutoKey = fallbackFromManualNpu || gpuOnly;
 					string effectiveModeLabel = useAutoKey ? "自动(回退)" : AppSettings.InferenceBackendName(backendMode);
 					string cacheKey = "";
@@ -1186,10 +1196,12 @@ public static class UpscaleService
 							if (pendingNpuNet != null) { StoreNpuNet(ncnnParam, pendingNpuSide, NpuPolicy.EncodePerfMode(video, pendingNpuGear), pendingNpuNet); pendingNpuNet = null; }
 							return Save(pendingNpuRunner);
 						}
+						AppDebug.LogD("[超分校验] 开始创建 CPU 网络，单独校验");
 						using (NcnnNet ncnnNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false))
 						{
 							ct.ThrowIfCancellationRequested();
 							int side = AlignPaddedSide(model.IsPlus ? 32 : 64, variantPrepad, variantAlign);
+							AppDebug.LogD($"[超分校验] 开始 CPU 推理，{side}×{side}");
 							ProbeForward(ncnnNet, GpuQualify.MakeInput(side, side), side);
 							ct.ThrowIfCancellationRequested();
 							AppDebug.LogD($"[超分校验] {model.Label}，CPU 校验通过，{ncnnNet.Note}");
@@ -1217,8 +1229,10 @@ public static class UpscaleService
 						}
 						else
 						{
+							AppDebug.LogD("[超分校验] 开始创建 CPU 网络，准备 GPU 对照");
 							cpuNet = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: false);
 							ct.ThrowIfCancellationRequested();
+							AppDebug.LogD($"[超分校验] 开始 CPU 推理，{num}×{num}");
 							array = ProbeForward(cpuNet, input, num);
 							ct.ThrowIfCancellationRequested();
 							string text2 = variantResidual ? GpuQualify.InspectResidual(array) : GpuQualify.Inspect(array);
@@ -1255,6 +1269,7 @@ public static class UpscaleService
 							NcnnNet ncnnNet3 = null;
 							try
 							{
+								AppDebug.LogD($"[超分校验] 开始创建 {text3} 网络");
 								ncnnNet3 = NcnnNet.Create(ncnnParam, text, DeviceCapabilities.NcnnThreads, wantVulkan: true, registerRifeWarp: false, flag, useSharedPipelineCache: true, gpuMixed: mixed);
 								ct.ThrowIfCancellationRequested();
 								if (!ncnnNet3.VulkanActive)
@@ -1262,6 +1277,7 @@ public static class UpscaleService
 									AppDebug.Log("⚠ 超分:" + text3 + " 未启用 Vulkan，" + text4);
 									continue;
 								}
+								AppDebug.LogD($"[超分校验] 开始 {text3} 推理，{num}×{num}");
 								float[] array3 = ProbeForward(ncnnNet3, input, num);
 								ct.ThrowIfCancellationRequested();
 								string text5 = variantResidual ? GpuQualify.InspectResidual(array3) : GpuQualify.Inspect(array3);

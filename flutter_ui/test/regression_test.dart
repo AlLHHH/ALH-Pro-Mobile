@@ -765,10 +765,13 @@ void main() {
       await t.pump();
       await t.pump();
       expect(find.text('继续'), findsWidgets);
+      expect(find.textContaining('未完成的任务需重新处理'), findsOneWidget);
+      expect(find.textContaining('已保存的成品会保留'), findsOneWidget);
       await t.tap(find.text('继续').first);
       await t.pump();
       await t.pump();
       expect(find.text('暂停'), findsWidgets);
+      expect(find.textContaining('未完成的任务需重新处理'), findsNothing);
       await t.pumpWidget(const SizedBox());
     },
   );

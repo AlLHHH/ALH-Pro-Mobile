@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Threading;
 
 namespace ALHProMobile.Services;
 
@@ -20,6 +22,39 @@ internal static class FrameTimebase
 	private const int MaxTailIntervals = 64;
 
 	private const long AlignToleranceUs = 2L;
+
+	// A full retriever index occupies at most 8 MiB. Reaching the limit is
+	// valid only if enumeration actually ends there.
+	internal const int MaxRetrieverSamples = 1 << 20;
+
+	internal static List<long> CollectRetrieverPts(IEnumerable<long> samples, int declaredFrames,
+		CancellationToken ct, int maxSamples = MaxRetrieverSamples)
+	{
+		ct.ThrowIfCancellationRequested();
+		int limit = Math.Min(maxSamples, MaxRetrieverSamples);
+		const string tooLong = "逐帧抓取所需的时间戳过多，请将原片分段处理。";
+		if (limit <= 0 || declaredFrames > limit) throw new IOException(tooLong);
+		var pts = new List<long>();
+		int scanned = 0;
+		foreach (long time in samples)
+		{
+			ct.ThrowIfCancellationRequested();
+			if (++scanned > limit) throw new IOException(tooLong);
+			if (time >= 0) pts.Add(time);
+		}
+		ct.ThrowIfCancellationRequested();
+		pts.Sort();
+		int unique = 0;
+		for (int i = 0; i < pts.Count; i++)
+		{
+			if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+			if (unique == 0 || pts[i] != pts[unique - 1]) pts[unique++] = pts[i];
+		}
+		if (unique == 0 || (declaredFrames > 0 && unique < declaredFrames))
+			throw new IOException("逐帧抓取未能读取完整的视频时间戳，请检查原片或分段处理。");
+		pts.RemoveRange(unique, pts.Count - unique);
+		return pts;
+	}
 
 	public static double NormalizeFps(double fpsTimeline, double fpsKey)
 	{
